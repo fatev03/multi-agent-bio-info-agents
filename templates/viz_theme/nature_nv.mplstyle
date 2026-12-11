@@ -1,0 +1,41 @@
+# Nature News & Views inspired publication-grade Matplotlib defaults
+figure.figsize: 6.5, 4.2
+figure.dpi: 150
+savefig.dpi: 300
+savefig.bbox: tight
+savefig.transparent: False
+
+font.family: sans-serif
+font.sans-serif: Helvetica, Arial, DejaVu Sans
+font.size: 9.5
+axes.titlesize: 11
+axes.titleweight: bold
+axes.titlelocation: left
+axes.labelsize: 9.5
+axes.labelweight: normal
+xtick.labelsize: 8.5
+ytick.labelsize: 8.5
+legend.fontsize: 8.5
+legend.frameon: False
+
+# Editable vector text in PDF/SVG
+pdf.fonttype: 42
+ps.fonttype: 42
+svg.fonttype: none
+
+# Clean open axes & subtle grid
+axes.spines.top: False
+axes.spines.right: False
+axes.linewidth: 0.8
+axes.edgecolor: #222222
+axes.grid: True
+axes.grid.axis: y
+grid.color: #E0E0E0
+grid.linestyle: -
+grid.linewidth: 0.5
+axes.axisbelow: True
+
+# Colorblind-safe editorial palette
+axes.prop_cycle: cycler('color', ['0072B2', 'D55E00', '009E73', 'CC79A7', 'E69F00', '56B4E9', '332288', '666666'])
+lines.linewidth: 1.6
+patch.linewidth: 0.6

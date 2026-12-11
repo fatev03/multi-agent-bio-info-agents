@@ -1,0 +1,5 @@
+package	version	archive	type	sha256	url
+statmod	1.5.0	statmod_1.5.0.tgz	mac.binary	0b26fedf971c18279756f54ef9b5e3446fbcc02a3cb00e36f020819ed4da93de	https://cran.r-project.org/bin/macosx/big-sur-arm64/contrib/4.3/statmod_1.5.0.tgz
+locfit	1.5.9.9	locfit_1.5-9.9.tar.gz	source	93d142b6061c5ca8ea8cf1efd8c9f6ac73c86353ff064f93ded8b93d7d88f2d4	https://cran.r-project.org/src/contrib/Archive/locfit/locfit_1.5-9.9.tar.gz
+limma	3.58.1	limma_3.58.1.tgz	mac.binary	45dcee1a48cfebad49cb99a836175c19e2d59cdab83772eb15e62df54bf1be39	https://bioconductor.uib.no/packages/3.18/bioc/bin/macosx/big-sur-arm64/contrib/4.3/limma_3.58.1.tgz
+edgeR	4.0.16	edgeR_4.0.16.tgz	mac.binary	fa194b81e2c325df00c8a1a1eec42984cc1ded5e6668dd759d55d2d1fd7a065f	https://bioconductor.uib.no/packages/3.18/bioc/bin/macosx/big-sur-arm64/contrib/4.3/edgeR_4.0.16.tgz

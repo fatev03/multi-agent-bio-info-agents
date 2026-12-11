@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MethodologicalCriticReview",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "reviewer",
+    "stage",
+    "round",
+    "bundle_sha256",
+    "verdict",
+    "blocking_findings",
+    "non_blocking_caveats",
+    "assumptions_checked"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "reviewer": { "type": "string" },
+    "stage": { "type": "string", "enum": ["stage2", "stage3"] },
+    "round": { "type": "integer", "minimum": 1, "maximum": 2 },
+    "bundle_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "verdict": { "type": "string", "enum": ["PASS", "REVISE", "BLOCK"] },
+    "blocking_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "file_path", "issue", "required_test_or_fix"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "file_path": { "type": "string", "minLength": 1 },
+          "issue": { "type": "string", "minLength": 10 },
+          "required_test_or_fix": { "type": "string", "minLength": 10 }
+        }
+      }
+    },
+    "non_blocking_caveats": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file_path", "caveat"],
+        "properties": {
+          "file_path": { "type": "string", "minLength": 1 },
+          "caveat": { "type": "string", "minLength": 5 }
+        }
+      }
+    },
+    "assumptions_checked": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 5 }
+    }
+  }
+}

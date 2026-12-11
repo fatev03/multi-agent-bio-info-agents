@@ -1,0 +1,139 @@
+{
+  "accession": "GSE60450",
+  "question": "Which gene counts differ between day-2 lactation and day-18.5 pregnancy in luminal mouse mammary cells?",
+  "ncbi_taxon_id": 10090,
+  "file": {
+    "name": "GSE60450_Lactation-GenewiseCounts.txt.gz",
+    "sha256": "906b6ec4c33e95ca0ba454a3e0d07ad74e9cb7528ee38b89a9b122f5674a5f0d",
+    "format": "tsv",
+    "feature_column": "EntrezGeneID",
+    "annotation_columns": [
+      "Length"
+    ]
+  },
+  "contrast": {
+    "numerator": "lactating",
+    "denominator": "pregnant"
+  },
+  "use_donor_block": false,
+  "adjust_for_batch": false,
+  "filter": {
+    "min_count": 10,
+    "min_samples": 2
+  },
+  "notes": [
+    "The GEO record describes two independent mice per stage. The six basal samples are outside the luminal question.",
+    "Virgin samples remain as a third model level. The archive headers give lane L001 for all selected columns, and no additional technical batch variable was included.",
+    "The primary contrast is a developmental-stage association within the public benchmark."
+  ],
+  "samples": [
+    {
+      "column": "MCL1-LA_BC2CTUACXX_GATCAG_L001_R1",
+      "sample_id": "MCL1-LA",
+      "geo_id": "GSM1480291",
+      "geo_title": "Luminal virgin #1",
+      "include": true,
+      "reason": "Luminal compartment retained in the developmental-stage model",
+      "condition": "virgin",
+      "unit": "virgin-mouse-1"
+    },
+    {
+      "column": "MCL1-LB_BC2CTUACXX_TGACCA_L001_R1",
+      "sample_id": "MCL1-LB",
+      "geo_id": "GSM1480292",
+      "geo_title": "Luminal virgin #2",
+      "include": true,
+      "reason": "Luminal compartment retained in the developmental-stage model",
+      "condition": "virgin",
+      "unit": "virgin-mouse-2"
+    },
+    {
+      "column": "MCL1-LC_BC2CTUACXX_GCCAAT_L001_R1",
+      "sample_id": "MCL1-LC",
+      "geo_id": "GSM1480293",
+      "geo_title": "Luminal 18.5 dP #1",
+      "include": true,
+      "reason": "Luminal compartment retained in the developmental-stage model",
+      "condition": "pregnant",
+      "unit": "pregnant-mouse-1"
+    },
+    {
+      "column": "MCL1-LD_BC2CTUACXX_GGCTAC_L001_R1",
+      "sample_id": "MCL1-LD",
+      "geo_id": "GSM1480294",
+      "geo_title": "Luminal 18.5 dP #2",
+      "include": true,
+      "reason": "Luminal compartment retained in the developmental-stage model",
+      "condition": "pregnant",
+      "unit": "pregnant-mouse-2"
+    },
+    {
+      "column": "MCL1-LE_BC2CTUACXX_TAGCTT_L001_R1",
+      "sample_id": "MCL1-LE",
+      "geo_id": "GSM1480295",
+      "geo_title": "Luminal 2 dL #1",
+      "include": true,
+      "reason": "Luminal compartment retained in the developmental-stage model",
+      "condition": "lactating",
+      "unit": "lactating-mouse-1"
+    },
+    {
+      "column": "MCL1-LF_BC2CTUACXX_CTTGTA_L001_R1",
+      "sample_id": "MCL1-LF",
+      "geo_id": "GSM1480296",
+      "geo_title": "Luminal 2 dL #2",
+      "include": true,
+      "reason": "Luminal compartment retained in the developmental-stage model",
+      "condition": "lactating",
+      "unit": "lactating-mouse-2"
+    },
+    {
+      "column": "MCL1-DG_BC2CTUACXX_ACTTGA_L002_R1",
+      "sample_id": "MCL1-DG",
+      "geo_id": "GSM1480297",
+      "geo_title": "Basal virgin #1",
+      "include": false,
+      "reason": "Basal compartment outside the specified question"
+    },
+    {
+      "column": "MCL1-DH_BC2CTUACXX_CAGATC_L002_R1",
+      "sample_id": "MCL1-DH",
+      "geo_id": "GSM1480298",
+      "geo_title": "Basal virgin #2",
+      "include": false,
+      "reason": "Basal compartment outside the specified question"
+    },
+    {
+      "column": "MCL1-DI_BC2CTUACXX_ACAGTG_L002_R1",
+      "sample_id": "MCL1-DI",
+      "geo_id": "GSM1480299",
+      "geo_title": "Basal 18.5 dP #1",
+      "include": false,
+      "reason": "Basal compartment outside the specified question"
+    },
+    {
+      "column": "MCL1-DJ_BC2CTUACXX_CGATGT_L002_R1",
+      "sample_id": "MCL1-DJ",
+      "geo_id": "GSM1480300",
+      "geo_title": "Basal 18.5 dP #2",
+      "include": false,
+      "reason": "Basal compartment outside the specified question"
+    },
+    {
+      "column": "MCL1-DK_BC2CTUACXX_TTAGGC_L002_R1",
+      "sample_id": "MCL1-DK",
+      "geo_id": "GSM1480301",
+      "geo_title": "Basal 2 dL #1",
+      "include": false,
+      "reason": "Basal compartment outside the specified question"
+    },
+    {
+      "column": "MCL1-DL_BC2CTUACXX_ATCACG_L002_R1",
+      "sample_id": "MCL1-DL",
+      "geo_id": "GSM1480302",
+      "geo_title": "Basal 2 dL #2",
+      "include": false,
+      "reason": "Basal compartment outside the specified question"
+    }
+  ]
+}

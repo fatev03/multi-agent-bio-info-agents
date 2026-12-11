@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Stage 3 harmonization manifest (multi-parent integration run)",
+  "description": "Written to <integration_run>/04_results/harmonization_manifest.json. Relative upstream run_dir values resolve against the project root; stage2_gate_file and primary_table resolve against their upstream run_dir.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "integration_id",
+    "question",
+    "regime",
+    "engine",
+    "engine_version",
+    "container",
+    "upstream_runs",
+    "donor_overlap_audit"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "integration_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "question": {
+      "type": "string",
+      "minLength": 10
+    },
+    "regime": {
+      "enum": [
+        "A",
+        "B1",
+        "B2",
+        "B3",
+        "C"
+      ]
+    },
+    "engine": {
+      "type": "string",
+      "minLength": 1
+    },
+    "engine_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "container": {
+      "enum": [
+        "MultiAssayExperiment",
+        "MuData",
+        "HiData",
+        "SeuratObject",
+        "none"
+      ]
+    },
+    "ncbi_taxon_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "genome_build": {
+      "type": "string"
+    },
+    "annotation_release": {
+      "type": "string"
+    },
+    "feature_id_type": {
+      "type": "string"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "upstream_runs": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_dir",
+          "modality",
+          "assay_id",
+          "stage2_gate_file",
+          "stage2_bundle_sha256",
+          "primary_table",
+          "primary_table_sha256",
+          "contrast_numerator",
+          "contrast_denominator"
+        ],
+        "properties": {
+          "run_dir": {
+            "type": "string",
+            "minLength": 1
+          },
+          "modality": {
+            "enum": [
+              "bulk_rnaseq",
+              "scrnaseq",
+              "proteomics",
+              "metabolomics",
+              "methylation",
+              "atacseq",
+              "genotype",
+              "other"
+            ]
+          },
+          "assay_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+$"
+          },
+          "stage2_gate_file": {
+            "type": "string",
+            "pattern": "^05_review/critic_gate_stage2_r[12]\\.json$"
+          },
+          "stage2_bundle_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "primary_table": {
+            "type": "string",
+            "pattern": "^(01_download|02_qc_and_prep|03_confounders|04_results)/"
+          },
+          "primary_table_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "contrast_numerator": {
+            "type": "string",
+            "minLength": 1
+          },
+          "contrast_denominator": {
+            "type": "string",
+            "minLength": 1
+          },
+          "effect_column": {
+            "type": "string"
+          },
+          "se_column": {
+            "type": "string"
+          },
+          "unit_column": {
+            "type": "string",
+            "description": "samples.csv column identifying the biological unit (default: design-gate donor column, then unit, donor, sample_id)."
+          }
+        }
+      }
+    },
+    "donor_overlap_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pairing",
+        "n_shared_units",
+        "cross_layer_donor_correlation"
+      ],
+      "properties": {
+        "pairing": {
+          "enum": [
+            "independent",
+            "matched",
+            "partial",
+            "unpaired"
+          ]
+        },
+        "n_shared_units": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "shared_units": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cross_layer_donor_correlation": {
+          "type": "boolean"
+        },
+        "method": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

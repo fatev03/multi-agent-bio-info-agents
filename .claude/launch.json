@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "agent-arcade",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["-B", "scripts/agent_arcade.py", "serve", "--port", "8765"],
+      "port": 8765
+    }
+  ]
+}

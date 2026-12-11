@@ -1,0 +1,5 @@
+umap-learn==0.5.12
+numba==0.65.1
+llvmlite==0.47.0
+pynndescent==0.6.0
+tqdm==4.67.1

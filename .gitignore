@@ -1,0 +1,19 @@
+# Environments (rebuilt from requirements-airway.txt, env/geo-qc and scripts/install_geo_qc.py)
+.venv/
+.geo-qc/
+
+# Run directories hold downloaded GEO data and per-run review evidence; they are not source.
+runs/
+
+# Archived duplicates, caches and OS files
+.archive/
+__pycache__/
+*.pyc
+.DS_Store
+*.lock
+
+# Local Claude settings may contain machine-specific permissions
+.claude/settings.local.json
+
+# Machine-specific R environment (RETICULATE_PYTHON points MOFA2 at .venv/bin/python)
+.Renviron
