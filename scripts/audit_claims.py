@@ -1,0 +1,1010 @@
+#!/usr/bin/env python3
+"""Deterministic claim-vs-table auditor and trace writer for Stage 5.
+
+Usage:
+  audit_claims.py --run-dir <run> [--out-dir <dir>]
+  audit_claims.py --self-test
+
+CSV metric_key forms (Stage 4 summary/database claims):
+  <column>                      row key = the claim's feature_id
+  <row key>:<column>            row found by first column / feature_id / sample_id / term_id / entrez_id
+  <sel>&<sel>...:<column>       rows selected by conditions, e.g. query_key=milk&rank=1:hit_count
+  @count  |  @count[<sel>&...]  number of rows (optionally matching the conditions)
+  where <sel> is <col><op><value>, op in = != >= <= > < (numeric comparison when both sides are numbers).
+When several rows are selected, every selected value of <column> must be identical.
+A quoted phrase ('...' or "...") that is exactly the title of a cited bib entry is ignored by the
+causal-language check (it is a retrieved title, not our wording).
+
+Writes claim_audit.csv, claim_audit_summary.json and trace.md into --out-dir
+(default <run>/final_handoff). Exit 0 only if no check FAILs. Nothing large is
+printed: one summary line plus at most 8 failure lines.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import tempfile
+from collections import Counter, OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
+
+TIERS = {"REPLICATED_CONSISTENT", "HETEROGENEOUS_MIXED", "SINGLE_STUDY_ONLY", "EXPLORATORY_HYPOTHESIS"}
+INTEGRATION_TIERS = {"REPLICATED_CONSISTENT", "HETEROGENEOUS_MIXED"}
+S4_COLS = ["claim_id", "statement", "evidence_tier", "source_table", "feature_id", "symbol", "effect_column",
+           "effect_size", "fdr_column", "fdr", "metric_key", "metric_value", "loso_stable", "citation_keys", "caveats"]
+AUDIT_COLS = ["source_file", "claim_id", "feature_id", "symbol", "check", "expected", "observed", "status", "detail"]
+CONSTANTS = [0.05, 1.0, 10.0]
+CAUSAL_FAIL = re.compile(r"\b(causes|drives|leads?\s+to|results?\s+in|induces|regulates|controls)\b", re.I)
+CAUSAL_WARN = re.compile(r"\b(cause|caused|causing|drive|driven|driving|led\s+to|leading\s+to|resulted\s+in|induce|"
+                         r"induced|regulate|regulated|mediates?|triggers?|responsible\s+for|underlies|promotes|"
+                         r"required\s+for|essential\s+for)\b", re.I)
+SMALL_N = re.compile(r"n\s*=\s*2\b|residual[_ ]?df", re.I)
+
+REL = {
+    "claims2": "04_results/claims_table.csv",
+    "claims4": "04_results/scientific_claims.csv",
+    "de": "04_results/differential_expression.csv",
+    "mc": "04_results/method_comparison.csv",
+    "idmap": "04_results/db_queries/id_map.csv",
+    "bib": "04_results/citation.bib",
+    "qlog": "04_results/db_queries/query_log.json",
+    "dbdir": "04_results/db_queries",
+    "design": "01_download/design_gate.json",
+    "samples": "01_download/samples.csv",
+    "manifest": "01_download/manifest.json",
+    "summary": "04_results/analysis_summary.json",
+    "sens": "04_results/sensitivity_summary.json",
+    "thr": "02_qc_and_prep/qc_thresholds.json",
+    "thrgate": "02_qc_and_prep/threshold_gate.json",
+    "plan": "execution_plan.json",
+    "harm": "04_results/harmonization_manifest.json",
+    "proposal": "05_review/stage2_proposal.md",
+}
+
+
+# ----------------------------------------------------------------- helpers
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_path(run: Path, rel: str) -> Path:
+    """Resolve rel inside run; reject absolute, '..', or symlink escapes."""
+    if rel is None or not str(rel).strip():
+        raise ValueError("empty path")
+    rel = str(rel).strip()
+    if os.path.isabs(rel) or rel.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", rel):
+        raise ValueError(f"absolute path rejected: {rel}")
+    if ".." in Path(rel.replace("\\", "/")).parts:
+        raise ValueError(f"path traversal rejected: {rel}")
+    root = os.path.realpath(run)
+    real = os.path.realpath(os.path.join(root, rel))
+    if real != root and not real.startswith(root + os.sep):
+        raise ValueError(f"path escapes run directory: {rel}")
+    return Path(real)
+
+
+def fnum(x):
+    if x is None:
+        return None
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    s = str(x).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def eq(a, b) -> bool:
+    if a is None or b is None or math.isnan(a) or math.isnan(b):
+        return False
+    return math.isclose(a, b, rel_tol=1e-12, abs_tol=0.0)
+
+
+def fmt(x):
+    return "" if x is None else str(x)
+
+
+def read_csv(path: Path):
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rd = csv.DictReader(f)
+        rows = [{(k or "").strip(): (v if v is not None else "") for k, v in r.items()} for r in rd]
+        cols = [(c or "").strip() for c in (rd.fieldnames or [])]
+    return cols, rows
+
+
+def read_json(path: Path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+class Audit:
+    def __init__(self):
+        self.rows = []
+
+    def add(self, src, cid, fid, sym, check, expected, observed, status, detail=""):
+        self.rows.append(OrderedDict(zip(AUDIT_COLS, [src, cid, fid, sym, check, fmt(expected), fmt(observed),
+                                                      status, detail])))
+
+    def counts(self):
+        return Counter(r["status"] for r in self.rows)
+
+    def fails(self):
+        return [r for r in self.rows if r["status"] == "FAIL"]
+
+
+# ------------------------------------------------------------- table access
+class Table:
+    def __init__(self, path: Path):
+        self.cols, self.rows = read_csv(path)
+        self.index = {}
+        first = self.cols[0] if self.cols else None
+        self.keycols = []
+        for c in [first, "feature_id", "sample_id", "term_id", "entrez_id"]:
+            if c and c in self.cols and c not in self.keycols:
+                self.keycols.append(c)
+        for c in self.keycols:
+            d = {}
+            for r in self.rows:
+                d.setdefault(r[c].strip(), []).append(r)
+            self.index[c] = d
+
+    def find(self, key):
+        key = str(key).strip()
+        for c in self.keycols:  # first column has priority
+            hit = self.index[c].get(key)
+            if hit:
+                return hit
+        return []
+
+
+_SEL = re.compile(r"^(?P<c>[^=!<>]+?)(?P<op>!=|>=|<=|=|>|<)(?P<v>.*)$")
+
+
+def parse_selectors(text):
+    out = []
+    for part in text.split("&"):
+        m = _SEL.match(part.strip())
+        if not m:
+            raise ValueError(part)
+        out.append((m["c"].strip(), m["op"], m["v"].strip()))
+    return out
+
+
+def select_rows(tbl, sels):
+    def ok(row, c, op, v):
+        if c not in row:
+            raise KeyError(c)
+        a, b = fnum(row[c]), fnum(v)
+        if a is not None and b is not None:
+            return {"=": a == b, "!=": a != b, ">": a > b, "<": a < b, ">=": a >= b, "<=": a <= b}[op]
+        s = row[c].strip()
+        if op in ("=", "!="):
+            return (s == v) == (op == "=")
+        raise ValueError(f"non-numeric comparison {c}{op}{v}")
+    return [r for r in tbl.rows if all(ok(r, c, op, v) for c, op, v in sels)]
+
+
+def resolve_csv_metric(tbl, key, fid):
+    """Return (value, rows, error) for a CSV metric_key; see module docstring."""
+    try:
+        if key.startswith("@count"):
+            inner = key[len("@count"):].strip()
+            if inner and not (inner.startswith("[") and inner.endswith("]")):
+                return None, [], "bad @count syntax"
+            rows = select_rows(tbl, parse_selectors(inner[1:-1])) if inner else list(tbl.rows)
+            return str(len(rows)), [], None
+        if ":" in key:
+            rk, col = key.rsplit(":", 1)
+        elif fid:
+            rk, col = fid, key
+        else:
+            return None, [], "no row key (use <row key>:<column>, selectors or @count)"
+        rows = select_rows(tbl, parse_selectors(rk)) if _SEL.match(rk.split("&")[0]) and not tbl.find(rk) else tbl.find(rk)
+    except (KeyError, ValueError) as e:
+        return None, [], f"bad selector: {e}"
+    if not rows:
+        return None, [], "no row matches"
+    if col not in rows[0]:
+        return None, [], f"column {col!r} missing"
+    vals = {r[col].strip() for r in rows}
+    if len(vals) != 1:
+        return None, [], f"{len(rows)} rows disagree on {col}"
+    return rows[0][col], rows, None
+
+
+def strip_cited_titles(statement, keys, bib):
+    titles = {re.sub(r"\s+", " ", bib[k].get("title", "")).strip(" {}.").lower() for k in keys if k in bib}
+    def drop(m):
+        inner = re.sub(r"\s+", " ", m.group(2)).strip(" .").lower()
+        return " " if inner and inner in titles else m.group(0)
+    return re.sub(r"(['\"‘“])(.+?)(['\"’”])", drop, statement)
+
+
+_TABLES = {}
+
+
+def get_table(path: Path):
+    k = str(path)
+    if k not in _TABLES:
+        _TABLES[k] = Table(path)
+    return _TABLES[k]
+
+
+def json_path(obj, dotted):
+    cur = obj
+    parent = None
+    for part in dotted.split("."):
+        parent = cur
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            raise KeyError(dotted)
+    return cur, parent
+
+
+# --------------------------------------------------------- statement numbers
+_POW = re.compile(r"(?<![\w.])(?P<m>\d+(?:\.\d+)?)\s*[×x\*]\s*10\s*\^?\s*\{?(?P<e>[-+−–]?\d+)\}?")
+_POW10 = re.compile(r"(?<![\w.])10\s*\^\s*\{?(?P<e>[-+−–]?\d+)\}?")
+_NUM = re.compile(r"(?<![\w.])(?P<sign>[-−–]?)(?P<mant>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+                  r"(?:[eE](?P<e>[-+−–]?\d+))?(?P<pct>%)?(?![\w])")
+
+
+def _ival(s):
+    return int(s.replace("−", "-").replace("–", "-"))
+
+
+def extract_numbers(statement: str, drop_terms=()):
+    """Standalone numeric tokens: list of dicts(text, value, dec, exp, pct, signed)."""
+    s = statement
+    for t in sorted({t for t in drop_terms if t}, key=len, reverse=True):
+        s = s.replace(t, " ")
+    s = re.sub(r"\bPMID:?\s*\d+", " ", s, flags=re.I)
+    s = re.sub(r"\bPMC\d+", " ", s)
+    s = re.sub(r"\b(?:Fig(?:ure)?s?|Tables?|Supplementary)\.?\s*S?\d+[A-Za-z]?", " ", s, flags=re.I)
+    s = re.sub(r"\[[^\]]*\]", " ", s)  # bracketed citation keys
+    s = re.sub(r"\([^()]*[A-Za-z][^()]*\b(?:19|20)\d{2}[a-z]?\)", " ", s)  # (Author 2015)
+    toks = []
+
+    def blank(m):
+        return " " * (m.end() - m.start())
+
+    def pw(m):
+        mant = m.group("m")
+        dec = len(mant.split(".")[1]) if "." in mant else 0
+        toks.append(dict(text=m.group(0), value=float(mant), dec=dec, exp=_ival(m.group("e")), pct=False, signed=False))
+        return blank(m)
+
+    s = _POW.sub(pw, s)
+
+    def pw10(m):
+        toks.append(dict(text=m.group(0), value=1.0, dec=0, exp=_ival(m.group("e")), pct=False, signed=False))
+        return blank(m)
+
+    s = _POW10.sub(pw10, s)
+    for m in _NUM.finditer(s):
+        sign = m.group("sign")
+        pre = s[m.start() - 1] if m.start() > 0 else ""
+        pre2 = s[m.start() - 2] if m.start() > 1 else ""
+        if not sign and pre in "-−–" and pre and pre2.isalpha():
+            continue  # hyphenated identifier such as virgin-mouse-1
+        mant = m.group("mant").replace(",", "")
+        dec = len(mant.split(".")[1]) if "." in mant else 0
+        val = float(mant) * (-1 if sign else 1)
+        toks.append(dict(text=m.group(0), value=val, dec=dec, exp=_ival(m.group("e")) if m.group("e") else None,
+                         pct=bool(m.group("pct")), signed=bool(sign)))
+    return toks
+
+
+def _match_one(c, v, dec, exp, integer_only):
+    if v == 0:
+        return c == 0
+    if exp is not None:
+        if c == 0:
+            return False
+        return abs(round(c / 10.0 ** exp, dec) - v) <= 1e-9 * max(1.0, abs(v))
+    if integer_only and abs(c - round(c)) > 1e-9:
+        return False
+    return abs(round(c, dec) - v) <= 1e-9 * max(1.0, abs(v))
+
+
+def token_matches(tok, cands):
+    v, dec, exp = tok["value"], tok["dec"], tok["exp"]
+    for c in cands:
+        if c is None or math.isnan(c) or math.isinf(c):
+            continue
+        for cc in ([c] if tok["signed"] else [c, -c]):
+            if exp is not None:
+                if tok["text"].lstrip("-−–").startswith("10") and v == 1.0 and exp is not None and dec == 0:
+                    pass
+                if _match_one(cc, v if not tok["signed"] else v, dec, exp, False):
+                    return True
+            elif tok["pct"]:
+                if _match_one(cc, v, dec, None, False) or _match_one(cc, v / 100.0, dec + 2, None, False):
+                    return True
+            elif _match_one(cc, v, dec, None, dec == 0):
+                return True
+    return False
+
+
+# -------------------------------------------------------------- bibliography
+def parse_bib(text: str):
+    entries = {}
+    heads = list(re.finditer(r"@(\w+)\s*\{\s*([^,\s]+)\s*,", text))
+    for i, h in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        body = text[h.end():end]
+        fields = {}
+        for fm in re.finditer(r"(\w+)\s*=\s*(\{(?:[^{}]|\{[^{}]*\})*\}|\"[^\"]*\"|[\w.\-]+)", body):
+            val = fm.group(2).strip()
+            if val[:1] in "{\"":
+                val = val[1:-1]
+            fields[fm.group(1).lower()] = val.strip()
+        entries[h.group(2)] = {"type": h.group(1).lower(), **fields}
+    return entries
+
+
+def raw_response_text(run: Path):
+    d = safe_path(run, REL["dbdir"])
+    chunks = []
+    if d.is_dir():
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and p.name not in ("query_log.json", "id_map.csv") and not p.is_symlink():
+                try:
+                    chunks.append(p.read_bytes()[:50_000_000].decode("utf-8", "replace"))
+                except OSError:
+                    pass
+    return "\n".join(chunks)
+
+
+# ------------------------------------------------------------------- audit
+def load_context(run: Path):
+    ctx = {"missing": []}
+
+    def j(key):
+        try:
+            p = safe_path(run, REL[key])
+            return read_json(p) if p.is_file() else None
+        except (ValueError, json.JSONDecodeError):
+            return None
+
+    ctx["design"] = j("design") or {}
+    ctx["summary"] = j("summary") or {}
+    ctx["plan"] = j("plan") or {}
+    ctx["sens"] = j("sens") or {}
+    ctx["thr"] = j("thr") or {}
+    ctx["thrgate"] = j("thrgate") or {}
+    ctx["manifest"] = j("manifest") or {}
+    ctx["samples"] = []
+    sp = run / REL["samples"]
+    if sp.is_file():
+        ctx["samples"] = read_csv(sp)[1]
+    ctx["gates"] = []
+    rv = run / "05_review"
+    if rv.is_dir():
+        for p in sorted(rv.glob("critic_gate_stage*_r*.json")):
+            try:
+                g = read_json(p)
+                g["_path"] = f"05_review/{p.name}"
+                ctx["gates"].append(g)
+            except json.JSONDecodeError:
+                pass
+    s2 = [g for g in ctx["gates"] if g.get("stage") == "stage2"]
+    ctx["gate2"] = max(s2, key=lambda g: g.get("round", 0)) if s2 else None
+    cnt = Counter(r.get("condition", "") for r in ctx["samples"])
+    ctx["cond_counts"] = dict(cnt)
+    nums = [fnum(ctx["design"].get("residual_df")), float(len(ctx["samples"])) if ctx["samples"] else None,
+            float(len(cnt)) if cnt else None, fnum(ctx["summary"].get("features_tested")),
+            fnum(ctx["gate2"].get("round")) if ctx["gate2"] else None] + [float(v) for v in cnt.values()]
+    ctx["numbers"] = [n for n in nums if n is not None]
+    ctx["integration"] = (run / REL["harm"]).is_file()
+    return ctx
+
+
+def row_numbers(row):
+    out = []
+    for v in row.values():
+        n = fnum(v)
+        if n is not None:
+            out.append(n)
+    return out
+
+
+def check_stage2(run, ctx, A, de, mc, idmap):
+    src = REL["claims2"]
+    p = safe_path(run, src)
+    if not p.is_file():
+        A.add(src, "", "", "", "stage2_claims_table_present", "exists", "missing", "FAIL", "Stage 2 claims table not found")
+        return 0
+    cols, rows = read_csv(p)
+    need = ["feature_id", "log2FoldChange", "lfcSE", "padj"]
+    miss = [c for c in need if c not in cols]
+    if miss:
+        A.add(src, "", "", "", "stage2_required_columns", ",".join(need), ",".join(cols), "FAIL", f"missing {miss}")
+        return len(rows)
+    for i, r in enumerate(rows, 1):
+        fid = r["feature_id"].strip()
+        cid = f"stage2_row{i}"
+        d = de.find(fid)[:2] if de else []
+        sym = ""
+        if len(d) != 1:
+            A.add(src, cid, fid, "", "s2_feature_exists", "exactly 1 row in differential_expression.csv",
+                  f"{len(d)} rows", "FAIL")
+            continue
+        A.add(src, cid, fid, "", "s2_feature_exists", "1 row in differential_expression.csv", "1 row", "PASS")
+        d = d[0]
+        for col, dcol in (("log2FoldChange", "log2FoldChange"), ("lfcSE", "lfcSE"), ("padj", "padj")):
+            a, b = fnum(r[col]), fnum(d.get(dcol))
+            A.add(src, cid, fid, "", f"s2_{col}_match", fmt(d.get(dcol)), r[col], "PASS" if eq(a, b) else "FAIL",
+                  "" if eq(a, b) else "stored value differs from differential_expression.csv")
+        if mc:
+            m = mc.find(fid)
+            if len(m) != 1:
+                A.add(src, cid, fid, "", "s2_method_comparison", "1 row in method_comparison.csv", f"{len(m)} rows", "FAIL")
+            else:
+                m = m[0]
+                ok1 = eq(fnum(r["log2FoldChange"]), fnum(m.get("log2FoldChange_pydeseq2")))
+                ok2 = eq(fnum(r["padj"]), fnum(m.get("padj_pydeseq2")))
+                A.add(src, cid, fid, "", "s2_method_comparison", f"{m.get('log2FoldChange_pydeseq2')}|{m.get('padj_pydeseq2')}",
+                      f"{r['log2FoldChange']}|{r['padj']}", "PASS" if ok1 and ok2 else "FAIL",
+                      "" if ok1 and ok2 else "pydeseq2 columns of method_comparison.csv disagree")
+        im = idmap.find(fid) if idmap else []
+        if im and im[0].get("status", "").strip() == "mapped" and im[0].get("symbol", "").strip():
+            sym = im[0]["symbol"].strip()
+            A.add(src, cid, fid, sym, "s2_symbol_lookup", "mapped in id_map.csv", sym, "PASS")
+        else:
+            A.add(src, cid, fid, "", "s2_symbol_lookup", "mapped in id_map.csv", "unmapped", "WARN",
+                  "no mapped symbol in id_map.csv")
+    return len(rows)
+
+
+def check_bib(run, A):
+    src = REL["bib"]
+    try:
+        p = safe_path(run, src)
+    except ValueError:
+        return {}, ""
+    if not p.is_file():
+        A.add(src, "", "", "", "bib_present", "exists", "missing", "WARN", "citation.bib not found")
+        return {}, ""
+    bib = parse_bib(p.read_text(encoding="utf-8", errors="replace"))
+    raw = raw_response_text(run)
+    for key, e in bib.items():
+        has_year = bool(e.get("year"))
+        ok = bool(e.get("title")) and (has_year or (e["type"] == "misc" and (e.get("note") or e.get("urldate"))))
+        A.add(src, "", "", "", "bib_entry_fields", "title and year (or misc note/urldate)",
+              f"{key}:{'ok' if ok else 'incomplete'}", "PASS" if ok else "FAIL", "" if ok else f"{key} lacks required fields")
+        if "pmid" in e:
+            pm = e["pmid"].strip()
+            if not pm.isdigit():
+                A.add(src, "", "", "", "bib_pmid_traceable", "numeric pmid", pm, "FAIL", f"{key}: non-numeric pmid")
+            else:
+                found = re.search(rf"(?<!\d){pm}(?!\d)", raw) is not None
+                A.add(src, "", "", "", "bib_pmid_traceable", f"PMID {pm} in saved db_queries response", "found" if found else "absent",
+                      "PASS" if found else "FAIL", "" if found else "citation not traceable to a saved query response")
+    return bib, raw
+
+
+def check_stage4(run, ctx, A, de, idmap, bib, raw):
+    src = REL["claims4"]
+    p = safe_path(run, src)
+    if not p.is_file():
+        A.add(src, "", "", "", "stage4_claims_present", "exists", "absent", "WARN", "scientific_claims.csv absent (Stage 4 not run)")
+        return []
+    cols, rows = read_csv(p)
+    miss = [c for c in S4_COLS if c not in cols]
+    A.add(src, "", "", "", "required_columns", ",".join(S4_COLS), ",".join(cols), "FAIL" if miss else "PASS",
+          f"missing {miss}" if miss else "")
+    if miss:
+        return []
+    ids = Counter(r["claim_id"].strip() for r in rows)
+    for r in rows:
+        cid, fid, sym = r["claim_id"].strip(), r["feature_id"].strip(), r["symbol"].strip()
+
+        def add(check, exp, obs, st, detail=""):
+            A.add(src, cid, fid, sym, check, exp, obs, st, detail)
+
+        add("claim_id_unique", "unique non-empty", ids[cid], "PASS" if cid and ids[cid] == 1 else "FAIL")
+        tier = r["evidence_tier"].strip()
+        add("evidence_tier_valid", "|".join(sorted(TIERS)), tier, "PASS" if tier in TIERS else "FAIL")
+        if tier in INTEGRATION_TIERS:
+            add("tier_requires_integration", "harmonization_manifest.json for replicated tiers",
+                "present" if ctx["integration"] else "absent", "PASS" if ctx["integration"] else "FAIL",
+                "" if ctx["integration"] else "no Stage 3 integration in this run")
+        else:
+            add("tier_requires_integration", "n/a", tier, "PASS")
+        # source table
+        stbl, jdata, tbl = r["source_table"].strip(), None, None
+        try:
+            sp = safe_path(run, stbl)
+            ok = sp.is_file()
+            add("source_table_in_run", "existing file inside run", stbl, "PASS" if ok else "FAIL", "" if ok else "file not found")
+        except ValueError as e:
+            sp, ok = None, False
+            add("source_table_in_run", "existing file inside run", stbl, "FAIL", str(e))
+        if ok:
+            try:
+                if sp.suffix.lower() == ".json":
+                    jdata = read_json(sp)
+                else:
+                    tbl = get_table(sp)
+            except Exception as e:  # noqa: BLE001
+                ok = False
+                add("source_table_readable", "parseable", stbl, "FAIL", str(e)[:120])
+        cands = [fnum(r["effect_size"]), fnum(r["fdr"]), fnum(r["metric_value"]), fnum(fid)] + [float(x) for x in ctx["numbers"]] \
+            + CONSTANTS
+        gene = bool(fid and (r["effect_column"].strip() or r["fdr_column"].strip()))
+        metric = bool(r["metric_key"].strip())
+        if not gene and not metric:
+            add("claim_kind", "gene-level or summary-level", "neither", "FAIL", "needs feature_id+effect_column/fdr_column or metric_key")
+        if gene:
+            hit = tbl.find(fid) if (ok and tbl) else []
+            if not ok or tbl is None:
+                add("gene_feature_exists", "feature in source_table", fid, "FAIL", "source table unavailable")
+            elif len(hit) != 1:
+                add("gene_feature_exists", "exactly 1 row", f"{len(hit)} rows", "FAIL")
+            else:
+                add("gene_feature_exists", "1 row", "1 row", "PASS")
+                row = hit[0]
+                cands += row_numbers(row)
+                for lab, ccol, vcol in (("effect", "effect_column", "effect_size"), ("fdr", "fdr_column", "fdr")):
+                    col = r[ccol].strip()
+                    if not col:
+                        if r[vcol].strip():
+                            add(f"gene_{lab}_match", "column named", "blank", "FAIL", f"{ccol} blank but {vcol} stored")
+                        continue
+                    if col not in row:
+                        add(f"gene_{lab}_match", f"column {col}", "absent", "FAIL")
+                        continue
+                    a, b = fnum(r[vcol]), fnum(row[col])
+                    add(f"gene_{lab}_match", row[col], r[vcol], "PASS" if eq(a, b) else "FAIL",
+                        "" if eq(a, b) else f"stored {vcol} differs from {col}")
+        if fid and fid.isdigit() and (gene or sym):
+            im = idmap.find(fid) if idmap else []
+            mapped = [x for x in im if x.get("status", "").strip() == "mapped"]
+            if mapped:
+                exp = mapped[0].get("symbol", "").strip()
+                add("symbol_match", exp, sym, "PASS" if sym == exp and sym else "FAIL",
+                    "" if sym == exp else "symbol differs from id_map.csv")
+            else:
+                add("symbol_match", "mapped in id_map.csv", sym, "FAIL", "entrez id not mapped in id_map.csv")
+        elif fid:
+            add("symbol_match", "n/a", sym, "PASS", "non-gene feature, skipped")
+        if metric:
+            key, mv = r["metric_key"].strip(), r["metric_value"].strip()
+            if not ok:
+                add("metric_match", "source table", key, "FAIL", "source table unavailable")
+            elif jdata is not None:
+                try:
+                    val, parent = json_path(jdata, key)
+                    if isinstance(parent, dict):
+                        cands += [x for x in (fnum(v) for v in parent.values()) if x is not None]
+                    good = (eq(fnum(val), fnum(mv)) if fnum(val) is not None and fnum(mv) is not None
+                            else str(val).lower() == mv.lower() and not isinstance(val, (dict, list)))
+                    add("metric_match", fmt(val), mv, "PASS" if good else "FAIL", "" if good else "differs from JSON value")
+                except KeyError:
+                    add("metric_match", "dotted key resolves", key, "FAIL", "key path not found")
+            else:
+                val, hit, err = resolve_csv_metric(tbl, key, fid)
+                if err:
+                    add("metric_match", "metric_key resolves", key, "FAIL", err)
+                else:
+                    if len(hit) == 1:
+                        cands += row_numbers(hit[0])
+                    good = (eq(fnum(val), fnum(mv)) if fnum(val) is not None and fnum(mv) is not None else val.strip() == mv)
+                    add("metric_match", val, mv, "PASS" if good else "FAIL",
+                        ("" if good else "differs from table value") + (f" ({len(hit)} rows agree)" if len(hit) > 1 else ""))
+        # statement numbers
+        keys = [k for k in re.split(r"[;,|\s]+", r["citation_keys"].strip()) if k]
+        toks = extract_numbers(r["statement"], list(keys) + [cid, fid if not fid.isdigit() else ""])
+        bad = [t["text"] for t in toks if not token_matches(t, cands)]
+        add("statement_numbers", f"{len(toks)} numeric tokens verified", f"{len(toks) - len(bad)} verified",
+            "FAIL" if bad else "PASS", ("unverified number: " + ", ".join(bad[:6])) if bad else "")
+        # citations
+        if keys:
+            miss = [k for k in keys if k not in bib]
+            add("citation_keys_in_bib", ";".join(keys), "missing " + ";".join(miss) if miss else "all present",
+                "FAIL" if miss else "PASS")
+            for k in keys:
+                e = bib.get(k)
+                if not e or "pmid" not in e:
+                    continue
+                pm = e["pmid"].strip()
+                found = pm.isdigit() and re.search(rf"(?<!\d){pm}(?!\d)", raw) is not None
+                add("citation_traceable", f"PMID {pm} in saved response", "found" if found else "absent",
+                    "PASS" if found else "FAIL", "" if found else "citation not traceable to a saved query response")
+        else:
+            add("citation_keys_in_bib", "none cited", "none", "PASS")
+        # causal language
+        own = strip_cited_titles(r["statement"], keys, bib)
+        m = CAUSAL_FAIL.search(own)
+        if m:
+            add("causal_language", "no causal verbs", m.group(0), "FAIL", "causal verb in statement")
+        else:
+            w = CAUSAL_WARN.search(own)
+            add("causal_language", "no causal verbs", w.group(0) if w else "none", "WARN" if w else "PASS",
+                "possible causal wording" if w else "")
+        # small-sample caveat
+        if tier == "SINGLE_STUDY_ONLY" and gene:
+            ok_c = bool(SMALL_N.search(r["caveats"]))
+            add("small_sample_caveat", "caveats mention n = 2 or residual_df", "present" if ok_c else "absent",
+                "PASS" if ok_c else "FAIL")
+    return rows
+
+
+def run_audit(run: Path, out_dir: Path):
+    A = Audit()
+    ctx = load_context(run)
+    for lab, k in (("design_gate", "design"), ("samples", "samples"), ("analysis_summary", "summary")):
+        ok = (run / REL[k]).is_file()
+        A.add(REL[k], "", "", "", f"context_{lab}", "exists", "present" if ok else "missing", "PASS" if ok else "WARN")
+    rdf = fnum(ctx["design"].get("residual_df"))
+    A.add(REL["design"], "", "", "", "context_residual_df", "numeric residual_df", fmt(rdf), "PASS" if rdf is not None else "WARN")
+    A.add("05_review/", "", "", "", "context_stage2_gate", "critic_gate_stage2_r*.json present",
+          f"round {ctx['gate2'].get('round')} {ctx['gate2'].get('gate_status')}" if ctx["gate2"] else "absent",
+          "PASS" if ctx["gate2"] else "WARN", "" if ctx["gate2"] else "no Stage 2 critic gate file yet")
+    de = mc = idmap = None
+    for k in ("de", "mc", "idmap"):
+        pth = safe_path(run, REL[k])
+        if pth.is_file():
+            t = get_table(pth)
+            if k == "de":
+                de = t
+            elif k == "mc":
+                mc = t
+            else:
+                idmap = t
+        else:
+            A.add(REL[k], "", "", "", f"input_{k}_present", "exists", "missing", "FAIL" if k == "de" else "WARN")
+    n2 = check_stage2(run, ctx, A, de, mc, idmap)
+    bib, raw = check_bib(run, A)
+    rows4 = check_stage4(run, ctx, A, de, idmap, bib, raw)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / "claim_audit.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=AUDIT_COLS)
+        w.writeheader()
+        w.writerows(A.rows)
+    inputs = {}
+    for k, rel in REL.items():
+        pth = run / rel
+        if pth.is_file() and not pth.is_symlink():
+            inputs[rel] = sha256_file(pth)
+    for g in ctx["gates"]:
+        inputs[g["_path"]] = sha256_file(run / g["_path"])
+    cnt = A.counts()
+    summary = OrderedDict([
+        ("status", "FAIL" if cnt.get("FAIL") else "PASS"),
+        ("checks_total", len(A.rows)), ("pass", cnt.get("PASS", 0)), ("warn", cnt.get("WARN", 0)), ("fail", cnt.get("FAIL", 0)),
+        ("stage2_claims", n2), ("stage4_claims", len(rows4)),
+        ("stage4_tiers", dict(Counter(r["evidence_tier"] for r in rows4))),
+        ("integration_present", ctx["integration"]),
+        ("inputs_sha256", inputs),
+        ("checked_at_utc", datetime.now(timezone.utc).isoformat(timespec="seconds")),
+    ])
+    (out_dir / "claim_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    write_trace(run, out_dir, ctx, A, rows4)
+    return A, summary
+
+
+# ------------------------------------------------------------------- trace
+def _md(s):
+    return str(s).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def write_trace(run, out_dir, ctx, A, rows4):
+    L = []
+    c = lambda rel: f" [`{rel}`]"  # noqa: E731
+    man, summ, des, plan = ctx["manifest"], ctx["summary"], ctx["design"], ctx["plan"]
+    L += ["# Trace (generated deterministically by scripts/audit_claims.py)", "",
+          "Every value below is read from the run file cited next to it.", ""]
+    L += ["## 1. Data handling & intake", ""]
+    for lab, v, rel in [("Accession", man.get("accession"), REL["manifest"]),
+                        ("NCBI taxon id", plan.get("ncbi_taxon_id"), REL["plan"]),
+                        ("Source file", man.get("source_filename"), REL["manifest"]),
+                        ("Archive bytes", man.get("archive_bytes"), REL["manifest"]),
+                        ("Local SHA-256", man.get("local_sha256"), REL["manifest"]),
+                        ("Verification", man.get("verification"), REL["manifest"]),
+                        ("Official Content-Length", (man.get("size_evidence") or {}).get("official_content_length"), REL["manifest"]),
+                        ("filelist.txt status", (man.get("size_evidence") or {}).get("filelist_status"), REL["manifest"]),
+                        ("Source samples", summ.get("source_samples"), REL["summary"]),
+                        ("Samples analysed", len(ctx["samples"]) if ctx["samples"] else None, REL["samples"]),
+                        ("Samples per condition", json.dumps(ctx["cond_counts"], sort_keys=True) if ctx["cond_counts"] else None,
+                         REL["samples"]),
+                        ("Features in source", summ.get("features_source"), REL["summary"])]:
+        L.append(f"- {lab}: {v if v is not None else 'not recorded'}{c(rel)}")
+    L += ["", "## 2. Method selection", ""]
+    thr = ctx["thr"]
+    for lab, v, rel in [("Design", summ.get("design"), REL["summary"]),
+                        ("Contrast (numerator vs denominator)", f"{des.get('numerator')} vs {des.get('denominator')}", REL["design"]),
+                        ("Model rank", des.get("model_rank"), REL["design"]),
+                        ("Primary engine", "PyDESeq2 (table: 04_results/differential_expression.csv)", REL["summary"]),
+                        ("Sensitivity engine", "edgeR (04_results/edger_results.csv; comparison in method_comparison.csv)", REL["summary"]),
+                        ("Filter min_count", thr.get("min_count"), REL["thr"]),
+                        ("Filter min_samples", thr.get("min_samples"), REL["thr"]),
+                        ("Threshold gate status", ctx["thrgate"].get("status"), REL["thrgate"]),
+                        ("Features tested", summ.get("features_tested"), REL["summary"]),
+                        ("Features FDR < 0.05 (PyDESeq2)", summ.get("features_fdr_lt_0_05"), REL["summary"])]:
+        L.append(f"- {lab}: {v if v is not None else 'not recorded'}{c(rel)}")
+    L += ["", "## 3. Statistical rigor & confounder control", ""]
+    L.append(f"- Design gate status: {des.get('status')}; contrast estimable: {des.get('contrast_estimable')}{c(REL['design'])}")
+    L.append(f"- Residual degrees of freedom: {des.get('residual_df')}{c(REL['design'])}")
+    L.append(f"- Biological units per condition: {json.dumps(summ.get('biological_units_per_condition'), sort_keys=True)}{c(REL['summary'])}")
+    L.append(f"- Batch / donor columns: {des.get('batch_col')} / {des.get('donor_col')}{c(REL['design'])}")
+    if ctx["gates"]:
+        for g in ctx["gates"]:
+            L.append(f"- Critic gate {g.get('stage')} round {g.get('round')}: {g.get('gate_status')} "
+                     f"(fixture={g.get('fixture')}, tier A blockers={g.get('tier_a_blocking_count')}, "
+                     f"LLM blockers={g.get('llm_blocking_count')}){c(g['_path'])}")
+    else:
+        L.append(f"- Critic gate files: none found under 05_review/{c('05_review/')}")
+    sens = ctx["sens"]
+    if sens:
+        for k in ("nonzero_direction_agreement", "lfc_spearman", "median_absolute_log2fc_difference", "pydeseq2_fdr_lt_0_05",
+                  "edger_fdr_lt_0_05", "both_fdr_lt_0_05", "shared_opposite_direction"):
+            L.append(f"- Sensitivity {k}: {sens.get(k)}{c(REL['sens'])}")
+    rdf = des.get("residual_df")
+    L.append(f"- Small-sample caveat: residual_df = {rdf}; biological units per condition = "
+             f"{json.dumps(summ.get('biological_units_per_condition'), sort_keys=True)}; dispersion estimates are "
+             f"low-power{c(REL['design'])}{c(REL['summary'])}")
+    L += ["", "## 4. Biological interpretation", ""]
+    if not rows4:
+        L.append(f"- `{REL['claims4']}` is absent or empty: no Stage 4 claims were audited.")
+    else:
+        worst = {}
+        order = {"PASS": 0, "WARN": 1, "FAIL": 2}
+        for r in A.rows:
+            if r["source_file"] == REL["claims4"] and r["claim_id"]:
+                if order[r["status"]] >= order.get(worst.get(r["claim_id"], "PASS"), 0):
+                    worst[r["claim_id"]] = r["status"]
+        tiers = Counter(r["evidence_tier"] for r in rows4)
+        L.append(f"- Claims per evidence tier: {json.dumps(dict(sorted(tiers.items())))}{c(REL['claims4'])}")
+        L += ["", "| claim_id | tier | statement | audit status |", "|---|---|---|---|"]
+        for r in rows4:
+            L.append(f"| {_md(r['claim_id'])} | {_md(r['evidence_tier'])} | {_md(r['statement'])} | {worst.get(r['claim_id'].strip(), 'PASS')} |")
+        L.append(f"\nAudit statuses from `claim_audit.csv`; claims table: `{REL['claims4']}`.")
+    try:
+        qlog = read_json(safe_path(run, REL["qlog"])) if (run / REL["qlog"]).is_file() else []
+    except (ValueError, json.JSONDecodeError):
+        qlog = []
+    L.append("")
+    if isinstance(qlog, list) and qlog:
+        hosts = {}
+        for q in qlog:
+            h = re.sub(r"^https?://([^/]+).*$", r"\1", str(q.get("url", "")))
+            d = str(q.get("utc_timestamp", ""))[:10]
+            e = hosts.setdefault(h, {"n": 0, "dates": set()})
+            e["n"] += 1
+            e["dates"].add(d)
+        L.append(f"Databases queried{c(REL['qlog'])}:")
+        for h in sorted(hosts):
+            L.append(f"- {h}: {hosts[h]['n']} queries on {', '.join(sorted(hosts[h]['dates']))}")
+    else:
+        L.append(f"- No database query log found at `{REL['qlog']}`.")
+    L += ["", "## 5. Scientific reasoning & limitations", ""]
+    if rows4:
+        seen = OrderedDict()
+        for r in rows4:
+            cv = r["caveats"].strip()
+            if cv:
+                seen.setdefault(cv, []).append(r["claim_id"])
+        for cv, ids in seen.items():
+            L.append(f"- Caveat ({', '.join(ids)}): {_md(cv)}{c(REL['claims4'])}")
+    else:
+        L.append(f"- `{REL['claims4']}` absent: no Stage 4 caveats to list.")
+    pp = run / REL["proposal"]
+    if pp.is_file():
+        txt = pp.read_text(encoding="utf-8", errors="replace").splitlines()
+        heads = [i for i, ln in enumerate(txt) if re.match(r"^#+\s", ln)]
+        for i in heads:
+            if re.search(r"caveat|limitation", txt[i], re.I):
+                L.append(f"- Stage 2 proposal heading: {txt[i].lstrip('# ').strip()}{c(REL['proposal'])}")
+    else:
+        L.append(f"- No Stage 2 proposal at `{REL['proposal']}`.")
+    L.append(f"- Integration across studies: {'present' if ctx['integration'] else 'none (single study; replicated tiers not permitted)'}"
+             f"{c(REL['harm'])}")
+    (out_dir / "trace.md").write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------- self-test
+def _w(p: Path, text: str):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def _write_csv(p: Path, cols, rows):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def build_synthetic(run: Path):
+    d = run / "04_results"
+    _write_csv(d / "differential_expression.csv", ["feature_id", "baseMean", "log2FoldChange", "lfcSE", "stat", "pvalue", "padj"], [
+        dict(feature_id="100", baseMean="5000.5", log2FoldChange="8.592868199162348", lfcSE="0.19467054778440213", stat="44.1",
+             pvalue="0.0", padj="0.0"),
+        dict(feature_id="200", baseMean="120.25", log2FoldChange="-3.14159", lfcSE="0.5", stat="-6.2", pvalue="1e-9", padj="1.2e-5"),
+        dict(feature_id="300", baseMean="10", log2FoldChange="0.1", lfcSE="0.3", stat="0.3", pvalue="0.7", padj="0.9")])
+    _write_csv(d / "method_comparison.csv", ["feature_id", "log2FoldChange_pydeseq2", "padj_pydeseq2", "log2FoldChange_edger",
+                                             "padj_edger", "classification"], [
+        dict(feature_id="100", log2FoldChange_pydeseq2="8.592868199162348", padj_pydeseq2="0.0", log2FoldChange_edger="8.6",
+             padj_edger="0.0", classification="both"),
+        dict(feature_id="200", log2FoldChange_pydeseq2="-3.14159", padj_pydeseq2="1.2e-5", log2FoldChange_edger="-3.1",
+             padj_edger="2e-5", classification="both")])
+    _write_csv(d / "claims_table.csv", ["feature_id", "log2FoldChange", "lfcSE", "padj"], [
+        dict(feature_id="100", log2FoldChange="8.592868199162348", lfcSE="0.19467054778440213", padj="0.0"),
+        dict(feature_id="200", log2FoldChange="-3.14159", lfcSE="0.5", padj="1.2e-5")])
+    _write_csv(d / "db_queries" / "id_map.csv", ["entrez_id", "symbol", "ensembl_gene_id", "name", "taxid", "source",
+                                                 "source_version", "query_date_utc", "status"], [
+        dict(entrez_id="100", symbol="Csn2", ensembl_gene_id="ENSMUSG1", name="casein beta", taxid="10090", source="ncbi",
+             source_version="v", query_date_utc="2026-12-11", status="mapped"),
+        dict(entrez_id="200", symbol="Wap", ensembl_gene_id="ENSMUSG2", name="whey acidic protein", taxid="10090", source="ncbi",
+             source_version="v", query_date_utc="2026-12-11", status="mapped")])
+    _w(d / "db_queries" / "pubmed_1.json", '{"result": {"12345678": {"title": "Example"}}}')
+    _w(d / "db_queries" / "query_log.json", json.dumps([{"url": "https://eutils.ncbi.nlm.nih.gov/x", "status": 200,
+                                                         "utc_timestamp": "2026-12-11T01:00:00+00:00",
+                                                         "response_file": "pubmed_1.json"}]))
+    _w(d / "citation.bib", "@article{smith2015,\n title={Mammary biology},\n author={Smith, A},\n year={2015},\n pmid={12345678}\n}\n"
+       "@misc{ncbigene,\n title={NCBI Gene},\n note={Accessed 2026-12-11},\n urldate={2026-12-11}\n}\n")
+    _w(d / "analysis_summary.json", json.dumps({"features_tested": 14631, "edgeR_sensitivity": {"lfc_spearman": 0.9991804567976142,
+                                                                                              "both": 6505}}))
+    _w(run / "01_download" / "design_gate.json", json.dumps({"residual_df": 3, "numerator": "lactating", "denominator": "pregnant",
+                                                             "status": "PASS"}))
+    _write_csv(run / "01_download" / "samples.csv", ["sample_id", "geo_id", "condition", "unit"],
+               [dict(sample_id=f"S{i}", geo_id=f"GSM{i}", condition=c, unit=f"u{i}") for i, c in
+                enumerate(["virgin", "virgin", "pregnant", "pregnant", "lactating", "lactating"])])
+    _w(run / "05_review" / "critic_gate_stage2_r1.json", json.dumps({"stage": "stage2", "round": 1, "gate_status": "PASS",
+                                                                     "fixture": False}))
+    cols = S4_COLS
+    base = dict(loso_stable="", citation_keys="smith2015", caveats="n = 2 per group; residual_df = 3", source_table="04_results/differential_expression.csv")
+    claims = [
+        dict(base, claim_id="C1", statement="Csn2 is higher in lactating than pregnant samples (log2 fold change 8.59, padj below numerical precision; n = 2 per condition).",
+             evidence_tier="SINGLE_STUDY_ONLY", feature_id="100", symbol="Csn2", effect_column="log2FoldChange",
+             effect_size="8.592868199162348", fdr_column="padj", fdr="0.0", metric_key="", metric_value=""),
+        dict(base, claim_id="C2", statement="Wap log2 fold change -3.14 with padj 1.2e-5 (residual_df = 3).",
+             evidence_tier="SINGLE_STUDY_ONLY", feature_id="200", symbol="Wap", effect_column="log2FoldChange",
+             effect_size="-3.14159", fdr_column="padj", fdr="1.2e-5", metric_key="", metric_value=""),
+        dict(base, claim_id="C3", statement="The edgeR sensitivity analysis gives a log fold change Spearman correlation of 0.999 across 14,631 tested features.",
+             evidence_tier="EXPLORATORY_HYPOTHESIS", source_table="04_results/analysis_summary.json", feature_id="", symbol="",
+             effect_column="", effect_size="", fdr_column="", fdr="", metric_key="edgeR_sensitivity.lfc_spearman",
+             metric_value="0.9991804567976142"),
+        dict(base, claim_id="C4", statement="Entrez 100 maps to Csn2 in the saved gene query.", evidence_tier="EXPLORATORY_HYPOTHESIS",
+             source_table="04_results/db_queries/id_map.csv", feature_id="100", symbol="Csn2", effect_column="", effect_size="",
+             fdr_column="", fdr="", metric_key="symbol", metric_value="Csn2", citation_keys="ncbigene"),
+        dict(base, claim_id="C5", statement="The literature query returned 22 records, including 'Mammary biology'; ranked hits agree.",
+             evidence_tier="EXPLORATORY_HYPOTHESIS", source_table="04_results/db_queries/hits.csv", feature_id="", symbol="",
+             effect_column="", effect_size="", fdr_column="", fdr="", metric_key="query_key=milk:hit_count", metric_value="22"),
+        dict(base, claim_id="C6", statement="Two retrieved records rank at or above 2 for that query.",
+             evidence_tier="EXPLORATORY_HYPOTHESIS", source_table="04_results/db_queries/hits.csv", feature_id="", symbol="",
+             effect_column="", effect_size="", fdr_column="", fdr="", metric_key="@count[query_key=milk&rank<=2]", metric_value="2"),
+    ]
+    _write_csv(d / "db_queries" / "hits.csv", ["query_key", "hit_count", "rank", "pmid", "title"], [
+        dict(query_key="milk", hit_count="22", rank="1", pmid="", title="Mammary biology"),
+        dict(query_key="milk", hit_count="22", rank="2", pmid="", title="Other"),
+        dict(query_key="milk", hit_count="22", rank="3", pmid="", title="Third"),
+        dict(query_key="other", hit_count="7", rank="1", pmid="", title="Elsewhere")])
+    _write_csv(d / "scientific_claims.csv", cols, claims)
+
+
+def _mutate_claims(run: Path, claim_id, **changes):
+    p = run / "04_results" / "scientific_claims.csv"
+    cols, rows = read_csv(p)
+    for r in rows:
+        if r["claim_id"] == claim_id:
+            r.update(changes)
+    _write_csv(p, cols, rows)
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        base = td / "base"
+        build_synthetic(base)
+
+        def audit(run):
+            _TABLES.clear()
+            A, s = run_audit(run, run / "final_handoff")
+            return A
+
+        A = audit(base)
+        assert not A.fails(), [(r["claim_id"], r["check"], r["detail"]) for r in A.fails()][:5]
+        assert (base / "final_handoff" / "trace.md").is_file()
+        assert (base / "final_handoff" / "claim_audit.csv").is_file()
+        assert eq(float("0.0"), 0.0) and not eq(float("nan"), float("nan")) and not eq(1e-300, 0.0)
+
+        def case(name, fn, check):
+            run = td / name
+            shutil.copytree(base, run)
+            shutil.rmtree(run / "final_handoff")
+            fn(run)
+            Ax = audit(run)
+            assert any(r["status"] == "FAIL" and r["check"] == check for r in Ax.fails()), \
+                f"{name}: expected FAIL on {check}, got {[(r['check']) for r in Ax.fails()]}"
+
+        case("effect", lambda r: _mutate_claims(r, "C1", effect_size="8.6"), "gene_effect_match")
+        case("fdr_tiny", lambda r: _mutate_claims(r, "C1", fdr="1e-300"), "gene_fdr_match")
+        case("nofeature", lambda r: _mutate_claims(r, "C2", feature_id="999"), "gene_feature_exists")
+        case("symbol", lambda r: _mutate_claims(r, "C2", symbol="Xyz"), "symbol_match")
+        case("bibkey", lambda r: _mutate_claims(r, "C1", citation_keys="smith2015;nokey"), "citation_keys_in_bib")
+        case("pmid", lambda r: _w(r / "04_results" / "db_queries" / "pubmed_1.json", '{"x": 1}'), "bib_pmid_traceable")
+        case("pmid_claim", lambda r: _w(r / "04_results" / "db_queries" / "pubmed_1.json", '{"x": 1}'), "citation_traceable")
+        case("number", lambda r: _mutate_claims(r, "C1", statement="Csn2 is higher (log2 fold change 8.59) in 42 transcripts; n = 2."),
+             "statement_numbers")
+        case("causal", lambda r: _mutate_claims(r, "C1", statement="Csn2 drives lactation (log2 fold change 8.59)."), "causal_language")
+        case("traversal", lambda r: _mutate_claims(r, "C2", source_table="../../etc/passwd"), "source_table_in_run")
+        case("abspath", lambda r: _mutate_claims(r, "C2", source_table="/etc/passwd"), "source_table_in_run")
+        case("tier", lambda r: _mutate_claims(r, "C1", evidence_tier="REPLICATED_CONSISTENT"), "tier_requires_integration")
+        case("caveat", lambda r: _mutate_claims(r, "C1", caveats="none"), "small_sample_caveat")
+        case("s2_value", lambda r: _write_csv(r / "04_results" / "claims_table.csv", ["feature_id", "log2FoldChange", "lfcSE", "padj"],
+                                              [dict(feature_id="100", log2FoldChange="8.59", lfcSE="0.19467054778440213", padj="0.0")]),
+             "s2_log2FoldChange_match")
+        case("metric", lambda r: _mutate_claims(r, "C3", metric_value="0.5"), "metric_match")
+        case("sel_value", lambda r: _mutate_claims(r, "C5", metric_value="23"), "metric_match")
+        case("sel_none", lambda r: _mutate_claims(r, "C5", metric_key="query_key=nope:hit_count"), "metric_match")
+        case("sel_disagree", lambda r: _mutate_claims(r, "C5", metric_key="rank>=1:hit_count"), "metric_match")
+        case("count", lambda r: _mutate_claims(r, "C6", metric_value="3"), "metric_match")
+        case("count_syntax", lambda r: _mutate_claims(r, "C6", metric_key="@count(query_key=milk)"), "metric_match")
+        # a cited title is exempt from the causal check, but only when it is exactly a cited bib title
+        case("causal_title", lambda r: _mutate_claims(r, "C5", statement="The query returned 22 records, including 'Mammary biology "
+                                                     "results in milk'.", citation_keys="smith2015"), "causal_language")
+        tt = td / "title_ok"
+        shutil.copytree(base, tt); shutil.rmtree(tt / "final_handoff")
+        _w(tt / "04_results" / "citation.bib", (tt / "04_results" / "citation.bib").read_text()
+           .replace("Mammary biology", "Prolactin loss results in impaired lactation"))
+        _mutate_claims(tt, "C5", statement="The query returned 22 records, including 'Prolactin loss results in impaired lactation'.")
+        assert not [x for x in audit(tt).fails() if x["check"] == "causal_language"], "cited title should be exempt"
+        # symlink escape
+        def symlink(r):
+            outside = td / "outside.csv"
+            outside.write_text("feature_id,padj\n100,0.0\n")
+            os.symlink(outside, r / "04_results" / "link.csv")
+            _mutate_claims(r, "C2", source_table="04_results/link.csv")
+        case("symlink", symlink, "source_table_in_run")
+        # number tokenizer sanity
+        toks = extract_numbers("GSE60450 Csn2 (Smith 2015) PMID: 123 1.2e-5, 1.2 × 10^-5, 6,603, 98%, -3.1, virgin-mouse-1", [])
+        assert sorted(t["text"] for t in toks) == sorted(["1.2e-5", "1.2 × 10^-5", "6,603", "98%", "-3.1"]), \
+            [t["text"] for t in toks]
+    print("Claim audit regression checks passed.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--run-dir")
+    ap.add_argument("--out-dir")
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test:
+        self_test()
+        return 0
+    if not a.run_dir:
+        ap.error("--run-dir required")
+    run = Path(a.run_dir).resolve()
+    out = Path(a.out_dir).resolve() if a.out_dir else run / "final_handoff"
+    A, s = run_audit(run, out)
+    print(f"claim audit {s['status']}: {s['checks_total']} checks, {s['pass']} pass, {s['warn']} warn, {s['fail']} fail "
+          f"(stage2 claims {s['stage2_claims']}, stage4 claims {s['stage4_claims']}); out: {out}")
+    for r in A.fails()[:8]:
+        print(f"FAIL {r['source_file']} {r['claim_id']} {r['check']}: {r['detail'] or r['observed']}")
+    return 1 if s["fail"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
