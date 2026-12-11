@@ -529,6 +529,9 @@ def agy_context(snapshot_dir: Path) -> tuple[str, set[str]]:
                 omitted.append((path, item["bytes"], f"over {AGY_FILE_CAP:,}-byte per-file cap"))
             continue
         if (path.startswith("proposal/") or path in {"CLAUDE.md", "learnings.md"}
+                or name in AGY_CAP_EXEMPT
+                or name in {"deep_qc_summary.json", "sensitivity_summary.json", "matrix_registry.json",
+                            "sample_qc_scorecard.csv"}
                 or name.endswith(("_gate.json", "_audit.json"))):
             priority = 0
         elif name in {"manifest.json", "study_config.json", "matrix_registry.json", "analysis_summary.json",

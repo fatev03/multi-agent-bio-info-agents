@@ -79,8 +79,11 @@ def registry(run, archive, config, filtered):
         {"path": "01_download/raw_selected_counts.csv", "scale": "raw integer counts", "permitted_use": ["QC", "count filtering"]},
     ]
     if filtered:
+        uses = ["PyDESeq2 model"]
+        if config.get("deep_qc"):
+            uses.append("edgeR TMM quasi-likelihood sensitivity model")
         matrices.append({"path": "02_qc_and_prep/counts_qced.csv", "scale": "filtered raw integer counts",
-                         "permitted_use": ["PyDESeq2 model"]})
+                         "permitted_use": uses})
     save(run / "02_qc_and_prep" / "matrix_registry.json",
          {"matrices": matrices, "exploratory_pca_scale": "log2(1 + CPM) calculated in memory"})
 
