@@ -62,9 +62,9 @@ def gate(run, cfg, matrix=None, extra=None):
              else {"thresholds": q / "qc_thresholds.json"})
     code, report = validate(files.get("counts"), files.get("metadata"), "sample_id", "condition",
                             "batch" if cfg["adjust_for_batch"] else None, files.get("thresholds"),
-                            donor_col="unit" if cfg["use_donor_block"] else None, **cfg["contrast"])
+                            donor_col="unit" if cfg["use_donor_block"] else None,
+                            modality="proteomics", unit_col="unit", **cfg["contrast"])
     report["inputs"] = bind(path, {**files, **(extra or {})})
-    report["modality"] = "bulk_proteomics"
     save(path, report)
     require(code == 0, f"{path.name} blocked: {report['errors']}")
     return report
@@ -267,7 +267,7 @@ def prepare(run, args):
     units = meta.groupby("condition").unit.nunique().to_dict()
     save(d / "feasibility_report.json", {"verdict": "GO_WITH_CAVEATS", "question": cfg["question"],
          "biological_units_per_condition": units, "biological_units": meta.unit.nunique()})
-    save(run / "execution_plan.json", {"modality": "bulk_proteomics", "runner": "scripts/run_proteomics.py",
+    save(run / "execution_plan.json", {"modality": "proteomics", "runner": "scripts/run_proteomics.py",
          "assay_id": cfg["accession"], "ncbi_taxon_id": cfg["ncbi_taxon_id"], "design": cfg["design"],
          "contrast": [cfg["contrast"][k] for k in ("numerator", "denominator")], "fixture": cfg.get("fixture", False)})
     gate(run, cfg, d / RAW)
@@ -283,8 +283,9 @@ def prepare(run, args):
 def register(run, cfg, approved):
     matrices = []
 
-    def add(path, scale, *uses):
-        matrices.append({"path": path, "scale": scale, "permitted_use": list(uses), "sha256": digest(run / path)})
+    def add(path, scale, *uses, canonical=False):
+        matrices.append({"path": path, "scale": scale, "permitted_use": list(uses),
+                         "canonical": canonical, "format": Path(path).suffix[1:], "sha256": digest(run / path)})
 
     add(f"{D}/source.tsv", "deposited linear intensities", "source replay")
     add(f"{D}/{RAW}", "linear protein intensities after ID filtering", "QC", "preprocessing")
@@ -294,16 +295,16 @@ def register(run, cfg, approved):
         add(f"{D}/precursor_intensities.csv", "filtered linear precursors", "QFeatures sensitivity")
     if approved:
         add(f"{Q}/observed_log2.csv", "normalized log2 intensities without imputation", "missingness sensitivity")
-        add(f"{Q}/{MODEL}", "normalized log2 protein intensities", "limma", "matched assay after Gate A")
-        add(f"{Q}/counts_qced.csv", "compatibility copy of log2 protein intensities, never counts",
-            "legacy stage preflight only")
-    save(run / Q / "matrix_registry.json", {"matrices": matrices})
+        add(f"{Q}/{MODEL}", "normalized log2 protein intensities", "limma", "matched assay after Gate A",
+            canonical=True)
+    save(run / Q / "matrix_registry.json", {"modality": "proteomics", "unit_level": "donor",
+                                             "unit_col": "unit", "matrices": matrices})
 
 
 # Saved verbatim in the review bundle. No study text is interpolated into R code.
 R_SCRIPT = r"""
 args <- commandArgs(TRUE)
-.libPaths(c(args[2], .libPaths()))
+.libPaths(c(args[2], .Library))
 suppressPackageStartupMessages(library(limma))
 stopifnot(requireNamespace("statmod", quietly=TRUE))
 options(digits=17)
@@ -330,10 +331,20 @@ matrix_of <- function(df, skip=1L) {
 write_matrix <- function(x, file) {
     write.csv(data.frame(feature_id=rownames(x), x, check.names=FALSE), file, row.names=FALSE, na="")
 }
+"""
+
+# Shared verbatim with the offline simulation. No truth labels enter the production fit.
+R_METHODS = r"""
 normalize <- function(z) {
     stopifnot(all(colSums(is.finite(z)) >= 2))
     if (decision$normalization == "quantile") return(normalizeQuantiles(z, ties=TRUE))
-    med <- apply(z, 2, median, na.rm=TRUE)
+    if (decision$normalization == "median_ratio") {
+        ref <- z[complete.cases(z),,drop=FALSE]
+        if (nrow(ref) < 3) stop("Median ratios need at least three fully observed reference proteins")
+        med <- apply(ref - rowMeans(ref), 2, median)
+    } else {
+        med <- apply(z, 2, median, na.rm=TRUE)
+    }
     sweep(z, 2, med - median(med), "-")
 }
 censor <- function(z) {
@@ -360,6 +371,11 @@ eligible <- function(z) {
     ok & apply(seen, 1, function(mask) sum(mask) > ncol(design) &&
                                       qr(design[mask,,drop=FALSE])$rank == ncol(design))
 }
+moderated_fit <- function(x, trend=FALSE) {
+    eBayes(lmFit(x,design), robust=TRUE, trend=trend)
+}
+"""
+R_SCRIPT += R_METHODS + r"""
 if (args[1] == "approve-qc") {
     x <- matrix_of(read_text("01_download/raw_intensities.csv"))
     x[x==0] <- NA_real_
@@ -374,7 +390,7 @@ if (args[1] == "approve-qc") {
 }
 fit_table <- function(x, name) {
     stopifnot(nrow(x) >= 3, all(eligible(x)))
-    f <- eBayes(lmFit(x,design), robust=TRUE)
+    f <- moderated_fit(x, isTRUE(decision$trend))
     p <- f$p.value[,coef_id]
     result <- data.frame(feature_id=rownames(x), log2FoldChange=f$coefficients[,coef_id],
         pvalue=p, padj=p.adjust(p,"BH"), mean_intensity=rowMeans(x,na.rm=TRUE),
@@ -388,7 +404,9 @@ fit_table(x,"differential_expression.csv")
 if (decision$imputation != "none")
     fit_table(matrix_of(read_text(paste0(qc,"observed_log2.csv"))),"no_imputation.csv")
 if (cfg$peptides) {
-    suppressPackageStartupMessages(library(QFeatures))
+    suppressPackageStartupMessages(library(QFeatures, lib.loc=.Library))
+    stopifnot(getRversion() == "4.3.2", packageVersion("QFeatures") == "1.12.0")
+    writeLines(find.package("QFeatures"), paste0(out, "QFeatures_library.txt"))
     tab <- read_text("01_download/precursor_intensities.csv")
     tab <- tab[tab$feature_id %in% rownames(x),,drop=FALSE]
     y <- matrix_of(tab, 2)
@@ -431,8 +449,9 @@ def decision(run):
     require(set(f) == {"min_completeness", "min_per_group"}
             and type(f["min_completeness"]) in (int, float) and 0 < f["min_completeness"] <= 1
             and type(f["min_per_group"]) is int and f["min_per_group"] >= 2, "Invalid completeness thresholds")
-    require(dec["normalization"] in ("median", "quantile") and dec["imputation"] in ("none", "left_censored"),
-            "Choose median/quantile and none/left_censored explicitly")
+    require(type(dec.get("trend", False)) is bool, "trend must be boolean")
+    require(dec["normalization"] in ("median_ratio", "median", "quantile") and dec["imputation"] in ("none", "left_censored"),
+            "Choose median_ratio/median/quantile and none/left_censored explicitly")
     return dec
 
 
@@ -446,6 +465,16 @@ def check_sources(run):
     return cfg
 
 
+def normalization_warning(method):
+    if method == "quantile":
+        return ("Quantile normalization can create rank-dependent shifts in unchanged proteins, "
+                "especially on small panels or when changes cluster by intensity.")
+    if method == "median":
+        return ("Sample medians can shift when proteins cross the median, even with equal numbers "
+                "of increases and decreases. Inspect offsets on a stable reference set.")
+    return ""
+
+
 def approve(run):
     d, q = run / D, run / Q
     require(not (q / "threshold_gate.json").exists(), "Already approved. Start another run to change QC")
@@ -456,12 +485,14 @@ def approve(run):
     cfg = check_sources(run)
     dec = decision(run)
     save(q / "qc_thresholds.json", dec["filter"])
+    warning = normalization_warning(dec["normalization"])
+    if warning:
+        print("QC warning:", warning)
+        event(run, "qc-analyst", "warning", warning)
     execute_r(run, "approve-qc")
-    # The current preflight requires this exact filename. It is never consumed by a count model.
-    shutil.copyfile(q / MODEL, q / "counts_qced.csv")
     register(run, cfg, approved=True)
     inputs = {p.name: p for p in (q / "qc_decision.json", q / "qc_empirical.json", q / "matrix_registry.json",
-                                   q / "filter_audit.csv", q / "observed_log2.csv", q / "counts_qced.csv",
+                                   q / "filter_audit.csv", q / "observed_log2.csv", q / MODEL,
                                    d / "manifest.json", d / "proteomics_config.json", d / RAW, run / "execution_plan.json")}
     gate(run, cfg, q / MODEL)
     gate(run, cfg, extra=inputs)
@@ -491,6 +522,12 @@ def model(run):
     blockers = load_tier_a_blockers(run, "stage2", [])
     require(not blockers, f"Stale design or thresholds: {blockers}")
     design = load(d / "design_gate.json")
+    registry = load(q / "matrix_registry.json")
+    canonical = [record["path"] for record in registry["matrices"] if record.get("canonical")]
+    require(canonical == [f"{Q}/{MODEL}"] and all(
+        (record.get("modality"), record.get("unit_level"), record.get("unit_col")) ==
+        ("proteomics", "donor", "unit") for record in (registry, design)),
+        "Expected a donor-level proteomics registry and matching design")
     require(design["inputs"]["counts"]["sha256"] == digest(q / MODEL)
             and load(q / "qc_thresholds.json") == dec["filter"], "Model matrix or thresholds differ from approval")
     scripts = out / "scripts"
@@ -500,6 +537,10 @@ def model(run):
         shutil.copy2(ROOT / "scripts" / name, scripts)
     (scripts / "02_proteomics_limma.R").write_text(R_SCRIPT)
     warnings = execute_r(run, "model")
+    trend = dec.get("trend", False)
+    warning = normalization_warning(dec["normalization"])
+    if warning:
+        warnings.append(warning)
     de = read_de(out / DE)
     proteins = table(q / MODEL, ",").feature_id
     require(de.feature_id.equals(proteins), "Model feature IDs differ from QC")
@@ -527,9 +568,10 @@ def model(run):
     contrast = [cfg["contrast"][k] for k in ("numerator", "denominator")]
     save(out / "runtime.json", {"model_warnings": warnings, "contrast": contrast, "design": cfg["design"],
          "python": sys.version, "numpy": np.__version__, "pandas": pd.__version__, "R": (out / "R_session.txt").read_text(),
-         "engine": "limma eBayes robust=TRUE", "imputation": dec["imputation"], "normalization": dec["normalization"]})
-    summary = {"modality": "bulk_proteomics", "design": cfg["design"], "contrast": contrast, "samples": sum(units.values()),
+         "engine": "limma eBayes robust=TRUE", "trend": trend, "imputation": dec["imputation"], "normalization": dec["normalization"]})
+    summary = {"modality": "proteomics", "design": cfg["design"], "contrast": contrast, "samples": sum(units.values()),
                "biological_units_per_condition": units, "residual_df": design["residual_df"], "caveat": caveat,
+               "trend": trend, "normalization_warning": warning,
                "features_source": load(q / "qc_empirical.json")["source_feature_count"], "features_tested": len(de),
                "features_fdr_lt_0_05": int((de.padj < .05).sum()), "sensitivity": sens}
     save(out / "analysis_summary.json", summary)
@@ -540,10 +582,11 @@ def model(run):
         "precursor/protein q-value evidence (both <= 0.01). Upstream cutoffs are export attestations where used. "
         f"See run/02_qc_and_prep/qc_decision.json for completeness and the empirical rationale. "
         f"Observed log2 values use {dec['normalization']} normalization and {dec['imputation']} imputation. "
+        f"{warning} "
         "Intensity dependence cannot identify MAR or MNAR. Left-censoring, when selected, draws below each "
         "sample's first percentile using a half-normal of scale 0.3 SD (seed 1729). Single imputation ignores "
         "imputation uncertainty. Only observed-data full-rank groups with residual df enter the model.\n\n"
-        f"limma moderated t, robust empirical Bayes, BH across {len(de)} protein groups. "
+        f"limma moderated t, robust empirical Bayes (trend={trend}), BH across {len(de)} protein groups. "
         "mean_intensity is on the fitted log2 scale. See run/04_results/differential_expression.csv. "
         "The first six by BH, absolute effect descending, then ID are numerical examples only. "
         "Sensitivity fits have their own BH families. QFeatures, when supplied, takes per-sample median "
@@ -606,7 +649,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="Synthetic offline workflow with mock reviewers")
     parser.add_argument("--keep-test-dir", type=Path, help="Keep self-test outputs in a fresh directory")
-    parser.add_argument("--with-peptides", action="store_true", help="Also test QFeatures (requires its R library)")
+    parser.add_argument("--with-peptides", action="store_true", help="Also test permanent QFeatures and original normalization stress cases")
     sub = parser.add_subparsers(dest="command")
     for name in ("prepare", "approve-qc", "model", "handoff"):
         cmd = sub.add_parser(name)

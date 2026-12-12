@@ -178,7 +178,10 @@ def report(output, cfg, gate):
          f"minimum per contrast group {dec['filter']['min_per_group']}. "
          f"Log2 intensities with {dec['normalization']} normalization. Imputation choice "
          f"{dec['imputation'].replace('_',' ')}. The mean is on the fitted log2 scale.")
-    line(f"Robust limma empirical Bayes moderated t-tests with {summary['residual_df']} design residual df. "
+    if summary["normalization_warning"]:
+        line(summary["normalization_warning"])
+    line(f"Robust limma empirical Bayes moderated t-tests (trend={summary['trend']}) with "
+         f"{summary['residual_df']} design residual df. "
          f"{summary['features_fdr_lt_0_05']:,} of {summary['features_tested']:,} groups had BH-adjusted "
          "p-values below 0.05. See differential_expression.csv.")
     if summary["caveat"]:

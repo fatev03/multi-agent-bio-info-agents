@@ -16,10 +16,9 @@ identifiable metadata or restricted data to external reviewers.
 ## Environment and offline replay
 
 Use Python 3.11 with the project's .venv and Rscript with limma, statmod and jsonlite.
-The runner also searches the existing .geo-qc/R-library. For peptide or precursor input,
-provide Bioconductor QFeatures in the active R library (or set R_LIBS to its absolute
-library directory). An example setup in a separate R environment is
-`BiocManager::install(c("limma","statmod","jsonlite","QFeatures"), update=FALSE, ask=FALSE)`.
+Follow env/r-packages.txt. R 4.3.2 uses the pinned .geo-qc/R-library for limma and
+statmod and its permanent framework library for QFeatures 1.12.0. Peptide fits record
+the resolved package path in 04_results/QFeatures_library.txt.
 No phase downloads dependencies. Missing sensitivity dependencies stop the fit.
 
 ```sh
@@ -27,12 +26,18 @@ No phase downloads dependencies. Missing sensitivity dependencies stop the fit.
 .venv/bin/python scripts/run_proteomics.py --self-test --with-peptides --keep-test-dir /tmp/proteomics-example
 ```
 
-The second command requires a fresh destination. Both replays use synthetic fixtures
-and mock reviewers. The optional precursor case uses real QFeatures. A TEST_PASS
+The second command requires a fresh destination and repeats the original median and
+quantile stress cases in separate folders. Both commands use synthetic fixtures and
+mock reviewers. The optional precursor case uses real QFeatures. A TEST_PASS
 cannot authorize a live handoff or a research integration. The fixture compares the
 completed fits to truth.csv only after handoff. Read the *-recovery.json files
 for true shifts and extra hits. One simulation checks plumbing and direction.
 It provides no general estimate of false discovery rate control.
+
+For paired and independent 800-protein simulations and the original false-positive
+diagnostics, use a fresh output directory with
+`.venv/bin/python studies/proteomics/calibrate.py --out /tmp/protein-calibration --replicates 200`.
+See studies/proteomics/CALIBRATION.md for assumptions and interpretation.
 
 ## 1. Prepare
 
@@ -97,15 +102,23 @@ citing the observed numbers in 02_qc_and_prep/qc_decision.json. Example structur
   "empirical_sha256": "<sha256>",
   "reason": "<observed measurements and justification for each choice>",
   "filter": {"min_completeness": 0.66, "min_per_group": 2},
-  "normalization": "median",
+  "normalization": "median_ratio",
+  "trend": false,
   "imputation": "none"
 }
 ```
 
 Choose the observed fraction across all samples and at least two observed units per
 contrast group. Per-protein full rank and positive residual df are also required.
-Review filter_audit.csv for exclusions, especially incomplete pairs. Median centering
-assumes comparable typical abundance. Quantile normalization assumes similar distributions.
+Review filter_audit.csv for exclusions, especially incomplete pairs. Prefer median_ratio
+when most complete proteins are stable. For each sample it estimates the median log2
+deviation from each complete protein's across-sample mean, then centers these offsets.
+At least three complete proteins are required. A small or biased reference set can
+still distort comparisons. Ordinary median normalization assumes comparable sample
+medians. Quantile normalization imposes comparable distributions. Both can introduce
+bias when shifts cluster by intensity, even if equally many proteins rise and fall.
+Predeclare trend=true for an intensity-dependent variance model when supported by
+diagnostics. The default is false. Robust moderation cannot repair biased normalization.
 Use left_censored only with a documented low-signal assumption. The runner then compares
 against no imputation. Never choose preprocessing by significance.
 
@@ -138,6 +151,7 @@ $py scripts/run_proteomics.py handoff --run-dir "$run"
 
 Use HANDOFF.json's integration_parent with a separately approved RNA parent in
 another run. Verify biological units, visit and condition before matching assays.
-Use the normalized intensities_qced.csv for a matched assay. counts_qced.csv is a
-byte-identical legacy preflight copy and must never enter a count model. Cross-layer
+The Wave 0 registry declares modality proteomics, unit_level donor and unit_col unit.
+After QC approval, its only canonical matrix is 02_qc_and_prep/intensities_qced.csv.
+Check the hash against the design gate before using it as a matched assay. Cross-layer
 interpretation requires its own harmonization manifest, integration validation and Gate B.

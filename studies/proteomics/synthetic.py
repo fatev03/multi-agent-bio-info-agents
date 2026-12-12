@@ -12,7 +12,7 @@ from run_proteomics import (D, Q, OUT, REV, DE, MODEL, ROOT, critic, digest, eve
 from validate_integration import verify_upstream
 
 
-def generate(folder, fmt, peptides):
+def generate(folder, fmt, peptides, *, dropout=True):
     folder.mkdir()
     cfg = {"accession": "synthetic-" + fmt, "format": fmt, "fixture": True, "ncbi_taxon_id": 9606,
            "question": "Can the pipeline recover simulated protein abundance shifts?",
@@ -33,9 +33,12 @@ def generate(folder, fmt, peptides):
         effect = 2 if i < 8 else -2 if i < 16 else 0
         abund = x + rng.normal(0, .22, 6) + np.array([0]*3 + [effect]*3)
         intensity = np.exp2(abund)
-        intensity[abund + rng.normal(0, 1, 6) < 15.5] = 0
-        if i == 17:
-            intensity[0] = 0
+        # Always draw the same noise for the matched, uncensored counterfactual.
+        mask = abund + rng.normal(0, 1, 6) < 15.5
+        if dropout:
+            intensity[mask] = 0
+            if i == 17:
+                intensity[0] = 0
         for j, run in enumerate(runs):
             for k, share in enumerate((.25, .35, .4)):
                 row = {"Run": run, "Protein.Group": group, "Precursor.Id": f"pep_{i}_{k}_2",
@@ -94,8 +97,13 @@ def wide_checks(folder, source, cfg):
 
 
 def exercise(base, peptides=False):
-    for fmt in ("maxquant", "diann-report"):
-        folder, run = base / (fmt + "-input"), base / fmt
+    cases = [("maxquant", False), ("diann-report", False)]
+    if peptides:
+        # Keep the original normalization stress cases separate from the calibrated runs.
+        cases.extend([("maxquant", True), ("diann-report", True)])
+    for fmt, stress in cases:
+        tag = fmt + ("-stress" if stress else "")
+        folder, run = base / (tag + "-input"), base / tag
         cfg, source = generate(folder, fmt, peptides)
         if fmt == "maxquant":
             wide_checks(folder, source, cfg)
@@ -115,9 +123,11 @@ def exercise(base, peptides=False):
         emp = load(empirical)
         require(emp["source_feature_count"] == 140 and emp["intensity_missingness_spearman"] < 0,
                 "ID confidence or dropout audit failed")
+        legacy_norm = "median" if fmt == "diann-report" else "quantile"
         dec = {"filter": {"min_completeness": .66, "min_per_group": 2},
-               "normalization": "median" if fmt == "diann-report" else "quantile",
-               "imputation": "none" if fmt == "diann-report" else "left_censored",
+               "normalization": legacy_norm if stress else "median_ratio",
+               "imputation": "left_censored" if stress and fmt == "maxquant" else "none",
+               "trend": False,  # Simulated log noise is independent of intensity in this fixture.
                "reason": f"Observed {emp['missing_entries']} missing values. Require two real measurements "
                          "per group to preserve replication while retaining partially detected proteins.",
                "empirical_sha256": digest(empirical), "timestamp_utc": "2000-01-01T00:00:00Z"}
@@ -129,7 +139,18 @@ def exercise(base, peptides=False):
         invoke("approve-qc")
         design = load(run / D / "design_gate.json")
         require(design["inputs"]["counts"]["sha256"] == digest(q / MODEL), "Design was not rebound")
+        registry = load(q / "matrix_registry.json")
+        validate_schema(registry, load(ROOT / "schemas/matrix_registry.schema.json"))
+        for record in (registry, design):
+            require((record["modality"], record["unit_level"], record["unit_col"]) ==
+                    ("proteomics", "donor", "unit"), "Wrong Wave 0 modality or units")
+        require([m["path"] for m in registry["matrices"] if m.get("canonical")] == [f"{Q}/{MODEL}"],
+                "Expected one canonical intensity matrix")
         invoke("model")
+        for stage in ("stage1", "stage2", "gate_a"):
+            report = load(run / ".preflight" / f"{stage}.json")
+            require(report["status"] == "PASS" and not report["fixture"], f"Native {stage} failed")
+        require(not list(run.rglob("counts_qced.csv")), "Unexpected RNA compatibility file")
         de = read_de(run / OUT / DE).set_index("feature_id")
         require((de.iloc[:8].log2FoldChange > 1).all() and (de.iloc[8:16].log2FoldChange < -1).all(),
                 "Wrong contrast or unexpected effect direction")
@@ -141,8 +162,10 @@ def exercise(base, peptides=False):
                 alt = read_de(run / OUT / "qfeatures_limma.csv").set_index("feature_id")
                 require(not np.allclose(alt.log2FoldChange, de.loc[alt.index].log2FoldChange),
                         "QFeatures fit simply reproduced the primary fit")
-        else:
+        elif stress:
             require(len(read_de(run / OUT / "no_imputation.csv")) == len(de), "Sensitivity missing")
+        require(bool(load(run / OUT / "analysis_summary.json")["normalization_warning"]) == stress,
+                "Unexpected normalization warning")
         tied = de.reset_index().head(2).assign(padj=.1, log2FoldChange=[1., -2.])
         require(select_claims(tied).iloc[0].log2FoldChange == -2, "Tie-break failed")
         invoke("handoff", "--fixture", error="No gate record")
@@ -179,7 +202,7 @@ def exercise(base, peptides=False):
             scores[file] = {"tested": len(observed), "bh_lt_005": len(hit), "unchanged_hits": extra,
                             "planted_shifts": int(truth.true_log2_shift.ne(0).sum()),
                             "recovered_with_correct_sign": recovered}
-            print(f"{fmt} {file} at BH < 0.05: {recovered}/16 true shifts, {extra} unchanged hits")
-        save(base / f"{fmt}-recovery.json", scores)
-        print(f"{fmt}: {len(de)} proteins, {len(h['artifact_sha256'])} artifacts, TEST_PASS only", flush=True)
+            print(f"{tag} {file} at BH < 0.05: {recovered}/16 true shifts, {extra} unchanged hits")
+        save(base / f"{tag}-recovery.json", scores)
+        print(f"{tag}: {len(de)} proteins, {len(h['artifact_sha256'])} artifacts, TEST_PASS only", flush=True)
     print("Bulk proteomics offline tests passed. No live review or scientific release.")
