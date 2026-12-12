@@ -18,6 +18,8 @@ jsonschema-specifications==2025.9.1
 kiwisolver==1.5.1
 legacy-api-wrap==1.5
 matplotlib==3.10.7
+mofapy2==0.7.5
+mudata==0.3.10
 narwhals==2.31.0
 natsort==8.4.0
 numcodecs==0.16.6
@@ -25,6 +27,7 @@ numpy==2.4.6
 packaging==26.4
 pandas==2.3.3
 pillow==13.0.0
+pyarrow==26.0.1
 pydeseq2==0.5.2
 pyparsing==3.3.3
 python-dateutil==4.0.0

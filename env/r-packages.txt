@@ -1,0 +1,13 @@
+# R version 4.3.2 (2023-10-31), Bioconductor 3.18, macOS arm64; recorded 2026-12-12
+# library: geo-qc = .geo-qc/R-library (hash-pinned by env/geo-qc/R-packages.tsv, scripts/install_geo_qc.py);
+#          system = R 4.3.2 framework library (QFeatures via BiocManager::install("QFeatures", update=FALSE, ask=FALSE)).
+# Load geo-qc first: .libPaths(c(".geo-qc/R-library", .libPaths()))
+package                version    library
+edgeR                  4.0.16     geo-qc
+limma                  3.58.1     geo-qc
+QFeatures              1.12.0     system
+metafor                4.8.0      system
+MultiAssayExperiment   1.28.0     system
+mixOmics               6.26.0     system
+MOFA2                  1.12.1     system
+Seurat                 5.2.1      system
