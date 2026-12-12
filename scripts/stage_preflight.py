@@ -14,6 +14,13 @@ Each check encodes a failure observed in an earlier run (see AGENT_REVIEW.md):
   * missing execution_plan.json / ncbi_taxon_id before Stage 4
   * mock TEST_PASS reviews being treated as authorisation for downstream science
 
+Multi-modal containers: a matrix_registry.json without "modality" is a legacy bulk RNA-seq registry and keeps
+the original checks. A registry that declares modality (schemas/matrix_registry.schema.json) must state
+unit_level, and every 02_qc_and_prep/ matrix must be a csv/tsv/h5ad/h5mu/rds/parquet file whose signature bytes
+match its format. Non-bulk-RNA-seq registries mark one canonical Stage 2 input instead of counts_qced.csv. For
+single-cell modalities Gate A also requires a design gate fit on biological units (validate_design.py
+--modality ... --unit-col), never on cells.
+
 Multi-parent Stage 3: when 04_results/harmonization_manifest.json declares upstream_runs, stage3, gate_b,
 stage4 and stage5 re-verify every parent's Gate A (scripts/validate_integration.py) instead of looking for
 Stage 1/2 files inside the integration directory. A single run that integrates in place is unchanged.
@@ -29,6 +36,10 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from validate_design import (MODALITIES, SINGLE_CELL_MODALITIES, UNIT_LEVELS,  # noqa: E402
+                             format_problem)
 
 ORDER = ["stage1", "stage2", "gate_a", "stage3", "gate_b", "stage4", "stage5"]
 ROOT = Path(__file__).resolve().parents[1]
@@ -209,17 +220,7 @@ def check_stage2(run: Path, rep: Report) -> None:
                 rep.err("qc_decision.json reason is empty or too short to cite the observed QC")
 
     registry = load(q / "matrix_registry.json", rep, "02_qc_and_prep/matrix_registry.json")
-    if registry is not None:
-        mats = registry.get("matrices", [])
-        if not mats:
-            rep.err("matrix_registry.json has no matrices")
-        for m in mats:
-            if not m.get("scale") or not m.get("permitted_use"):
-                rep.err(f"registry entry {m.get('path')!r} lacks scale or permitted_use")
-            elif not (run / str(m.get("path", ""))).exists():
-                rep.err(f"registry entry {m.get('path')!r} does not exist on disk")
-        if mats and not any(str(m.get("path", "")).startswith("01_download/") for m in mats):
-            rep.err("deposited/source matrix from 01_download/ is not registered in matrix_registry.json")
+    modality = check_registry(run, registry, rep) if registry is not None else "bulk_rnaseq"
 
     za = q / "zero_audit.csv"
     if not za.exists():
@@ -254,8 +255,83 @@ def check_stage2(run: Path, rep: Report) -> None:
             n_src = (empirical or {}).get("source_feature_count")
             if isinstance(n_src, int) and n_src != len(rows):
                 rep.err(f"zero_audit.csv has {len(rows)} rows but qc_empirical reports {n_src} source features")
-    if not (q / "counts_qced.csv").exists():
+    if modality == "bulk_rnaseq" and not (q / "counts_qced.csv").exists():
         rep.err("missing 02_qc_and_prep/counts_qced.csv")
+
+
+def registry_modality(run: Path) -> tuple[str, dict]:
+    try:
+        registry = json.loads((run / "02_qc_and_prep" / "matrix_registry.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "bulk_rnaseq", {}
+    if not isinstance(registry, dict):
+        return "bulk_rnaseq", {}
+    return registry.get("modality") or "bulk_rnaseq", registry
+
+
+def registry_schema_errors(registry: dict, project_root: Path) -> list[str] | None:
+    try:
+        from jsonschema import Draft202012Validator
+    except ImportError:
+        return None
+    for root in (project_root, ROOT):
+        path = root / "schemas" / "matrix_registry.schema.json"
+        if path.is_file():
+            schema = json.loads(path.read_text(encoding="utf-8"))
+            return [f"matrix_registry.json schema: {'/'.join(map(str, e.path)) or '<root>'}: {e.message}"
+                    for e in Draft202012Validator(schema).iter_errors(registry)]
+    return None
+
+
+def check_registry(run: Path, registry: dict, rep: Report) -> str:
+    """Legacy bulk checks for every registry; container, modality and canonical checks when modality is declared."""
+    mats = [m for m in registry.get("matrices", []) if isinstance(m, dict)]
+    if not mats:
+        rep.err("matrix_registry.json has no matrices")
+    for m in mats:
+        if not m.get("scale") or not m.get("permitted_use"):
+            rep.err(f"registry entry {m.get('path')!r} lacks scale or permitted_use")
+        elif not (run / str(m.get("path", ""))).exists():
+            rep.err(f"registry entry {m.get('path')!r} does not exist on disk")
+    if mats and not any(str(m.get("path", "")).startswith("01_download/") for m in mats):
+        rep.err("deposited/source matrix from 01_download/ is not registered in matrix_registry.json")
+    if "modality" not in registry:
+        return "bulk_rnaseq"  # legacy registry: original checks only
+
+    modality = registry.get("modality")
+    if modality not in MODALITIES:
+        rep.err(f"matrix_registry.json modality {modality!r} is not one of {', '.join(MODALITIES)}")
+        return "bulk_rnaseq"
+    schema = registry_schema_errors(registry, rep.project_root)
+    if schema is None:
+        rep.warn("jsonschema unavailable: matrix_registry.json structure checked by preflight rules only")
+    for error in schema or []:
+        rep.err(error)
+    unit_level = registry.get("unit_level")
+    if unit_level not in UNIT_LEVELS:
+        rep.err(f"matrix_registry.json must state unit_level ('donor' or 'cell') for modality {modality}")
+    elif unit_level == "cell" and modality not in SINGLE_CELL_MODALITIES:
+        rep.err(f"unit_level 'cell' is only valid for single-cell modalities, not {modality}")
+    for m in mats:
+        rel = str(m.get("path", ""))
+        level = m.get("unit_level")
+        if level == "cell" and (m.get("modality") or modality) not in SINGLE_CELL_MODALITIES:
+            rep.err(f"registry entry {rel!r}: unit_level 'cell' on a bulk modality")
+        if not rel.startswith("01_download/") and (run / rel).exists():
+            # deposited sources may be any archive; derived and canonical matrices must be readable containers
+            problem = format_problem(run / rel, m.get("format"))
+            if problem:
+                rep.err(f"registry entry {rel!r}: {problem}")
+        if m.get("sha256") and (run / rel).is_file() and sha256(run / rel) != m["sha256"]:
+            rep.err(f"registry entry {rel!r}: SHA-256 differs from the registry")
+    canonical = [m for m in mats if m.get("canonical") is True]
+    if modality != "bulk_rnaseq":
+        if len(canonical) != 1:
+            rep.err(f"modality {modality} needs exactly one canonical Stage 2 matrix (canonical: true), "
+                    f"found {len(canonical)}")
+        elif not str(canonical[0].get("path", "")).startswith("02_qc_and_prep/"):
+            rep.err("the canonical Stage 2 matrix must live under 02_qc_and_prep/")
+    return modality
 
 
 def check_gate_a(run: Path, rep: Report) -> None:
@@ -284,6 +360,7 @@ def check_gate_a(run: Path, rep: Report) -> None:
         runtime = json.loads((run / "04_results" / "runtime.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         pass
+    check_design_modality(run, design, rep)
     reasons = small_sample_reasons(run, design)
     if any("residual degrees of freedom" in str(w) for w in runtime.get("model_warnings", [])):
         reasons.append("the model reported poorly estimated dispersion")
@@ -294,8 +371,35 @@ def check_gate_a(run: Path, rep: Report) -> None:
                     "'Small-sample caveat' naming the residual degrees of freedom")
 
 
+def check_design_modality(run: Path, design: dict, rep: Report) -> None:
+    """Single-cell registries need a design gate fit on biological units, never on cells."""
+    modality, registry = registry_modality(run)
+    declared = design.get("modality")
+    if declared and declared != modality and "modality" in registry:
+        rep.err(f"design_gate.json modality {declared!r} differs from matrix_registry.json ({modality!r})")
+    if modality not in SINGLE_CELL_MODALITIES:
+        if design.get("unit_level") == "cell":
+            rep.err(f"design_gate.json is cell-level but modality {modality} is not single-cell")
+        return
+    if design.get("model_fit_on") != "biological_units" or declared not in SINGLE_CELL_MODALITIES:
+        rep.err(f"single-cell modality {modality}: design_gate.json was not fit on biological units; rerun "
+                "validate_design.py --modality <modality> --unit-col <donor/sample column> on the per-cell obs table")
+        return
+    units, rank, df = design.get("biological_units"), design.get("model_rank"), design.get("residual_df")
+    cells = design.get("cell_count")
+    if not all(isinstance(v, int) for v in (units, rank, df, cells)):
+        rep.err("design_gate.json lacks integer biological_units, model_rank, residual_df or cell_count")
+    elif df != units - rank:
+        rep.err(f"design_gate.json residual_df {df} != biological_units {units} - model_rank {rank} "
+                "(pseudoreplication: degrees of freedom must come from units, not cells)")
+    if registry.get("unit_col") and design.get("unit_col") != registry.get("unit_col"):
+        rep.err(f"design_gate.json unit_col {design.get('unit_col')!r} differs from the registry "
+                f"unit_col {registry.get('unit_col')!r}")
+
+
 def units_per_condition(run: Path) -> dict:
-    for rel in ("01_download/feasibility_report.json", "04_results/analysis_summary.json"):
+    for rel in ("01_download/design_gate.json", "01_download/feasibility_report.json",
+                "04_results/analysis_summary.json"):
         try:
             units = json.loads((run / rel).read_text(encoding="utf-8")).get("biological_units_per_condition")
         except (OSError, json.JSONDecodeError, AttributeError):
@@ -340,7 +444,14 @@ def require_live_pass(run: Path, stage: str, rep: Report, label: str) -> None:
 
 
 def check_upstream(run: Path, rep: Report) -> None:
-    """Multi-parent Stage 3: every declared parent must carry its own verified Gate A approval."""
+    """Multi-modal containers: a matrix_registry.json without "modality" is a legacy bulk RNA-seq registry and keeps
+the original checks. A registry that declares modality (schemas/matrix_registry.schema.json) must state
+unit_level, and every 02_qc_and_prep/ matrix must be a csv/tsv/h5ad/h5mu/rds/parquet file whose signature bytes
+match its format. Non-bulk-RNA-seq registries mark one canonical Stage 2 input instead of counts_qced.csv. For
+single-cell modalities Gate A also requires a design gate fit on biological units (validate_design.py
+--modality ... --unit-col), never on cells.
+
+Multi-parent Stage 3: every declared parent must carry its own verified Gate A approval."""
     sys.path.insert(0, str(ROOT / "scripts"))
     from validate_integration import verify_upstream
 
@@ -472,9 +583,129 @@ def run_preflight(run: Path, stage: str, fixture: bool, project_root: Path | Non
     }
 
 
+# ---------------------------------------------------------------- self-test
+
+def _self_test() -> int:
+    import tempfile
+
+    from validate_design import _HDF5, validate as validate_design
+
+    def write(path: Path, text) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text if isinstance(text, str) else json.dumps(text, indent=2), encoding="utf-8")
+        return path
+
+    def tier_a(path: Path, **extra) -> None:
+        write(path, {"kind": "design", "tier": "A", "verified": True, "status": "PASS", "errors": [], **extra})
+
+    def make_run(root: Path, name: str, registry: dict | None, files: dict) -> Path:
+        run = root / name
+        d, q = run / "01_download", run / "02_qc_and_prep"
+        write(d / "feasibility_report.json", {"verdict": "GO"})
+        write(d / "manifest.json", {"included": [{"sample_id": s} for s in ("S1", "S2", "S3", "S4")]})
+        write(d / "samples.csv", "sample_id,condition,donor\nS1,ctrl,D1\nS2,stim,D2\nS3,ctrl,D3\nS4,stim,D4\n")
+        tier_a(d / "design_gate.json", residual_df=2)
+        write(run / "execution_plan.json", {"ncbi_taxon_id": 9606})
+        write(q / "qc_empirical.json", {"source_feature_count": 2})
+        write(q / "qc_thresholds.json", {"min_cells": 10})
+        tier_a(q / "threshold_gate.json", kind="thresholds")
+        write(q / "qc_decision.json", {"timestamp_utc": "2999-01-01T00:00:00Z",
+                                       "reason": "observed median 2,400 genes per cell; cut at 200 as in qc_empirical"})
+        write(q / "zero_audit.csv", "feature_id,na_fraction\nG1,0.1\nG2,0.0\n")
+        write(d / "source.tar", b"deposited archive")
+        for rel, content in files.items():
+            write(run / rel, content)
+        if registry is not None:
+            write(q / "matrix_registry.json", registry)
+        return run
+
+    def entry(path, **extra):
+        return {"path": path, "scale": "raw counts", "permitted_use": ["QC"], **extra}
+
+    source = entry("01_download/source.tar")
+    h5 = _HDF5 + b"\0" * 64
+    parquet = b"PAR1" + b"\0" * 16 + b"PAR1"
+    with tempfile.TemporaryDirectory(prefix="preflight_selftest_") as tmp:
+        root = Path(tmp)
+        check = lambda run, stage="stage2": run_preflight(run, stage, fixture=False, project_root=ROOT)
+
+        # 1. Legacy bulk registry (no modality): unchanged; counts_qced.csv still required.
+        legacy = make_run(root, "legacy", {"matrices": [source, entry("02_qc_and_prep/counts_qced.csv")]},
+                          {"02_qc_and_prep/counts_qced.csv": "feature_id,S1\nG1,1\n"})
+        assert check(legacy)["status"] == "PASS", check(legacy)["errors"]
+        (legacy / "02_qc_and_prep/counts_qced.csv").unlink()
+        assert "missing 02_qc_and_prep/counts_qced.csv" in check(legacy)["errors"]
+
+        # 2. Multiome .h5mu canonical matrix: no counts_qced.csv needed.
+        sc_registry = {"modality": "multiome", "unit_level": "cell", "unit_col": "donor", "matrices": [
+            source, entry("02_qc_and_prep/cells_qced.h5mu", canonical=True, container_keys=["rna", "atac"])]}
+        sc = make_run(root, "multiome", sc_registry, {"02_qc_and_prep/cells_qced.h5mu": h5})
+        rep = check(sc)
+        assert rep["status"] == "PASS", rep["errors"]
+
+        # 3. Proteomics .parquet canonical matrix at donor level.
+        prot = make_run(root, "prot", {"modality": "proteomics", "unit_level": "donor", "matrices": [
+            source, entry("02_qc_and_prep/intensity_qced.parquet", canonical=True, scale="log2 LFQ intensity")]},
+            {"02_qc_and_prep/intensity_qced.parquet": parquet})
+        assert check(prot)["status"] == "PASS", check(prot)["errors"]
+
+        # 4. Failure modes: renamed CSV posing as h5mu, missing unit_level, cell level on bulk, no canonical,
+        #    declared format vs extension, registry hash drift, unknown modality.
+        bad = make_run(root, "fake_h5mu", sc_registry, {"02_qc_and_prep/cells_qced.h5mu": "gene,c1\nG1,1\n"})
+        assert any("not an HDF5 container" in e for e in check(bad)["errors"])
+        cases = [
+            ({"modality": "scrna", "matrices": [source, entry("02_qc_and_prep/x.h5ad", canonical=True)]},
+             "must state unit_level"),
+            ({"modality": "proteomics", "unit_level": "cell",
+              "matrices": [source, entry("02_qc_and_prep/x.h5ad", canonical=True)]}, "only valid for single-cell"),
+            ({"modality": "scrna", "unit_level": "cell", "matrices": [source, entry("02_qc_and_prep/x.h5ad")]},
+             "exactly one canonical"),
+            ({"modality": "scrna", "unit_level": "cell",
+              "matrices": [source, entry("02_qc_and_prep/x.h5ad", canonical=True, format="parquet")]},
+             "does not match the file extension"),
+            ({"modality": "scrna", "unit_level": "cell",
+              "matrices": [source, entry("02_qc_and_prep/x.h5ad", canonical=True, sha256="0" * 64)]},
+             "SHA-256 differs"),
+            ({"modality": "rnaseq", "matrices": [source]}, "is not one of"),
+        ]
+        for i, (registry, needle) in enumerate(cases):
+            run = make_run(root, f"bad{i}", registry, {"02_qc_and_prep/x.h5ad": h5})
+            errors = check(run)["errors"]
+            assert any(needle in e for e in errors), (needle, errors)
+
+        # 5. Gate A on a single-cell registry: a column-level (bulk-style) design gate is refused;
+        #    a donor-level gate from validate_design.py --modality multiome passes; tampered df is caught.
+        write(sc / "05_review/stage2_proposal.md", "# proposal\nSmall-sample caveat: residual degrees of freedom 2.\n")
+        write(sc / "04_results/differential_expression.csv", "feature_id,log2FoldChange,padj\nG1,1,0.01\n")
+        write(sc / "04_results/scripts/model.py", "# model\n")
+        assert any("not fit on biological units" in e for e in check(sc, "gate_a")["errors"])
+        obs = write(root / "obs.csv", "cell_id,donor,condition\n" + "".join(
+            f"{d}_c{c},{d},{k}\n" for d, k in (("D1", "ctrl"), ("D2", "stim"), ("D3", "ctrl"), ("D4", "stim"))
+            for c in range(2_500)))
+        rc, design = validate_design(None, obs, "sample_id", "condition", None, modality="multiome", unit_col="donor")
+        assert rc == 0 and design["cell_count"] == 10_000 and design["residual_df"] == 2, design
+        write(sc / "01_download/design_gate.json", design)
+        rep = check(sc, "gate_a")
+        assert rep["status"] == "PASS", rep["errors"]
+        write(sc / "01_download/design_gate.json", {**design, "residual_df": 9_998})
+        assert any("pseudoreplication" in e for e in check(sc, "gate_a")["errors"])
+        write(sc / "01_download/design_gate.json", {**design, "unit_col": "sample"})
+        assert any("differs from the registry unit_col" in e for e in check(sc, "gate_a")["errors"])
+        write(sc / "01_download/design_gate.json", {**design, "modality": "scrna"})
+        assert any("differs from matrix_registry.json" in e for e in check(sc, "gate_a")["errors"])
+    print("Stage preflight regression checks passed.")
+    return 0
+
+
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        return _self_test()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir", required=True, type=Path)
+    ap.add_argument("--self-test", action="store_true", help="Run the regression checks and exit.")
     ap.add_argument("--stage", required=True, choices=ORDER, help="The stage about to start.")
     ap.add_argument("--fixture", action="store_true",
                     help="Fixture runs: downgrade missing QC decision and mock TEST_PASS to warnings.")

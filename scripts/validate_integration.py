@@ -22,8 +22,17 @@ Checks
                independent (no shared biological units).
   regimes B*   shared-unit count recomputed from parents' samples.csv must equal the declared audit
                and be > 0; pairing must be matched/partial; B2 also requires identical contrasts.
+  regime B3_unpaired
+               single-cell parents measured on different cells (e.g. scRNA in one cohort, scATAC in
+               another): shared cell states only. shared_cell_states must be declared; the shared-unit
+               audit must equal the recomputed overlap; cross-layer cell correlation must be false and no
+               cell-level correlation outputs may be declared; donor-level correlation needs shared donors.
   regime C     pairing must be unpaired; cross-layer donor correlation must be false and no
                correlation tables may be declared.
+  containers   primary tables may be csv/tsv (optionally compressed), h5ad, h5mu, rds or parquet; the
+               declared or inferred format must match the file's signature bytes. Regime A reads effect
+               and SE columns, so it needs a tabular (csv/tsv/parquet) table.
+  cell level   cross_layer_cell_correlation is only defined for regime B3 (the same cells in every layer).
 """
 from __future__ import annotations
 
@@ -38,6 +47,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+from validate_design import infer_format, format_problem  # noqa: E402
 
 MANIFEST_REL = "04_results/harmonization_manifest.json"
 GATE_REL = "04_results/integration_gate.json"
@@ -47,6 +57,7 @@ ENGINES = {
     "B1": {"MOFA2", "mofapy2"},
     "B2": {"mixOmics"},
     "B3": {"Seurat"},
+    "B3_unpaired": {"Seurat", "scvi-tools", "scglue", "none", "side-by-side"},
     "C": {"none", "side-by-side"},
 }
 CONTAINERS = {
@@ -54,10 +65,32 @@ CONTAINERS = {
     "B1": {"MultiAssayExperiment", "MuData", "HiData"},
     "B2": {"MultiAssayExperiment", "MuData", "HiData"},
     "B3": {"SeuratObject", "MuData", "HiData"},
+    "B3_unpaired": {"SeuratObject", "MuData", "HiData", "AnnData", "none"},
     "C": {"MultiAssayExperiment", "MuData", "HiData", "none"},
 }
 R_ENGINES = {"metafor", "MOFA2", "mixOmics", "Seurat"}
 FORBIDDEN_C_KEYS = ("donor_correlation", "cross_layer_correlation", "donor_level_correlation")
+FORBIDDEN_CELL_KEYS = ("cell_correlation", "cell_level_correlation", "per_cell_correlation")
+SINGLE_CELL = {"scrna", "citeseq", "scatac", "multiome", "scrnaseq"}
+PY_ENGINES = {"mofapy2": "mofapy2", "scvi-tools": "scvi-tools", "scglue": "scglue"}
+
+
+def table_header(table: Path, fmt: str) -> list[str]:
+    """Column names of a tabular primary table; raises ValueError for non-tabular containers."""
+    if fmt in ("csv", "tsv"):
+        import bz2
+        import gzip
+        import lzma
+        opener = {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open}.get(table.suffix.lower(), open)
+        with opener(table, "rt", newline="", encoding="utf-8") as fh:
+            return next(csv.reader(fh, delimiter="," if fmt == "csv" else "\t"), [])
+    if fmt == "parquet":
+        try:
+            import pyarrow.parquet as pq
+        except ImportError as exc:
+            raise ValueError("pyarrow is required to read parquet column names") from exc
+        return list(pq.read_schema(table).names)
+    raise ValueError(f"{fmt} is a container, not an effect-size table")
 
 
 def sha256(path: Path) -> str:
@@ -150,6 +183,11 @@ def verify_upstream(manifest: dict, project_root: Path, fixture: bool) -> tuple[
         if not table.is_file():
             errors.append(f"{aid}: primary_table not found: {entry.get('primary_table')}")
             continue
+        fmt = entry.get("primary_table_format") or infer_format(table)
+        problem = format_problem(table, entry.get("primary_table_format"))
+        if problem:
+            errors.append(f"{aid}: primary_table {problem}")
+        rec["primary_table_format"] = fmt
         disk = sha256(table)
         rec["primary_table_sha256"] = disk
         if disk != entry.get("primary_table_sha256"):
@@ -206,8 +244,11 @@ def regime_errors(manifest: dict, project_root: Path) -> list[str]:
         for r in runs:
             table = resolve_run(r, project_root) / r["primary_table"]
             if table.is_file():
-                with table.open(newline="", encoding="utf-8") as fh:
-                    header = next(csv.reader(fh), [])
+                try:
+                    header = table_header(table, r.get("primary_table_format") or infer_format(table) or "csv")
+                except (ValueError, OSError, UnicodeDecodeError) as exc:
+                    errors.append(f"{r['assay_id']}: regime A needs a tabular effect table (csv/tsv/parquet): {exc}")
+                    continue
                 for col in (r.get("effect_column", "log2FoldChange"), r.get("se_column", "lfcSE")):
                     if col not in header:
                         errors.append(f"{r['assay_id']}: regime A needs column {col!r} in {r['primary_table']}")
@@ -225,6 +266,29 @@ def regime_errors(manifest: dict, project_root: Path) -> list[str]:
                 errors.append("pairing 'matched' declared but the parents' unit sets differ (declare 'partial')")
         if regime == "B2" and len(contrasts) != 1:
             errors.append("regime B2 (supervised) requires the same outcome contrast in every parent")
+    elif regime == "B3_unpaired":
+        not_sc = [r["assay_id"] for r in runs if r["modality"] not in SINGLE_CELL]
+        if not_sc:
+            errors.append(f"regime B3_unpaired compares single-cell parents only; {not_sc} are not single-cell (use regime C)")
+        if not manifest.get("shared_cell_states"):
+            errors.append("regime B3_unpaired must declare shared_cell_states: comparisons are restricted to shared cell states")
+        if audit.get("cross_layer_cell_correlation") is not False:
+            errors.append("regime B3_unpaired must declare cross_layer_cell_correlation false: the layers do not "
+                          "measure the same cells, so cell-level correlation is undefined")
+        text = json.dumps(manifest).lower().replace("cross_layer_cell_correlation", "")
+        for key in FORBIDDEN_CELL_KEYS:
+            if key in text:
+                errors.append(f"regime B3_unpaired manifest must not declare {key} outputs")
+        if missing:
+            errors.append(f"cannot audit donor overlap: no samples.csv units for {missing}")
+        elif len(shared) != audit["n_shared_units"]:
+            errors.append(f"donor_overlap_audit declares {audit['n_shared_units']} shared units; parents share {len(shared)}")
+        elif shared and audit["pairing"] == "unpaired":
+            errors.append(f"parents share {len(shared)} donors; declare pairing 'partial' or 'matched', not 'unpaired'")
+        elif not shared and audit["pairing"] != "unpaired":
+            errors.append("parents share no donors; regime B3_unpaired then requires pairing 'unpaired'")
+        if audit["cross_layer_donor_correlation"] and not shared:
+            errors.append("regime B3_unpaired: donor-level cross-layer correlation needs shared donors")
     else:  # C
         if audit["pairing"] != "unpaired":
             errors.append("regime C requires pairing 'unpaired'")
@@ -236,6 +300,9 @@ def regime_errors(manifest: dict, project_root: Path) -> list[str]:
                 errors.append(f"regime C manifest must not declare {key} outputs")
     if regime == "A" and audit["cross_layer_donor_correlation"]:
         errors.append("regime A compares study-level effects; donor-level cross-layer correlation is not defined")
+    if audit.get("cross_layer_cell_correlation") and regime not in ("B3", "B3_unpaired"):
+        errors.append(f"regime {regime}: cell-level cross-layer correlation is only defined for regime B3 "
+                      "(the same cells measured in every layer)")
     return errors
 
 
@@ -247,10 +314,10 @@ def engine_version(engine: str) -> str | None:
         except (OSError, subprocess.TimeoutExpired):
             return None
         return out.stdout.strip() if out.returncode == 0 else None
-    if engine == "mofapy2":
+    if engine in PY_ENGINES:
         from importlib.metadata import PackageNotFoundError, version
         try:
-            return version("mofapy2")
+            return version(PY_ENGINES[engine])
         except PackageNotFoundError:
             return None
     return "n/a"
@@ -320,7 +387,7 @@ def _self_test() -> int:
         root = Path(tmp)
         (root / "CLAUDE.md").write_text("# Test Rules\n")
 
-        def upstream(name, units, numerator="treated", denominator="control"):
+        def upstream(name, units, numerator="treated", denominator="control", extra=None):
             run = root / "runs" / name
             for folder in ("01_download", "02_qc_and_prep", "04_results", "05_review"):
                 (run / folder).mkdir(parents=True)
@@ -334,6 +401,8 @@ def _self_test() -> int:
             (run / "04_results/differential_expression.csv").write_text(
                 "feature_id,baseMean,log2FoldChange,lfcSE,pvalue,padj\nG1,10,1.5,0.3,0.001,0.01\n")
             (run / "05_review/stage2_proposal.md").write_text("# proposal\n")
+            for rel, content in (extra or {}).items():
+                (run / rel).write_bytes(content)
             for folder, kind, inputs, extra in (
                 ("01_download", "design", {"counts": "../02_qc_and_prep/counts_qced.csv", "metadata": "samples.csv"},
                  {"numerator": numerator, "denominator": denominator, "donor_col": "unit"}),
@@ -367,7 +436,8 @@ def _self_test() -> int:
             e.update(over)
             return e
 
-        def integration(name, regime, engine, container, parents, pairing, shared, corr=False):
+        def integration(name, regime, engine, container, parents, pairing, shared, corr=False, cell_corr=None,
+                        **top):
             run = root / "runs" / name
             (run / "04_results").mkdir(parents=True, exist_ok=True)
             (run / "05_review").mkdir(exist_ok=True)
@@ -375,7 +445,9 @@ def _self_test() -> int:
                         "regime": regime, "engine": engine, "engine_version": "4.6-0", "container": container,
                         "ncbi_taxon_id": 9606, "upstream_runs": parents,
                         "donor_overlap_audit": {"pairing": pairing, "n_shared_units": shared,
-                                                "cross_layer_donor_correlation": corr}}
+                                                "cross_layer_donor_correlation": corr}, **top}
+            if cell_corr is not None:
+                manifest["donor_overlap_audit"]["cross_layer_cell_correlation"] = cell_corr
             (run / MANIFEST_REL).write_text(json.dumps(manifest, indent=2))
             return run, manifest
 
@@ -479,6 +551,79 @@ def _self_test() -> int:
         pre = pf.run_preflight(inplace, "stage3", fixture=True, project_root=root)
         assert pre["checked_stages"][:3] == ["stage1", "stage2", "gate_a"], pre["checked_stages"]
         assert any("Gate A has not run" in e for e in pre["errors"]), pre["errors"]
+
+        # 13. (Parent A was invalidated by case 9; the cases below use cohortB.)
+        #     Container-backed parents: scRNA pseudobulk results in .h5ad, scATAC results in .h5mu,
+        #     proteomics in .parquet. Each is hashed into its Gate A bundle and checked by signature bytes.
+        from validate_design import _HDF5
+        h5 = _HDF5 + b"\0" * 64
+        parquet = b"PAR1" + b"\0" * 16 + b"PAR1"
+        rna, grna = upstream("scRNA", ["r1", "r2", "r3", "r4"], extra={"04_results/pseudobulk_de.h5ad": h5})
+        atac, gatac = upstream("scATAC", ["t1", "t2", "t3", "t4"], extra={"04_results/da_peaks.h5mu": h5})
+        atac2, gatac2 = upstream("scATACshared", ["r1", "r2", "x3", "x4"], extra={"04_results/da_peaks.h5mu": h5})
+        pqr, gpq = upstream("protPQ", ["p1", "p2", "p3", "p4"], extra={"04_results/de.parquet": parquet})
+        fake, gfake = upstream("fakeH5", ["f1", "f2", "f3", "f4"], extra={"04_results/de.h5ad": b"gene,c1\nG1,1\n"})
+
+        def table(run, gate, aid, rel, modality):
+            return entry(run, gate, aid, modality=modality, primary_table=rel, primary_table_sha256=sha256(run / rel))
+
+        sc_rna = table(rna, grna, "RNA", "04_results/pseudobulk_de.h5ad", "scrna")
+        sc_atac = table(atac, gatac, "ATAC", "04_results/da_peaks.h5mu", "scatac")
+        states = {"shared_cell_states": ["CD4 T", "CD14 monocyte", "B cell"]}
+
+        # 14. Regime B3_unpaired: shared cell states only, different cells and donors.
+        b3u, _ = integration("labelTransfer", "B3_unpaired", "Seurat", "SeuratObject", [sc_rna, sc_atac],
+                             "unpaired", 0, cell_corr=False, **states)
+        rep = status(b3u)
+        assert rep["status"] == "PASS", rep["errors"]
+        assert {u["primary_table_format"] for u in rep["upstream"]} == {"h5ad", "h5mu"}, rep["upstream"]
+
+        def b3u_errors(name, parents=(sc_rna, sc_atac), pairing="unpaired", shared=0, corr=False,
+                       cell_corr=False, **top):
+            run, _ = integration(name, "B3_unpaired", "Seurat", "SeuratObject", list(parents), pairing, shared,
+                                 corr=corr, cell_corr=cell_corr, **{**states, **top})
+            return status(run)["errors"]
+
+        assert any("cross_layer_cell_correlation false" in e for e in b3u_errors("b3uCell", cell_corr=True))
+        assert any("cross_layer_cell_correlation false" in e for e in b3u_errors("b3uNoFlag", cell_corr=None))
+        assert any("cell_level_correlation outputs" in e
+                   for e in b3u_errors("b3uKey", notes=["write cell_level_correlation.csv per state"]))
+        no_states, _ = integration("b3uNoStates", "B3_unpaired", "Seurat", "SeuratObject", [sc_rna, sc_atac],
+                                   "unpaired", 0, cell_corr=False)
+        assert any("shared_cell_states" in e for e in status(no_states)["errors"])
+        assert any("not single-cell" in e for e in b3u_errors("b3uBulk", parents=(sc_rna, entry(b, gb, "BULK"))))
+        assert any("requires engine" in e for e in status(integration(
+            "b3uEngine", "B3_unpaired", "MOFA2", "SeuratObject", [sc_rna, sc_atac], "unpaired", 0,
+            cell_corr=False, **states)[0])["errors"])
+        assert any("donor-level cross-layer correlation needs shared donors" in e
+                   for e in b3u_errors("b3uDonorCorr", corr=True))
+        # Two donors in common: pairing must say so, and the declared overlap must match the recomputed one.
+        shared_atac = table(atac2, gatac2, "ATAC2", "04_results/da_peaks.h5mu", "scatac")
+        assert any("declare pairing 'partial'" in e
+                   for e in b3u_errors("b3uShared", parents=(sc_rna, shared_atac), shared=2))
+        assert any("parents share 2" in e for e in b3u_errors("b3uSharedBad", parents=(sc_rna, shared_atac),
+                                                               pairing="partial", shared=0))
+        assert not b3u_errors("b3uPartial", parents=(sc_rna, shared_atac), pairing="partial", shared=2, corr=True)
+
+        # 15. Cell-level correlation is only defined for paired cells (regime B3); regime C cannot claim it.
+        cc, _ = integration("sideCcell", "C", "none", "none", [entry(b, gb, "B"), sc_atac], "unpaired", 0,
+                            cell_corr=True)
+        assert any("only defined for regime B3" in e for e in status(cc)["errors"])
+
+        # 16. Container checks on primary tables: a renamed CSV is refused; regime A needs a tabular table.
+        fake_rows = [entry(b, gb, "B"), table(fake, gfake, "FAKE", "04_results/de.h5ad", "scrna")]
+        assert any("not an HDF5 container" in e
+                   for e in status(integration("fakeC", "C", "none", "none", fake_rows, "unpaired", 0)[0])["errors"])
+        meta_h5, _ = integration("metaH5", "A", "metafor", "none", [entry(b, gb, "B"), sc_rna], "independent", 0)
+        assert any("tabular effect table" in e for e in status(meta_h5)["errors"])
+        side_pq, _ = integration("sidePQ", "C", "none", "none",
+                                 [entry(b, gb, "B"), table(pqr, gpq, "PQ", "04_results/de.parquet", "proteomics")],
+                                 "unpaired", 0)
+        assert status(side_pq)["status"] == "PASS", status(side_pq)["errors"]
+        mismatch = table(pqr, gpq, "PQ", "04_results/de.parquet", "proteomics")
+        mismatch["primary_table_format"] = "h5ad"
+        assert any("does not match the file extension" in e for e in status(integration(
+            "sideMismatch", "C", "none", "none", [entry(b, gb, "B"), mismatch], "unpaired", 0)[0])["errors"])
     print("Integration validator regression checks passed.")
     return 0
 

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Stage 1/2 matrix registry",
+  "description": "Written to <run>/02_qc_and_prep/matrix_registry.json. A registry without 'modality' is a legacy bulk RNA-seq registry and keeps the original checks (02_qc_and_prep/counts_qced.csv required). Any other modality must state unit_level and mark exactly one canonical Stage 2 input under 02_qc_and_prep/. Containers (h5ad, h5mu, rds, parquet) are verified by signature bytes by scripts/stage_preflight.py; enums are mirrored in scripts/validate_design.py.",
+  "type": "object",
+  "required": ["matrices"],
+  "properties": {
+    "modality": {
+      "enum": ["bulk_rnaseq", "scrna", "citeseq", "proteomics", "bulk_atac", "scatac", "multiome", "methylation"]
+    },
+    "unit_level": {
+      "description": "Observation level of the canonical matrix: 'cell' for per-cell single-cell matrices, 'donor' for bulk and pseudobulk matrices. Bulk modalities cannot be 'cell'.",
+      "enum": ["donor", "cell"]
+    },
+    "unit_col": {
+      "type": "string",
+      "description": "Column identifying the biological unit; must equal design_gate.json unit_col for single-cell modalities."
+    },
+    "matrices": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["path", "scale", "permitted_use"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1, "description": "Relative to the run directory."},
+          "scale": {"type": "string", "minLength": 1},
+          "permitted_use": {
+            "oneOf": [
+              {"type": "string", "minLength": 1},
+              {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+            ]
+          },
+          "format": {
+            "enum": ["csv", "tsv", "h5ad", "h5mu", "rds", "parquet"],
+            "description": "Default: inferred from the extension (.csv/.tsv/.txt, optionally .gz/.bz2/.xz; .h5ad; .h5mu; .rds; .parquet)."
+          },
+          "canonical": {
+            "type": "boolean",
+            "description": "The Stage 2 model input. Required (exactly one, under 02_qc_and_prep/) for non-bulk-RNA-seq registries."
+          },
+          "modality": {
+            "enum": ["bulk_rnaseq", "scrna", "citeseq", "proteomics", "bulk_atac", "scatac", "multiome", "methylation"],
+            "description": "Per-matrix modality, e.g. one layer of a multiome h5mu; defaults to the registry modality."
+          },
+          "unit_level": {"enum": ["donor", "cell"]},
+          "container_keys": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Modalities/assays/layers inside the container (e.g. h5mu mods 'rna', 'atac'; Seurat assays 'RNA', 'ADT')."
+          },
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Checked against the disk when present."},
+          "n_obs": {"type": "integer", "minimum": 0},
+          "n_vars": {"type": "integer", "minimum": 0}
+        }
+      }
+    }
+  }
+}

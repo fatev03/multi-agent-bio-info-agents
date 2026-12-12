@@ -66,5 +66,7 @@ The validator blocks a parent that does not verify: a mock `TEST_PASS`, a supers
 - a Regime A meta-analysis whose contrasts point in different directions or whose cohorts share donors
 - a Regime B1–B3 manifest whose declared donor overlap differs from the overlap in the parents' `samples.csv`
 - any Regime C manifest that declares donor-level cross-layer correlation
+- any Regime B3_unpaired manifest that lacks `shared_cell_states`, has a non-single-cell parent, or declares cell-level cross-layer correlation
+- a primary table whose signature bytes do not match its declared or inferred format (`h5ad`/`h5mu` HDF5, `parquet` PAR1, `rds`)
 
 Gate B freezes each parent's table and approval under `upstream/<assay_id>/`. Editing a parent after approval invalidates Gate B, and Stage 4 preflight then blocks.
