@@ -208,6 +208,79 @@ def verify_upstream(manifest: dict, project_root: Path, fixture: bool) -> tuple[
     return errors, records
 
 
+ESTIMAND_FIELDS = ("target_population", "numerator_population", "denominator_population",
+                   "feature_id_type", "effect_scale")
+
+
+def _norm(text) -> str:
+    return " ".join(str(text).split()).casefold()
+
+
+def estimand_errors(manifest: dict) -> list[str]:
+    """Regime A pools one estimand: equal contrast labels are not enough, the populations must match too."""
+    target = manifest.get("estimand")
+    if not isinstance(target, dict):
+        return ["regime A requires a structured manifest-level estimand (target, numerator and denominator "
+                "populations, feature ID type, effect scale); matching contrast labels alone do not establish "
+                "a common estimand"]
+    errors = []
+    for r in manifest["upstream_runs"]:
+        own = r.get("estimand")
+        if not isinstance(own, dict):
+            errors.append(f"{r['assay_id']}: regime A requires a per-parent estimand matching the manifest estimand")
+            continue
+        differ = [f for f in ESTIMAND_FIELDS if _norm(own.get(f, "")) != _norm(target.get(f, ""))]
+        if differ:
+            errors.append(f"{r['assay_id']}: estimand differs from the manifest in {differ}; pool only parents "
+                          "that estimate the same population contrast")
+    return errors
+
+
+def influence_flagged(run: Path, entry: dict) -> tuple[int, list[str]]:
+    """Rows that carry a finite effect and SE although the parent withheld inference for them.
+
+    Two sources: the parent's Gate A FDR audit (04_results/fdr_audit.csv, eligibility_reason other than
+    'eligible', e.g. cooks_outlier) and, in the primary table itself, rows with finite effect and SE but a
+    missing p-value. Returns (count, example feature IDs).
+    """
+    import math
+
+    table = run / entry["primary_table"]
+    fmt = entry.get("primary_table_format") or infer_format(table) or "csv"
+    effect, se = entry.get("effect_column", "log2FoldChange"), entry.get("se_column", "lfcSE")
+
+    def finite(value) -> bool:
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
+    if fmt in ("csv", "tsv"):
+        with table.open(newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh, delimiter="," if fmt == "csv" else "\t"))
+    elif fmt == "parquet":
+        import pyarrow.parquet as pq
+        rows = pq.read_table(table).to_pylist()
+    else:
+        return 0, []
+    if not rows:
+        return 0, []
+    key = next(iter(rows[0]))
+    usable = {str(r[key]) for r in rows if finite(r.get(effect)) and finite(r.get(se))}
+    flagged = set()
+    if "pvalue" in rows[0]:
+        flagged |= {str(r[key]) for r in rows if str(r[key]) in usable and not finite(r.get("pvalue"))}
+    audit = run / "04_results/fdr_audit.csv"
+    if audit.is_file():
+        with audit.open(newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                reason = (r.get("eligibility_reason") or "eligible").strip()
+                feature = str(r.get("feature_id", ""))
+                if reason != "eligible" and feature in usable:
+                    flagged.add(feature)
+    return len(flagged), sorted(flagged)[:5]
+
+
 def regime_errors(manifest: dict, project_root: Path) -> list[str]:
     errors = []
     regime = manifest["regime"]
@@ -241,6 +314,7 @@ def regime_errors(manifest: dict, project_root: Path) -> list[str]:
         elif shared or audit["n_shared_units"]:
             errors.append(f"regime A parents share biological units ({len(shared)} found, "
                           f"{audit['n_shared_units']} declared); random-effects meta-analysis assumes independence")
+        errors += estimand_errors(manifest)
         for r in runs:
             table = resolve_run(r, project_root) / r["primary_table"]
             if table.is_file():
@@ -249,9 +323,17 @@ def regime_errors(manifest: dict, project_root: Path) -> list[str]:
                 except (ValueError, OSError, UnicodeDecodeError) as exc:
                     errors.append(f"{r['assay_id']}: regime A needs a tabular effect table (csv/tsv/parquet): {exc}")
                     continue
-                for col in (r.get("effect_column", "log2FoldChange"), r.get("se_column", "lfcSE")):
-                    if col not in header:
-                        errors.append(f"{r['assay_id']}: regime A needs column {col!r} in {r['primary_table']}")
+                cols = (r.get("effect_column", "log2FoldChange"), r.get("se_column", "lfcSE"))
+                absent = [col for col in cols if col not in header]
+                for col in absent:
+                    errors.append(f"{r['assay_id']}: regime A needs column {col!r} in {r['primary_table']}")
+                if absent:
+                    continue
+                n_flagged, examples = influence_flagged(resolve_run(r, project_root), r)
+                if n_flagged and (r.get("row_eligibility") or {}).get("exclude_influence_flagged") is not True:
+                    errors.append(f"{r['assay_id']}: {n_flagged} rows have a finite effect and SE but were flagged "
+                                  f"at Gate A (e.g. Cook's outliers: {examples}); declare row_eligibility "
+                                  "exclude_influence_flagged true so the meta-analysis drops them")
     elif regime in ("B1", "B2", "B3"):
         if audit["pairing"] not in ("matched", "partial"):
             errors.append(f"regime {regime} requires matched or partial pairing")
@@ -338,6 +420,14 @@ def validate(run_dir: Path, project_root: Path, fixture: bool = False, check_eng
         up_errors, upstream = verify_upstream(manifest, project_root, fixture)
         errors += up_errors
         errors += regime_errors(manifest, project_root)
+        if manifest["regime"] == "A":
+            for entry in manifest["upstream_runs"]:
+                run = resolve_run(entry, project_root)
+                if (entry.get("row_eligibility") or {}).get("exclude_influence_flagged") and \
+                        (run / str(entry.get("primary_table", ""))).is_file():
+                    n_flagged, _ = influence_flagged(run, entry)
+                    warnings.append(f"{entry['assay_id']}: {n_flagged} influence-flagged rows are excluded "
+                                    "from the meta-analysis by row_eligibility")
         if check_engine:
             found = engine_version(manifest["engine"])
             if found is None:
@@ -426,13 +516,18 @@ def _self_test() -> int:
         b, gb = upstream("cohortB", ["e1", "e2", "e3", "e4"])
         m, gm = upstream("protB", ["e1", "e2", "e3", "e4"])
 
+        ESTIMAND = {"target_population": "adult human donors, whole blood",
+                    "numerator_population": "treated samples", "denominator_population": "untreated controls",
+                    "feature_id_type": "Ensembl gene", "effect_scale": "log2 fold change"}
+
         def entry(run, gate, aid, modality="bulk_rnaseq", **over):
             e = {"run_dir": f"runs/{run.name}", "modality": modality, "assay_id": aid,
                  "stage2_gate_file": "05_review/critic_gate_stage2_r1.json",
                  "stage2_bundle_sha256": gate["bundle_sha256"],
                  "primary_table": "04_results/differential_expression.csv",
                  "primary_table_sha256": sha256(run / "04_results/differential_expression.csv"),
-                 "contrast_numerator": "treated", "contrast_denominator": "control"}
+                 "contrast_numerator": "treated", "contrast_denominator": "control",
+                 "estimand": dict(ESTIMAND)}
             e.update(over)
             return e
 
@@ -446,6 +541,9 @@ def _self_test() -> int:
                         "ncbi_taxon_id": 9606, "upstream_runs": parents,
                         "donor_overlap_audit": {"pairing": pairing, "n_shared_units": shared,
                                                 "cross_layer_donor_correlation": corr}, **top}
+            if regime == "A" and "estimand" not in top:
+                manifest["estimand"] = dict(ESTIMAND)
+            manifest = {k: v for k, v in manifest.items() if v is not None}
             if cell_corr is not None:
                 manifest["donor_overlap_audit"]["cross_layer_cell_correlation"] = cell_corr
             (run / MANIFEST_REL).write_text(json.dumps(manifest, indent=2))
@@ -495,6 +593,42 @@ def _self_test() -> int:
         # 8. Schema violations are reported, not crashed on.
         schema_bad, man = integration("schemaBad", "A", "metafor", "none", [entry(a, ga, "A")], "independent", 0)
         assert any(e.startswith("schema:") for e in status(schema_bad)["errors"])
+
+        # 8b. Regime A estimand: equal contrast labels are not enough.
+        noest, _ = integration("noEstimand", "A", "metafor", "none", [entry(a, ga, "A"), entry(b, gb, "B")],
+                               "independent", 0, estimand=None)
+        assert any("manifest-level estimand" in e for e in status(noest)["errors"])
+        other = dict(ESTIMAND, numerator_population="  Treated   SAMPLES ")      # whitespace/case only: same
+        same, _ = integration("estimandCase", "A", "metafor", "none",
+                              [entry(a, ga, "A"), entry(b, gb, "B", estimand=other)], "independent", 0)
+        assert status(same)["status"] == "PASS", status(same)["errors"]
+        subset = dict(ESTIMAND, numerator_population="treated samples, CD61+ subset only")
+        mixed, _ = integration("estimandMix", "A", "metafor", "none",
+                               [entry(a, ga, "A"), entry(b, gb, "B", estimand=subset)], "independent", 0)
+        assert any("estimand differs from the manifest in ['numerator_population']" in e
+                   for e in status(mixed)["errors"]), status(mixed)["errors"]
+        bare = {k: v for k, v in entry(b, gb, "B").items() if k != "estimand"}
+        nopar, _ = integration("estimandParent", "A", "metafor", "none", [entry(a, ga, "A"), bare], "independent", 0)
+        assert any("per-parent estimand" in e for e in status(nopar)["errors"])
+        # 8c. Rows with a finite effect and SE whose inference was withheld at Gate A (Cook's outliers) must be
+        #     excluded explicitly; the parent's fdr_audit.csv flags count too.
+        cook, gcook = upstream("cohortCook", ["k1", "k2", "k3", "k4"], extra={
+            "04_results/differential_expression.csv":
+                b"feature_id,baseMean,log2FoldChange,lfcSE,pvalue,padj\nG1,10,1.5,0.3,0.001,0.01\n"
+                b"G2,40,7.3,1.56,,\nG3,25,0.4,0.2,0.04,0.08\n",
+            "04_results/fdr_audit.csv":
+                b"feature_id,eligibility_reason\nG1,eligible\nG2,cooks_outlier\nG3,cooks_outlier\n"})
+        flagged, _ = integration("cooksA", "A", "metafor", "none", [entry(b, gb, "B"), entry(cook, gcook, "K")],
+                                 "independent", 0)
+        errs = status(flagged)["errors"]
+        assert any("K: 2 rows have a finite effect and SE but were flagged" in e for e in errs), errs
+        excluded, _ = integration("cooksAok", "A", "metafor", "none",
+                                  [entry(b, gb, "B"), entry(cook, gcook, "K",
+                                                            row_eligibility={"exclude_influence_flagged": True})],
+                                  "independent", 0)
+        rep = status(excluded)
+        assert rep["status"] == "PASS", rep["errors"]
+        assert any("K: 2 influence-flagged rows are excluded" in w for w in rep["warnings"]), rep["warnings"]
 
         # 9. End to end: gate file -> preflight stage3/gate_b -> critic stage3 -> verify; then an upstream edit invalidates it.
         report = validate(meta, root, fixture=True)

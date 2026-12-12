@@ -27,6 +27,8 @@ Use `--source /path/to/counts.tsv.gz` to reuse a local archive with the configur
 
 Each command ends with the same deterministic check the next agent runs (`scripts/stage_preflight.py`), saved under `<run>/.preflight/`: `prepare` writes the Stage 0 outputs (design gate on the selected matrix, feasibility report, `execution_plan.json`, registry) and must pass `stage1`; `approve-qc` records the dated decision and only then commits `qc_thresholds.json`, the threshold gate and `counts_qced.csv`, and must pass `stage2`; `model` must pass `gate_a`, and writes a small-sample caveat into the proposal when residual df ≤ 3 or any condition has ≤ 2 biological units.
 
+The design gate also reads sequencing lanes from an explicit `lane` metadata column or from lane tokens such as `_L001_` or `Lane2` in the deposited column name (kept in `samples.csv` as `source_column`) or the sample ID. An undeclared lane that is aliased with the contrast blocks the design; lanes that cross the contrast give a warning to declare them as batch. The approved count rule is applied overall and again within the two compared groups (capped at their sample count), so a feature expressed only in groups outside the contrast is not fitted; `approve-qc` records both counts in `02_qc_and_prep/filter_audit.json`.
+
 The model stage rechecks the dated QC decision, the exact source subset and count filter, and per-feature Benjamini–Hochberg eligibility and recalculation. The digest-bound audit and deterministic design and threshold checks are required before the live gate. The handoff command rechecks the approved hashes and includes the count table, audit, scripts, reviewer caveats, QC PDF, and a machine-readable index. Both critics are used only for review.
 
 ## Deeper QC and edgeR sensitivity
@@ -51,7 +53,7 @@ The integration specialist writes `04_results/harmonization_manifest.json` follo
 - `primary_table` (`04_results/differential_expression.csv`, with columns `log2FoldChange` and `lfcSE`) and its SHA-256
 - the contrast exactly as in that run's `01_download/design_gate.json`
 
-The manifest also names the regime, engine and version, container, and the donor-overlap audit.
+The manifest also names the regime, engine and version, container, and the donor-overlap audit. Regime A additionally requires a structured `estimand` (target population, numerator and denominator populations, feature ID type, effect scale) at the manifest level and an identical one on every parent: matching contrast labels alone do not make two studies poolable. If a parent table holds rows with a finite effect and SE whose inference was withheld at Gate A (Cook's outliers, or ineligible rows in `04_results/fdr_audit.csv`), declare `row_eligibility: {"exclude_influence_flagged": true}` for that parent and drop those rows from the meta-analysis.
 
 The integration gate is always generated, never written by hand:
 

@@ -26,6 +26,7 @@ import lzma
 import math
 import os
 from pathlib import Path
+import re
 
 # Shared by stage_preflight.py and validate_integration.py; keep in step with schemas/matrix_registry.schema.json.
 MODALITIES = ("bulk_rnaseq", "scrna", "citeseq", "proteomics", "bulk_atac", "scatac", "multiome", "methylation")
@@ -109,6 +110,95 @@ def unique_ids(ids, source):
         raise ValueError(f"Invalid sample join: duplicate sample IDs in {source}.")
 
 
+# Sequencing lane encoded in a library name: Illumina "_L001_" fields or "Lane2"/"lane_2" labels.
+_LANE = re.compile(r"(?:^|[^A-Za-z0-9])(?:L(\d{3})|lane[ _-]?(\d{1,2}))(?=$|[^A-Za-z0-9])", re.IGNORECASE)
+LANE_SOURCES = ("lane", "source_column")
+
+
+def lane_token(text):
+    """The single lane named in a library or column name (normalized to an integer string), else None."""
+    found = {str(int(first or second)) for first, second in _LANE.findall(text or "")}
+    return found.pop() if len(found) == 1 else None
+
+
+def lane_audit(rows, values, sample_col, condition_col, covariates, batch_col, numerator, denominator):
+    """Find sequencing lanes in the metadata or library names and test them against the contrast.
+
+    An explicit ``lane`` column wins, then lane tokens in ``source_column`` (the deposited matrix column),
+    then the sample ID. A lane that is not the declared batch is added to the design: if the contrast is
+    then not estimable, the lane is aliased with it and the design is blocked; otherwise it is a warning.
+    """
+    def lane_of(row):
+        explicit = (row.get("lane") or "").strip()
+        if explicit and explicit.lower() not in MISSING:
+            return explicit
+        for key in ("source_column", sample_col):
+            token = lane_token(row.get(key) or "")
+            if token:
+                return token
+        return None
+
+    lanes = [lane_of(row) for row in rows]
+    detected = sorted({lane for lane in lanes if lane})
+    audit = {"lanes_detected": detected, "samples_with_lane": sum(lane is not None for lane in lanes),
+             "samples": len(lanes), "declared_as_batch": False, "aliased_with_contrast": None}
+    errors, warnings = [], []
+    if len(detected) < 2:
+        return audit, errors, warnings
+    if any(lane is None for lane in lanes):
+        warnings.append(f"Sequencing lanes {detected} were found for only {audit['samples_with_lane']} of "
+                        f"{len(lanes)} samples; record the lane of every library to test aliasing.")
+        return audit, errors, warnings
+    if batch_col:
+        batches = [value[batch_col] for value in values]
+        if len(set(zip(batches, lanes))) == len(set(batches)) == len(set(lanes)):
+            audit["declared_as_batch"] = True
+            return audit, errors, warnings
+    fit = fit_design([{**value, "__lane__": lane} for value, lane in zip(values, lanes)],
+                     condition_col, [*covariates, "__lane__"], numerator, denominator)
+    audit["aliased_with_contrast"] = not fit["contrast_estimable"]
+    by_lane = {lane: sorted({value[condition_col] for value, own in zip(values, lanes) if own == lane})
+               for lane in detected}
+    audit["conditions_by_lane"] = by_lane
+    if audit["aliased_with_contrast"]:
+        errors.append(f"Undeclared sequencing lane is aliased with the contrast {fit['numerator']} vs "
+                      f"{fit['denominator']} (conditions by lane: {by_lane}). Lane and condition cannot be "
+                      "separated; declaring lane as batch makes the contrast non-estimable.")
+    else:
+        warnings.append(f"Sequencing lanes {detected} are not declared as batch; the contrast stays estimable "
+                        "with lane in the model. Declare it as batch or justify omitting it.")
+    return audit, errors, warnings
+
+
+def contrast_filter_mask(counts, conditions, min_count, min_samples, numerator, denominator):
+    """Count filter for a fitted contrast: the overall rule plus the same rule within the compared groups.
+
+    ``counts`` is a features x samples DataFrame and ``conditions`` gives each column's condition. When the
+    model keeps groups outside the contrast, a feature expressed only there would otherwise reach the
+    contrast with zero counts on both sides and still receive a finite log fold change. Within the two
+    compared groups the minimum is capped at their sample count. Returns (mask, summary).
+    """
+    conditions = list(conditions)
+    if len(conditions) != counts.shape[1]:
+        raise ValueError("One condition per count column is required for the contrast filter.")
+    expressed = counts.ge(min_count)
+    overall = expressed.sum(axis=1).ge(min_samples)
+    compared = [column for column, condition in zip(counts.columns, conditions)
+                if condition in (numerator, denominator)]
+    if not compared:
+        raise ValueError("No count columns belong to the compared contrast groups.")
+    needed = min(min_samples, len(compared))
+    within = expressed[compared].sum(axis=1).ge(needed)
+    mask = overall & within
+    summary = {"rule": f">= {min_count} counts in >= {min_samples} samples overall and in >= {needed} of the "
+                       f"{len(compared)} samples in {numerator} or {denominator}",
+               "features": int(len(mask)), "pass_overall": int(overall.sum()),
+               "pass_within_contrast": int(within.sum()), "kept": int(mask.sum()),
+               "removed_by_contrast_rule": int((overall & ~within).sum()),
+               "contrast_samples": len(compared), "all_samples": len(conditions)}
+    return mask, summary
+
+
 def read_design(counts, metadata, sample_col, condition_col, batch_col, donor_col, numerator, denominator):
     with counts.open(encoding="utf-8-sig", newline="") as stream:
         samples = [item.strip() for item in next(csv.reader(stream), [])[1:]]
@@ -138,7 +228,12 @@ def read_design(counts, metadata, sample_col, condition_col, batch_col, donor_co
         raise ValueError("Condition and requested adjustment columns must have complete values.")
 
     fit = fit_design(values, condition_col, covariates, numerator, denominator)
+    lanes, lane_errors, lane_warnings = lane_audit(rows, values, sample_col, condition_col, covariates,
+                                                   batch_col, fit["numerator"], fit["denominator"])
+    fit["errors"] = [*fit["errors"], *lane_errors]
     return {
+        "lane_audit": lanes,
+        "warnings": lane_warnings,
         "n_samples_counts": len(samples),
         "n_samples_meta": len(ids),
         "biological_n_donors": len({row[donor_col] for row in values}) if donor_col else None,
@@ -348,6 +443,57 @@ def run_self_test():
         for value in ('{"min_counts": "NA"}', '{"min_counts": -1}', '{"min_counts": true}'):
             thresholds.write_text(value)
             assert validate(None, None, "sample_id", "condition", None, thresholds)[0] == 1
+
+        # Sequencing lane tokens in library names: an undeclared lane aliased with the contrast blocks.
+        assert lane_token("MCL1-LA_BC2CTUACXX_GATCAG_L001_R1") == "1" and lane_token("Lane2") == "2"
+        assert lane_token("lib_lane_03") == "3" and lane_token("MCL1-LA") is None
+        assert lane_token("x_L001_L002_R1") is None and lane_token("SL0011") is None
+        libs = ["LA_L001", "LB_L001", "LC_L001", "LD_L001", "DG_L002", "DH_L002", "DI_L002", "DJ_L002"]
+        groups = ["luminal", "luminal", "luminal_preg", "luminal_preg", "basal", "basal", "basal_preg", "basal_preg"]
+        counts.write_text("gene," + ",".join(libs) + "\nG1" + ",9" * len(libs) + "\n")
+        meta.write_text("sample_id,condition\n" + "".join(f"{l},{g}\n" for l, g in zip(libs, groups)))
+        rc, rep = validate(counts, meta, "sample_id", "condition", None, numerator="luminal", denominator="basal")
+        assert rc == 1 and rep["lane_audit"]["aliased_with_contrast"] is True, rep
+        assert any("aliased with the contrast luminal vs basal" in e for e in rep["errors"]), rep
+        # The same libraries renamed (lane only in the deposited column name) are still caught.
+        plain = [l.split("_")[0] for l in libs]
+        counts.write_text("gene," + ",".join(plain) + "\nG1" + ",9" * len(libs) + "\n")
+        meta.write_text("sample_id,source_column,condition\n" + "".join(
+            f"{p_},{l},{g}\n" for p_, l, g in zip(plain, libs, groups)))
+        rc, rep = validate(counts, meta, "sample_id", "condition", None, numerator="luminal", denominator="basal")
+        assert rc == 1 and rep["lane_audit"]["lanes_detected"] == ["1", "2"], rep
+        # Crossed lanes keep the contrast estimable: a warning, not a block.
+        crossed = ["luminal", "basal", "luminal_preg", "basal_preg", "luminal", "basal", "luminal_preg", "basal_preg"]
+        meta.write_text("sample_id,source_column,condition\n" + "".join(
+            f"{p_},{l},{g}\n" for p_, l, g in zip(plain, libs, crossed)))
+        rc, rep = validate(counts, meta, "sample_id", "condition", None, numerator="luminal", denominator="basal")
+        assert rc == 0 and rep["lane_audit"]["aliased_with_contrast"] is False and rep["warnings"], rep
+        # Lane declared as the batch column is modeled, not re-flagged.
+        meta.write_text("sample_id,source_column,condition,batch\n" + "".join(
+            f"{p_},{l},{g},{l[-1]}\n" for p_, l, g in zip(plain, libs, crossed)))
+        rc, rep = validate(counts, meta, "sample_id", "condition", "batch", numerator="luminal", denominator="basal")
+        assert rc == 0 and rep["lane_audit"]["declared_as_batch"] and not rep["warnings"], rep
+        # No lanes at all: unchanged behaviour and an empty audit.
+        counts.write_text("gene,S1,S2,S3,S4\nG1,10,12,50,55\n")
+        meta.write_text("sample_id,condition\nS1,A\nS2,B\nS3,A\nS4,B\n")
+        rc, rep = validate(counts, meta, "sample_id", "condition", None)
+        assert rc == 0 and rep["lane_audit"]["lanes_detected"] == [] and rep["warnings"] == [], rep
+
+        # Contrast-aware count filter: a feature expressed only outside the compared groups is removed.
+        import pandas as pd
+        frame = pd.DataFrame({"L1": [50, 0, 30], "L2": [40, 0, 0], "B1": [60, 0, 25], "B2": [55, 0, 0],
+                              "P1": [5, 90, 0], "P2": [7, 80, 0]}, index=["kept", "off_contrast", "one_side"])
+        conds = ["luminal", "luminal", "basal", "basal", "preg", "preg"]
+        mask, summary = contrast_filter_mask(frame, conds, 10, 2, "luminal", "basal")
+        assert mask.to_dict() == {"kept": True, "off_contrast": False, "one_side": True}, mask
+        assert summary["removed_by_contrast_rule"] == 1 and summary["pass_overall"] == 3, summary
+        # With only the compared groups in the model the rule equals the plain overall filter.
+        two = frame[["L1", "L2", "B1", "B2"]]
+        plain_mask = two.ge(10).sum(axis=1).ge(2)
+        assert contrast_filter_mask(two, conds[:4], 10, 2, "luminal", "basal")[0].equals(plain_mask)
+        # The within-contrast minimum is capped at the number of compared samples.
+        assert contrast_filter_mask(frame, conds, 10, 5, "luminal", "basal")[1]["rule"].endswith(
+            "in >= 4 of the 4 samples in luminal or basal")
 
         # Single-cell pseudoreplication guard: the model is fit on donors, never on cells.
         def obs_table(path, donors, cells_per_donor):

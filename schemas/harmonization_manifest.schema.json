@@ -162,6 +162,34 @@
               "parquet"
             ],
             "description": "Default: inferred from the primary_table extension. Containers are verified by signature bytes."
+          },
+          "estimand": {
+            "$ref": "#/$defs/estimand"
+          },
+          "row_eligibility": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "exclude_influence_flagged"
+            ],
+            "properties": {
+              "exclude_influence_flagged": {
+                "type": "boolean",
+                "description": "Exclude rows whose effect and SE are finite but whose p-value was withheld (e.g. Cook's distance outliers) or that the parent's 04_results/fdr_audit.csv marks ineligible."
+              },
+              "require_finite_columns": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              },
+              "notes": {
+                "type": "string"
+              }
+            },
+            "description": "Regime A row rule. Required when the parent table contains influence-flagged rows."
           }
         }
       }
@@ -214,6 +242,52 @@
         "minLength": 1
       },
       "description": "Regime B3_unpaired: the annotated cell states compared across parents (label transfer / shared-state comparison only). Required for B3_unpaired."
+    },
+    "estimand": {
+      "$ref": "#/$defs/estimand"
+    }
+  },
+  "$defs": {
+    "estimand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_population",
+        "numerator_population",
+        "denominator_population",
+        "feature_id_type",
+        "effect_scale"
+      ],
+      "properties": {
+        "target_population": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Who the effect refers to (species, strain, sex, age/stage, tissue)."
+        },
+        "numerator_population": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Operational definition of the numerator group (e.g. sort gates)."
+        },
+        "denominator_population": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Operational definition of the denominator group."
+        },
+        "feature_id_type": {
+          "type": "string",
+          "minLength": 2
+        },
+        "effect_scale": {
+          "type": "string",
+          "minLength": 2,
+          "description": "e.g. log2 fold change"
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "description": "Structured estimand. Regime A requires the manifest-level estimand and an identical one (whitespace- and case-insensitive, excluding notes) on every parent."
     }
   }
 }

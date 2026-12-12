@@ -22,7 +22,7 @@ import pandas as pd
 from airway_audit import audit_fdr, digest
 from run_critic import verify_gate
 from stage_preflight import run_preflight, small_sample_reasons
-from validate_design import validate
+from validate_design import contrast_filter_mask, validate
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,9 +53,19 @@ def run_check(kind, config, counts, meta, threshold_file, path):
         if source is not None
     }
     save(path, check)
+    for warning in check.get("warnings", []):
+        print(f"{kind} gate warning: {warning}")
     if rc:
         raise ValueError(f"{kind} gate blocked the analysis: {check['errors']}")
     return check
+
+
+def expression_filter(counts, rows, config, thresholds):
+    """Approved count rule applied overall and within the two compared groups (validate_design)."""
+    conditions = {row["sample_id"]: row["condition"] for row in rows}
+    return contrast_filter_mask(counts, [conditions[column] for column in counts.columns],
+                                thresholds["min_count"], thresholds["min_samples"],
+                                config["contrast"]["numerator"], config["contrast"]["denominator"])
 
 
 def preflight(run, stage):
@@ -277,8 +287,8 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
         "transfer": "local reviewed archive" if source is not None else "HTTPS from NCBI",
         "included": rows, "excluded": [row for row in config["samples"] if not row["include"]],
     })
-    metadata = pd.DataFrame(rows).set_index("sample_id")[["geo_id", "condition", "unit"] +
-                                                      (["batch"] if config["adjust_for_batch"] else [])]
+    metadata = pd.DataFrame(rows).rename(columns={"column": "source_column"}).set_index("sample_id")[
+        ["geo_id", "source_column", "condition", "unit"] + (["batch"] if config["adjust_for_batch"] else [])]
     metadata.to_csv(intake / "samples.csv")
     selected = subset(frame, rows)
     selected.to_csv(intake / "raw_selected_counts.csv")
@@ -357,7 +367,8 @@ def approve_qc(run, reason, inspected=None):
     thresholds = cfg["filter"]
     save(qc / "qc_thresholds.json", thresholds)
     run_check("thresholds", cfg, None, None, qc / "qc_thresholds.json", qc / "threshold_gate.json")
-    keep = raw.ge(thresholds["min_count"]).sum(axis=1).ge(thresholds["min_samples"])
+    keep, filter_summary = expression_filter(raw, validate_config(cfg), cfg, thresholds)
+    save(qc / "filter_audit.json", filter_summary)
     fitted = raw.loc[keep]
     if len(fitted) < 2 or fitted.sum().le(0).any():
         raise ValueError("The specified filter left insufficient counts for modeling or two-component PCA")
@@ -365,7 +376,8 @@ def approve_qc(run, reason, inspected=None):
     # Re-bind the Stage 0 design gate to the filtered model matrix (gatekeeper-scout contract).
     run_check("design", cfg, qc / "counts_qced.csv", intake / "samples.csv", None, intake / "design_gate.json")
     registry(run, load(intake / "manifest.json")["archived_path"], cfg, filtered=True)
-    print(f"Approved QC filter at {qc / 'qc_decision.json'}; kept {len(fitted):,} of {len(raw):,} features")
+    print(f"Approved QC filter at {qc / 'qc_decision.json'}; kept {len(fitted):,} of {len(raw):,} features "
+          f"({filter_summary['removed_by_contrast_rule']:,} removed for lacking support in the compared groups)")
     preflight(run, "stage2")
 
 
@@ -400,7 +412,7 @@ def fit_model(run):
     covariates, design = design_terms(config)
     levels = [denominator, *[level for level in metadata["condition"].unique() if level != denominator]]
     metadata["condition"] = pd.Categorical(metadata["condition"], categories=levels)
-    keep = selected.ge(thresholds["min_count"]).sum(axis=1).ge(thresholds["min_samples"])
+    keep, _ = expression_filter(selected, rows, config, thresholds)
     fitted = selected.loc[keep]
     committed = pd.read_csv(qc / "counts_qced.csv", index_col="feature_id", dtype={"feature_id": str})
     pd.testing.assert_frame_equal(fitted, committed, check_exact=True, check_names=False)

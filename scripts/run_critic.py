@@ -447,10 +447,15 @@ def call_subprocess_adapter(cmd: list[str], cwd: Path, out_file: Path | None = N
 
 AGY_FILE_CAP = 26_000
 # Files whose absence would blind the reviewer: exempt from the per-file cap (still bounded by the total).
-AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py", "run_sc.py", "stats_diagnostics.py"}
+AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py", "run_sc.py", "stats_diagnostics.py", "run_epigenomics.py"}
 # The analysis runner and the Tier A validators are inlined before any other script.
 AGY_PRIORITY_SCRIPTS = {"run_geo.py", "run_proteomics.py", "proteomics_report.py", "run_sc.py", "sc_report.py",
-                        "stats_diagnostics.py", "validate_design.py", "airway_audit.py", "validate_integration.py"}
+                        "run_epigenomics.py", "epigenomics_report.py", "stats_diagnostics.py",
+                        "validate_design.py", "airway_audit.py", "validate_integration.py"}
+# The locked estimand, the structured source facts and the dated phase-1 QC review define what the analysis
+# may claim; reviewers must see them before results.
+AGY_PRIORITY_EVIDENCE = {"contrast_lock.json", "paper_facts.json", "estimand_and_limitations.md"}
+AGY_PRIORITY_DIRS = ("/harmonization_inputs/", "/qc_phase1/")
 ZERO_AUDIT_PATH = "run/02_qc_and_prep/zero_audit.csv"
 
 
@@ -530,7 +535,8 @@ def agy_context(snapshot_dir: Path) -> tuple[str, set[str]]:
                 omitted.append((path, item["bytes"], f"over {AGY_FILE_CAP:,}-byte per-file cap"))
             continue
         if (path.startswith("proposal/") or path in {"CLAUDE.md", "learnings.md"}
-                or name in AGY_CAP_EXEMPT
+                or name in AGY_CAP_EXEMPT or name in AGY_PRIORITY_EVIDENCE
+                or any(folder in f"/{path}" for folder in AGY_PRIORITY_DIRS)
                 or name in {"deep_qc_summary.json", "sensitivity_summary.json", "matrix_registry.json",
                             "sample_qc_scorecard.csv"}
                 or name.endswith(("_gate.json", "_audit.json"))):
@@ -548,6 +554,7 @@ def agy_context(snapshot_dir: Path) -> tuple[str, set[str]]:
         elif Path(path).suffix.lower() in SCRIPT_EXTENSIONS and name != "run_critic.py":
             priority = 3
         else:
+            omitted.append((path, item["bytes"], "not on the inline allow-list"))
             continue
         candidates.append((priority, path))
 
@@ -1154,6 +1161,41 @@ def run_self_test(schema_path: Path) -> int:
         _, visible = agy_context(agy_sc)
         assert {"run/04_results/scripts/run_sc.py", "run/03_confounders/stats_diagnostics.py"} <= visible
         assert "run/04_results/scripts/helper.py" not in visible
+
+        # Wave 1B runner, the estimand lock, source facts and phase-1 QC review are inlined ahead of bulky
+        # priority-1 tables; files outside the allow-list are listed as not inlined, never dropped silently.
+        agy_lock = root / "agy_lock"
+        for rel, body in {
+            "proposal/stage2_proposal.md": "# proposal\n",
+            "run/04_results/scripts/run_epigenomics.py": "# " + "e" * 30_000 + "\n",
+            "run/04_results/scripts/epigenomics_report.py": "# report\n",
+            "run/01_download/harmonization_inputs/contrast_lock.json": '{"contrast": "luminal vs basal"}\n',
+            "run/01_download/harmonization_inputs/paper_facts.json": '{"gates": "CD29lo CD24+"}\n',
+            "run/03_confounders/qc_phase1/phase1_review.md": "# phase 1 review\n",
+            "run/03_confounders/qc_phase1/phase1_numbers.json": "{}\n",
+            "run/04_results/estimand_and_limitations.md": "# estimand\n",
+            "run/02_qc_and_prep/sample_pearson.csv": "s," + "1," * 12_000 + "\n",
+            "run/02_qc_and_prep/sample_spearman.csv": "s," + "1," * 12_000 + "\n",
+            "run/02_qc_and_prep/umap_scores.csv": "s," + "1," * 12_000 + "\n",
+            "run/02_qc_and_prep/pca_scores.csv": "s," + "1," * 12_000 + "\n",
+            "run/02_qc_and_prep/dist_stats.csv": "s," + "1," * 12_000 + "\n",
+            "run/03_confounders/notes/free_text.md": "unlisted\n",
+        }.items():
+            (agy_lock / rel).parent.mkdir(parents=True, exist_ok=True)
+            (agy_lock / rel).write_text(body)
+        files = [{"path": p.relative_to(agy_lock).as_posix(), "sha256": sha256_file(p), "bytes": p.stat().st_size,
+                  "copied": True} for p in sorted(agy_lock.rglob("*")) if p.is_file()]
+        (agy_lock / "evidence_manifest.json").write_text(json.dumps({"files": files}))
+        context, visible = agy_context(agy_lock)
+        must = {"run/04_results/scripts/run_epigenomics.py", "run/04_results/scripts/epigenomics_report.py",
+                "run/01_download/harmonization_inputs/contrast_lock.json",
+                "run/01_download/harmonization_inputs/paper_facts.json",
+                "run/03_confounders/qc_phase1/phase1_review.md", "run/03_confounders/qc_phase1/phase1_numbers.json",
+                "run/04_results/estimand_and_limitations.md"}
+        assert must <= visible, must - visible
+        # The budget is spent on priority evidence first; the last priority-1 table no longer fits.
+        assert "run/02_qc_and_prep/umap_scores.csv" not in visible and "inline budget exhausted" in context
+        assert "run/03_confounders/notes/free_text.md (" in context and "not on the inline allow-list" in context
     print("Critic gate regression checks passed.")
     return 0
 
