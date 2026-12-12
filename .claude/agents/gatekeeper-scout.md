@@ -35,6 +35,7 @@ Build the selection manifest from verified sample and file IDs. Record the expec
    - The `sample_id` set in `manifest.json` (`included[*].sample_id`), `samples.csv`, and the count-matrix headers (via the study crosswalk) must match **exactly**, 1-to-1. `scripts/stage_preflight.py` enforces this and will block Stage 1 otherwise.
 4. **Programmatic design & join gate (Tier A):**
    - Run `python3 scripts/validate_design.py --counts <preview_or_header_csv> --meta <meta_csv> --donor-col <donor_col> --numerator <condition> --denominator <reference> --out <run_dir>/01_download/design_gate.json`.
+   - Pass `--modality` (default `bulk_rnaseq`). For single-cell studies (`scrna`, `citeseq`, `scatac`, `multiome`) pass the per-cell obs table as `--meta` with `--cell-col <barcode col>` and `--unit-col <donor col>` (or a donor×condition sample column plus `--donor-col` for paired designs); `--counts` is optional there. The gate fits rank and `residual_df` on biological units, never cells, and records `cell_count` and `cells_per_unit`.
    - Use `--no-batch` only if no batch term belongs in the fitted model. The design report is rerun against the filtered model matrix before Gate A.
    - Count independent biological units. If there is no donor column, still record `biological_units_per_condition` in `feasibility_report.json`; never leave the unit count implicit.
    - If `residual_df < 3` or any condition has ≤2 biological units, the verdict is at best `GO_WITH_CAVEATS` and the caveat must name the small-sample dispersion problem.

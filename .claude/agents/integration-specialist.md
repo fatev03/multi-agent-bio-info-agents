@@ -32,7 +32,11 @@ Work in a dedicated integration run directory `runs/YYYY-MM-DD_<integration_id>/
 
 - `run_dir` is relative to the project root; `stage2_gate_file` must be the parent's **latest** round; `contrast_*` must equal the parent's `01_download/design_gate.json`.
 - `donor_overlap_audit.pairing`: `independent` (Regime A), `matched` or `partial` (B1–B3; `n_shared_units` must equal the overlap recomputed from the parents' `samples.csv`), `unpaired` (C, with `cross_layer_donor_correlation: false`).
-- Regime → engine: A `metafor`; B1 `MOFA2`/`mofapy2`; B2 `mixOmics`; B3 `Seurat`; C `none`.
+- `pairing` for `B3_unpaired`: `unpaired` when the parents share no donors, `partial`/`matched` when they do; `n_shared_units` must equal the recomputed overlap either way.
+- Regime → engine: A `metafor`; B1 `MOFA2`/`mofapy2`; B2 `mixOmics`; B3 `Seurat`; B3_unpaired `Seurat` (label transfer), `scvi-tools`, `scglue`, `none` or `side-by-side`; C `none`.
+- **Container-backed parents:** `primary_table` may be `csv`/`tsv` (optionally compressed), `h5ad`, `h5mu`, `rds` or `parquet`; set `primary_table_format` when the extension is ambiguous. The validator checks signature bytes and the SHA-256 approved at the parent's Gate A. Regime A reads `effect_column`/`se_column`, so it needs a tabular table (`csv`/`tsv`/`parquet`); a container parent belongs in B1–B3, B3_unpaired or C.
+- Modality vocabulary: `bulk_rnaseq`, `scrna`, `citeseq`, `proteomics`, `bulk_atac`, `scatac`, `multiome`, `methylation` (plus `metabolomics`, `genotype`, `other`; `scrnaseq`/`atacseq` are legacy aliases).
+- **Cell-level correlation** (`donor_overlap_audit.cross_layer_cell_correlation: true`) is only defined for Regime B3, where every layer measures the same cells. Any other regime that declares it is blocked.
 
 ## Local engines (verified 2026-12-11, R 4.3.2 / Bioconductor 3.18, project `.venv`)
 `metafor` 4.8.0, `MultiAssayExperiment` 1.28.0, `mixOmics` 6.26.0, `MOFA2` 1.12.1, `Seurat` 5.2.1; Python `mofapy2` 0.7.5, `mudata` 0.3.10, `anndata` 0.12.19.
@@ -54,7 +58,8 @@ First lock the container, exact genome build, annotation release (Ensembl/HGNC/U
 3. **Regime B1 — matched samples, unsupervised:** `MOFA2`. Correlate every factor with batch/donor metadata to detect residual confounding.
 4. **Regime B2 & P-integration:** `mixOmics` — DIABLO (different assays, same samples), MINT (independent studies, shared predictors; never call MINT late fusion), multilevel (repeated donors). Donor-stratified nested CV.
 5. **Regime B3 — paired multimodal single cell:** Seurat WNN (`FindMultiModalNeighbors`) after independent per-modality QC.
-6. **Regime C — unpaired assays:** side-by-side comparison of study-level findings ONLY. Donor-level cross-layer correlations and pooled effect estimates are forbidden.
+5b. **Regime B3_unpaired — single-cell layers on different cells** (e.g. scRNA from one run, scATAC from another): every parent must be single-cell. Compare **shared cell states only**: declare top-level `shared_cell_states` (e.g. `["CD4 T", "CD14 monocyte"]`) and restrict outputs to label transfer, state proportions and per-state findings side by side. Set `cross_layer_cell_correlation: false` and never declare cell-level correlation outputs (`cell_correlation`, `cell_level_correlation`, `per_cell_correlation`). Donor-level cross-layer correlation requires shared donors.
+6. **Regime C — unpaired assays:** side-by-side comparison of study-level findings ONLY. Donor-level and cell-level cross-layer correlations and pooled effect estimates are forbidden.
 
 ## Stress tests
 - Simpson's paradox check: pooled vs within-study direction for every reported feature.

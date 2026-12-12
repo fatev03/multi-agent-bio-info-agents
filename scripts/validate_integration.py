@@ -620,6 +620,40 @@ def _self_test() -> int:
                                  [entry(b, gb, "B"), table(pqr, gpq, "PQ", "04_results/de.parquet", "proteomics")],
                                  "unpaired", 0)
         assert status(side_pq)["status"] == "PASS", status(side_pq)["errors"]
+        # 17. Regime A reads effect/SE column names from a real parquet table (pyarrow, not signature bytes only).
+        import io
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        def parquet_bytes(columns):
+            buffer = io.BytesIO()
+            pq.write_table(pa.table({name: values for name, values in columns.items()}), buffer)
+            return buffer.getvalue()
+
+        good_pq = parquet_bytes({"feature_id": ["G1", "G2"], "log2FoldChange": [1.5, -0.4], "lfcSE": [0.3, 0.2],
+                                 "padj": [0.01, 0.4]})
+        no_se_pq = parquet_bytes({"feature_id": ["G1"], "log2FoldChange": [1.5], "padj": [0.01]})
+        real, greal = upstream("cohortPQ", ["q1", "q2", "q3", "q4"], extra={"04_results/de.parquet": good_pq,
+                                                                             "04_results/de_nose.parquet": no_se_pq})
+        meta_pq, _ = integration("metaPQ", "A", "metafor", "none",
+                                 [entry(b, gb, "B"), table(real, greal, "PQ", "04_results/de.parquet", "bulk_rnaseq")],
+                                 "independent", 0)
+        rep = status(meta_pq)
+        assert rep["status"] == "PASS", rep["errors"]
+        assert table_header(real / "04_results/de.parquet", "parquet") == ["feature_id", "log2FoldChange", "lfcSE", "padj"]
+        meta_nose, _ = integration("metaPQnoSE", "A", "metafor", "none",
+                                   [entry(b, gb, "B"),
+                                    table(real, greal, "PQ", "04_results/de_nose.parquet", "bulk_rnaseq")],
+                                   "independent", 0)
+        assert any("needs column 'lfcSE' in 04_results/de_nose.parquet" in e for e in status(meta_nose)["errors"]), \
+            status(meta_nose)["errors"]
+        # A signature-only stub (PAR1 bytes, no footer schema) cannot satisfy regime A.
+        stub = status(integration("metaStub", "A", "metafor", "none",
+                                  [entry(b, gb, "B"), table(pqr, gpq, "PQS", "04_results/de.parquet", "proteomics")],
+                                  "independent", 0)[0])["errors"]
+        assert any("tabular effect table" in e for e in stub), stub
+
         mismatch = table(pqr, gpq, "PQ", "04_results/de.parquet", "proteomics")
         mismatch["primary_table_format"] = "h5ad"
         assert any("does not match the file extension" in e for e in status(integration(

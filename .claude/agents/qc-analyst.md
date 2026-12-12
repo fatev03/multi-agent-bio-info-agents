@@ -21,6 +21,12 @@ The two phases are **separate invocations**. Computing empirical QC and applying
 - GEO integer-count studies: Phase 1A = `scripts/run_geo.py prepare …` (stops after empirical QC). Phase 1B = `scripts/run_geo.py approve-qc --run-dir <run_dir> --reason '<decision>'`.
 - Other data: write `02_qc_and_prep/scripts/01a_empirical_qc.py` and `01b_apply_thresholds.py`; run 1A, read its outputs, then run 1B.
 
+## Matrix registry contract (`schemas/matrix_registry.schema.json`)
+- Every registry entry needs `path`, `scale`, `permitted_use`. The deposited source under `01_download/` may be any archive format; every matrix under `02_qc_and_prep/` must be `csv`/`tsv` (optionally `.gz`/`.bz2`/`.xz`), `h5ad`, `h5mu`, `rds` or `parquet`. Preflight checks the signature bytes against the declared `format` (or the extension), so never rename a file to change its format. Optional per-matrix fields: `format`, `modality`, `unit_level`, `container_keys` (e.g. h5mu mods `rna`/`atac`, Seurat assays `RNA`/`ADT`), `sha256` (checked when present), `n_obs`, `n_vars`.
+- **Bulk RNA-seq:** a registry without `modality` is legacy bulk RNA-seq; keep producing `02_qc_and_prep/counts_qced.csv` as before (declaring `"modality": "bulk_rnaseq"` is allowed and keeps that requirement).
+- **Every other modality** (`scrna`, `citeseq`, `proteomics`, `bulk_atac`, `scatac`, `multiome`, `methylation`): declare top-level `modality` and `unit_level` (`cell` for per-cell matrices, only valid for single-cell modalities; `donor` for bulk and pseudobulk), and mark **exactly one** matrix `"canonical": true` under `02_qc_and_prep/`. That canonical file (e.g. `cells_qced.h5mu`, `intensity_qced.parquet`) replaces `counts_qced.csv` as the Stage 2 input. Single-cell registries also set `unit_col`, which must equal the design gate's `unit_col`.
+- Single-cell QC thresholds (min genes/cells, mitochondrial fraction, doublet score) still go through `qc_thresholds.json` → `threshold_gate.json`; per-cell filtering never changes the biological unit count without a written reason in `qc_decision.json`.
+
 ### Phase 1A — empirical audit only (no filtering)
 1. Register the **deposited source file itself** (e.g. `01_download/geo_count_source.tsv.gz`) in `02_qc_and_prep/matrix_registry.json` with `scale` (`deposited raw integer counts`, `tpm`, `ms_intensity`, `already_log_transformed`) and `permitted_use` (provenance, exact subset reconstruction). Label annotation columns such as `Length` as `feature_annotation_columns`. Flag pre-logged data so Stage 2 never double-logs.
 2. **Missingness axes (Tier A, learned from round-1 finding `QC_MISSINGNESS_AXIS`):**
@@ -35,7 +41,7 @@ The two phases are **separate invocations**. Computing empirical QC and applying
 2. Low-depth or outlier libraries: **retain and flag** by default. Exclusion needs a prespecified rule plus a written reason; never drop a sample to sharpen a contrast.
 3. If any QC metric is grouped by condition (e.g. zero fraction or depth differs systematically between groups), write it under `caveats_for_stage2` in `qc_decision.json`. Stage 2 must address it.
 4. Record cutoffs in `qc_thresholds.json`, then `python3 scripts/validate_design.py --thresholds-json <run_dir>/02_qc_and_prep/qc_thresholds.json --out <run_dir>/02_qc_and_prep/threshold_gate.json` (fails loudly on blank, `NA`, `NaN`, `null`).
-5. Save QC-filtered **raw** counts as `counts_qced.*`, strictly separate from any normalized exploratory matrix (`exploratory_vst.*`); register both.
+5. Save QC-filtered **raw** counts as `counts_qced.*` (bulk RNA-seq) or as the single `canonical` container (other modalities), strictly separate from any normalized exploratory matrix (`exploratory_vst.*`); register both.
 
 ## Reproducibility and finish
 - Fixed seeds, parameterized scripts in `02_qc_and_prep/scripts/`, verbose logs to files, and a short `02_qc_and_prep/qc_summary.md`.
