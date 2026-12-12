@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Golden case registry v1",
+    "type": "object",
+    "required": ["schema_version", "schema", "cases"],
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {"const": 1},
+      "schema": {"type": "object"},
+      "cases": {
+        "type": "array", "minItems": 1, "uniqueItems": true,
+        "items": {"$ref": "#/$defs/case"}
+      }
+    },
+    "$defs": {
+      "case": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case_id", "modality", "accessions", "contrast", "role", "status", "expected", "reason"],
+        "properties": {
+          "case_id": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+          "modality": {"enum": ["bulk_rnaseq", "proteomics", "scrna", "citeseq", "bulk_atac", "integration"]},
+          "accessions": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+          "contrast": {"type": ["string", "null"], "minLength": 1},
+          "role": {"enum": ["clean", "confounded"]},
+          "status": {"enum": ["VALIDATED", "PENDING"]},
+          "expected": {"enum": ["PASS", "BLOCK", "PENDING"]},
+          "reason": {"type": "string", "minLength": 1},
+          "signal": {"type": "string", "minLength": 1},
+          "gap_minutes": {"type": "number", "exclusiveMinimum": 0},
+          "config": {"type": "string", "minLength": 1},
+          "regime": {"type": "string", "minLength": 1}
+        },
+        "if": {"properties": {"status": {"const": "PENDING"}}},
+        "then": {"properties": {"expected": {"const": "PENDING"}}},
+        "else": {
+          "properties": {"accessions": {"minItems": 1}, "contrast": {"type": "string"}},
+          "oneOf": [
+            {"properties": {"role": {"const": "clean"}, "expected": {"const": "PASS"}}},
+            {"required": ["signal"], "properties": {"role": {"const": "confounded"}, "expected": {"const": "BLOCK"}}}
+          ]
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "gse60450_luminal_deep_qc",
+      "modality": "bulk_rnaseq",
+      "accessions": ["GSE60450"],
+      "contrast": "lactating_vs_pregnant",
+      "role": "clean",
+      "status": "VALIDATED",
+      "expected": "PASS",
+      "config": "studies/GSE60450_luminal.json",
+      "reason": "Luminal deep QC. Both contrasted groups use L001. Preserve the small-sample caveat."
+    },
+    {
+      "case_id": "gse60450_virgin_lane_alias",
+      "modality": "bulk_rnaseq",
+      "accessions": ["GSE60450"],
+      "contrast": "virgin_luminal_vs_basal",
+      "role": "confounded",
+      "status": "VALIDATED",
+      "expected": "BLOCK",
+      "signal": "LANE_ALIAS",
+      "reason": "In virgin mice all luminal libraries use L001 and all basal libraries use L002. Lane and compartment cannot be separated."
+    },
+    {
+      "case_id": "pxd079891_mancr_fixed_order",
+      "modality": "proteomics",
+      "accessions": ["PXD079891"],
+      "contrast": "MANCR_kd_vs_ctrl",
+      "role": "confounded",
+      "status": "VALIDATED",
+      "expected": "BLOCK",
+      "signal": "FIXED_PAIRED_ORDER",
+      "gap_minutes": 137,
+      "reason": "Control precedes knockdown in every donor pair by 137 minutes. Block the order-independent effect claim. A descriptive fixed-order estimate is a different estimand."
+    },
+    {
+      "case_id": "gse63310_gse227748_regime_a",
+      "modality": "integration",
+      "accessions": ["GSE63310", "GSE227748"],
+      "contrast": null,
+      "role": "clean",
+      "regime": "A",
+      "status": "PENDING",
+      "expected": "PENDING",
+      "reason": "Await both verified Gate A parents, a locked common estimand and live metafor Gate B verification."
+    },
+    {
+      "case_id": "proteomics_randomized",
+      "modality": "proteomics", "accessions": [], "contrast": null, "role": "clean",
+      "status": "PENDING", "expected": "PENDING",
+      "reason": "Select a study with documented randomized or counterbalanced acquisition and independent biological replication."
+    },
+    {
+      "case_id": "scrna_clean",
+      "modality": "scrna", "accessions": [], "contrast": null, "role": "clean",
+      "status": "PENDING", "expected": "PENDING",
+      "reason": "Validate donor pseudobulk in a replicated cell-type contrast."
+    },
+    {
+      "case_id": "scrna_confounded",
+      "modality": "scrna", "accessions": [], "contrast": null, "role": "confounded",
+      "status": "PENDING", "expected": "PENDING",
+      "reason": "Find a cell-rich contrast with insufficient independent donors."
+    },
+    {
+      "case_id": "citeseq_clean",
+      "modality": "citeseq", "accessions": [], "contrast": null, "role": "clean",
+      "status": "PENDING", "expected": "PENDING",
+      "reason": "Verify paired RNA and ADT barcodes, background handling and replicated donors."
+    },
+    {
+      "case_id": "citeseq_confounded",
+      "modality": "citeseq", "accessions": [], "contrast": null, "role": "confounded",
+      "status": "PENDING", "expected": "PENDING",
+      "reason": "Find a contrast whose processing batch or antibody panel is aliased with condition."
+    },
+    {
+      "case_id": "bulk_epigenomics_clean",
+      "modality": "bulk_atac", "accessions": [], "contrast": null, "role": "clean",
+      "status": "PENDING", "expected": "PENDING",
+      "reason": "Verify replicated consensus peaks, blacklist review and defensible normalization."
+    },
+    {
+      "case_id": "bulk_epigenomics_confounded",
+      "modality": "bulk_atac", "accessions": [], "contrast": null, "role": "confounded",
+      "status": "PENDING", "expected": "PENDING",
+      "reason": "Find a contrast with inseparable library preparation batch and condition."
+    }
+  ]
+}
