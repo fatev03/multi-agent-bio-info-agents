@@ -47,7 +47,7 @@ BULK_COUNT_FULL_EVIDENCE = {
     "run/01_download/salmon_gene_tpm.csv", "run/01_download/length_scaled_counts.csv",
     "run/04_results/differential_expression.csv", "run/04_results/fdr_audit.csv",
     "run/04_results/edger_results.csv", "run/04_results/method_comparison.csv",
-    *(f"run/01_download/geo_count_source.{ext}" for ext in ("csv", "csv.gz", "tsv", "tsv.gz")),
+    *(f"run/01_download/geo_count_source.{ext}" for ext in ("csv", "csv.gz", "tsv", "tsv.gz", "tar")),
 }
 
 
