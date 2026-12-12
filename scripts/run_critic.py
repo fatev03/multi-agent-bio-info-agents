@@ -447,9 +447,10 @@ def call_subprocess_adapter(cmd: list[str], cwd: Path, out_file: Path | None = N
 
 AGY_FILE_CAP = 26_000
 # Files whose absence would blind the reviewer: exempt from the per-file cap (still bounded by the total).
-AGY_CAP_EXEMPT = {"run_geo.py"}
+AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py"}
 # The analysis runner and the Tier A validators are inlined before any other script.
-AGY_PRIORITY_SCRIPTS = {"run_geo.py", "validate_design.py", "airway_audit.py", "validate_integration.py"}
+AGY_PRIORITY_SCRIPTS = {"run_geo.py", "run_proteomics.py", "proteomics_report.py", "validate_design.py",
+                        "airway_audit.py", "validate_integration.py"}
 ZERO_AUDIT_PATH = "run/02_qc_and_prep/zero_audit.csv"
 
 
@@ -1125,6 +1126,8 @@ def run_self_test(schema_path: Path) -> int:
         (agy / ZERO_AUDIT_PATH).write_text("feature_id,mean,zero_fraction,na_fraction\n" + rows)
         (agy / "run/04_results/scripts/run_geo.py").write_text("# " + "x" * 30_000 + "\n")
         (agy / "run/04_results/scripts/helper.py").write_text("# " + "y" * 30_000 + "\n")
+        # The proteomics runner exceeds the per-file cap too and must still be inlined (PXD079891 Gate A r1).
+        (agy / "run/04_results/scripts/run_proteomics.py").write_text("# " + "p" * 30_000 + "\n")
         files = [{"path": p.relative_to(agy).as_posix(), "sha256": sha256_file(p), "bytes": p.stat().st_size,
                   "copied": True} for p in sorted(agy.rglob("*")) if p.is_file()]
         (agy / "evidence_manifest.json").write_text(json.dumps({"files": files}))
@@ -1132,6 +1135,7 @@ def run_self_test(schema_path: Path) -> int:
         summary = zero_audit_summary(agy)
         assert summary["na_fraction_nan_or_blank"] == 3000 and summary["sample_id_overlap_count"] == 1
         assert ZERO_AUDIT_PATH in visible and "run/04_results/scripts/run_geo.py" in visible
+        assert "run/04_results/scripts/run_proteomics.py" in visible
         assert "run/04_results/scripts/helper.py" not in visible
         assert "NOT INLINED" in context and "helper.py" in context
     print("Critic gate regression checks passed.")
