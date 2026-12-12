@@ -447,10 +447,10 @@ def call_subprocess_adapter(cmd: list[str], cwd: Path, out_file: Path | None = N
 
 AGY_FILE_CAP = 26_000
 # Files whose absence would blind the reviewer: exempt from the per-file cap (still bounded by the total).
-AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py"}
+AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py", "run_sc.py", "stats_diagnostics.py"}
 # The analysis runner and the Tier A validators are inlined before any other script.
-AGY_PRIORITY_SCRIPTS = {"run_geo.py", "run_proteomics.py", "proteomics_report.py", "validate_design.py",
-                        "airway_audit.py", "validate_integration.py"}
+AGY_PRIORITY_SCRIPTS = {"run_geo.py", "run_proteomics.py", "proteomics_report.py", "run_sc.py", "sc_report.py",
+                        "stats_diagnostics.py", "validate_design.py", "airway_audit.py", "validate_integration.py"}
 ZERO_AUDIT_PATH = "run/02_qc_and_prep/zero_audit.csv"
 
 
@@ -1138,6 +1138,22 @@ def run_self_test(schema_path: Path) -> int:
         assert "run/04_results/scripts/run_proteomics.py" in visible
         assert "run/04_results/scripts/helper.py" not in visible
         assert "NOT INLINED" in context and "helper.py" in context
+
+        # Wave 2A: the single-cell runner and the statistical audit also exceed the per-file cap and must be inlined.
+        agy_sc = root / "agy_caps_sc"
+        (agy_sc / "run/04_results/scripts").mkdir(parents=True)
+        (agy_sc / "run/03_confounders").mkdir(parents=True)
+        (agy_sc / "proposal").mkdir()
+        (agy_sc / "proposal/stage2_proposal.md").write_text("# proposal\n")
+        (agy_sc / "run/04_results/scripts/run_sc.py").write_text("# " + "s" * 30_000 + "\n")
+        (agy_sc / "run/03_confounders/stats_diagnostics.py").write_text("# " + "d" * 30_000 + "\n")
+        (agy_sc / "run/04_results/scripts/helper.py").write_text("# " + "y" * 30_000 + "\n")
+        files = [{"path": p.relative_to(agy_sc).as_posix(), "sha256": sha256_file(p), "bytes": p.stat().st_size,
+                  "copied": True} for p in sorted(agy_sc.rglob("*")) if p.is_file()]
+        (agy_sc / "evidence_manifest.json").write_text(json.dumps({"files": files}))
+        _, visible = agy_context(agy_sc)
+        assert {"run/04_results/scripts/run_sc.py", "run/03_confounders/stats_diagnostics.py"} <= visible
+        assert "run/04_results/scripts/helper.py" not in visible
     print("Critic gate regression checks passed.")
     return 0
 

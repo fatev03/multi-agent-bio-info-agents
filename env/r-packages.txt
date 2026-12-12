@@ -11,3 +11,4 @@ MultiAssayExperiment   1.28.0     system
 mixOmics               6.26.0     system
 MOFA2                  1.12.1     system
 Seurat                 5.2.1      system
+dsb                    2.0.0      system
