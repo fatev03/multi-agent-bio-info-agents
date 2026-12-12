@@ -15,7 +15,8 @@ identifiable metadata or restricted data to external reviewers.
 
 ## Environment and offline replay
 
-Use Python 3.11 with the project's .venv and Rscript with limma, statmod and jsonlite.
+Use Python 3.11 with the project's .venv (including pyarrow) and Rscript with limma,
+statmod and jsonlite. The offline PDF regression uses Poppler's pdftotext.
 Follow env/r-packages.txt. R 4.3.2 uses the pinned .geo-qc/R-library for limma and
 statmod and its permanent framework library for QFeatures 1.12.0. Peptide fits record
 the resolved package path in 04_results/QFeatures_library.txt.
@@ -48,20 +49,39 @@ case. Include batch when known. Distinct unit IDs mean independent samples.
 Repeated units trigger fixed donor blocking. Combine technical replicates upstream.
 Do not invent unit IDs or infer pairing from sample order.
 
+When available include acquisition_order (unique numeric positions) or
+injection_timestamp (unique ISO 8601 times, interpreted in UTC if no zone is
+given). Supply complete values across the run. Both columns must give the same
+ordering if supplied together. The audit checks complete separation by condition
+and a fixed direction across at least two donor pairs, including interleaved runs.
+It never infers order from file layout. Review the acquisition_order record in
+qc_empirical.json and verify that the recorded sequence spans comparable runs.
+Missing order leaves confounding unassessed. A donor block cannot distinguish
+condition from a systematic first-versus-second injection effect.
+
 Supply a JSON config with a safe assay ID, study question, taxon, format, contrast
 and optionally the reviewed source sha256. Example for simulated data only:
 
 ```json
 {
   "accession": "demo_proteins",
-  "question": "How does protein abundance differ between conditions?",
+  "study_question": "How does protein abundance differ between conditions?",
+  "estimand_scope": "associational",
   "ncbi_taxon_id": 9606,
   "format": "diann-report",
   "contrast": {"numerator": "treated", "denominator": "control"}
 }
 ```
 
-- **diann-report** accepts report.tsv with Run, Protein.Group, Q.Value and PG.Q.Value.
+The legacy question field remains supported. An explicit study_question takes
+precedence. Default scope is associational. For a fixed sequence choose
+descriptive_fixed_order and describe the observed contrast under that sequence.
+Record this at intake. The locked proposal and report carry the scope, regardless
+of significance. Do not edit the proposal or config to narrow claims after review.
+
+- **diann-report** accepts report.tsv or report.parquet directly with Run,
+  Protein.Group, Q.Value and PG.Q.Value. The runner retains the original export
+  and SHA-256 and reads Parquet columns through pyarrow.
   Additional global and library q-values are checked when present. Provide Precursor.Id
   and Precursor.Quantity (or Precursor.Normalised) for a filtered sum plus a QFeatures
   median-log sensitivity fit. Modified.Sequence or Stripped.Sequence can identify
@@ -85,7 +105,7 @@ and optionally the reviewed source sha256. Example for simulated data only:
 ```sh
 py=.venv/bin/python
 run=runs/YYYY-MM-DD_assay
-$py scripts/run_proteomics.py prepare --run-dir "$run" --config config.json --source report.tsv --samples samples.csv
+$py scripts/run_proteomics.py prepare --run-dir "$run" --config config.json --source report.parquet --samples samples.csv
 ```
 
 ## 2. Approve QC in a separate invocation
@@ -104,11 +124,20 @@ citing the observed numbers in 02_qc_and_prep/qc_decision.json. Example structur
   "filter": {"min_completeness": 0.66, "min_per_group": 2},
   "normalization": "median_ratio",
   "trend": false,
-  "imputation": "none"
+  "imputation": "none",
+  "exclude_samples": {"S7": "The acquisition log confirms a failed injection and QC shows signal loss."}
 }
 ```
 
-Choose the observed fraction across all samples and at least two observed units per
+Omit exclude_samples to retain all samples. Otherwise map each exact sample_id
+to its written technical reason. Unknown or unreasoned exclusions stop approval.
+Review the remaining pairs and batch balance. Exclusions apply before filtering,
+normalization and precursor aggregation. The original source, raw intensities,
+intake_samples.csv and intake_manifest.json preserve intake. The active samples.csv
+and manifest.json reflect the revalidated retained cohort for downstream matching.
+Check the updated acquisition audit in 02_qc_and_prep/model_config.json.
+
+Choose the observed fraction across retained samples and at least two observed units per
 contrast group. Per-protein full rank and positive residual df are also required.
 Review filter_audit.csv for exclusions, especially incomplete pairs. Prefer median_ratio
 when most complete proteins are stable. For each sample it estimates the median log2
@@ -119,8 +148,11 @@ medians. Quantile normalization imposes comparable distributions. Both can intro
 bias when shifts cluster by intensity, even if equally many proteins rise and fall.
 Predeclare trend=true for an intensity-dependent variance model when supported by
 diagnostics. The default is false. Robust moderation cannot repair biased normalization.
-Use left_censored only with a documented low-signal assumption. The runner then compares
-against no imputation. Never choose preprocessing by significance.
+Use left_censored as primary only with a documented low-signal assumption. Both
+fits always run. No imputation as primary generates left_censored.csv as the
+MNAR sensitivity. Left-censored primary generates no_imputation.csv instead.
+Review direction concordance, shared BH hits and gains/losses on identical proteins
+in sensitivity_summary.json. Never choose preprocessing by significance.
 
 ```sh
 $py scripts/run_proteomics.py approve-qc --run-dir "$run"
@@ -130,6 +162,9 @@ $py scripts/run_proteomics.py model --run-dir "$run"
 ## 3. Model and stop at Gate A
 
 Inspect runtime.json, the residual df, effect direction and sensitivity tables.
+Reconcile model_attrition.json with filter_audit.csv. Each group is counted once,
+at its first failure in overall completeness, per-condition coverage, observed
+design rank or positive residual df. Imputation cannot restore eligibility.
 QFeatures uses per-sample median log2 precursor abundance before normalization
 and a second robust limma fit. Missingness can change the tested universe.
 The six examples in claims_table.csv are estimates, not interpreted findings.

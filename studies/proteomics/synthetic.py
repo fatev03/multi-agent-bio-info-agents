@@ -96,15 +96,53 @@ def wide_checks(folder, source, cfg):
     require(ingest(folder, meta, cfg)[0].shape == (140, 6), "DIA-NN pg_matrix replay failed")
 
 
+def parquet_case(folder, cfg, source):
+    """Interleaved pairs with a fixed injection sequence and one extra failed sample."""
+    data = pd.read_csv(source, sep="\t")
+    extra = data.loc[data.Run == "S1"].copy()
+    extra["Run"] = "S7"
+    extra.loc[extra.index[::3], "PG.MaxLFQ"] = np.nan
+    data = pd.concat([data, extra], ignore_index=True)
+    data["Decoy"] = data.Decoy.astype(bool)
+    source = folder / "report.parquet"
+    data.to_parquet(source, engine="pyarrow", index=False)
+    meta = pd.read_csv(folder / "samples.csv")
+    meta.loc[len(meta)] = ["S7", "control", "D"]
+    meta["acquisition_order"] = [1, 3, 5, 2, 4, 6, 7]
+    meta.to_csv(folder / "samples.csv", index=False)
+    cfg.pop("question")
+    cfg.update(study_question="What differences were observed under the fixed injection sequence?",
+               estimand_scope="descriptive_fixed_order", sha256=digest(source))
+    save(folder / "config.json", cfg)
+    return source
+
+
+def verify_sensitivity(run, dec, de):
+    method = "left_censored" if dec["imputation"] == "none" else "no_imputation"
+    alt = read_de(run / OUT / f"{method}.csv").set_index("feature_id")
+    check = load(run / OUT / "sensitivity_summary.json")[method]
+    require(alt.index.equals(de.index), "MNAR feature sets differ")
+    concordance = (np.sign(alt.log2FoldChange) == np.sign(de.log2FoldChange)).mean()
+    hit, other = de.padj < .05, alt.padj < .05
+    require(check["direction_concordance"] == concordance and check["gained"] == (~hit & other).sum()
+            and check["lost"] == (hit & ~other).sum() and check["shared_bh_lt_005"] == (hit & other).sum(),
+            "Incorrect MNAR sensitivity summary")
+    require(not np.allclose(alt.log2FoldChange, de.log2FoldChange), "MNAR fit did not change missing intensities")
+
+
 def exercise(base, peptides=False):
-    cases = [("maxquant", False), ("diann-report", False)]
+    cases = [("maxquant", False), ("diann-report", False), ("parquet", False)]
     if peptides:
         # Keep the original normalization stress cases separate from the calibrated runs.
         cases.extend([("maxquant", True), ("diann-report", True)])
-    for fmt, stress in cases:
-        tag = fmt + ("-stress" if stress else "")
+    for kind, stress in cases:
+        tag = kind + ("-stress" if stress else "")
+        parquet = kind == "parquet"
+        fmt = "diann-report" if parquet else kind
         folder, run = base / (tag + "-input"), base / tag
         cfg, source = generate(folder, fmt, peptides)
+        if parquet:
+            source = parquet_case(folder, cfg, source)
         if fmt == "maxquant":
             wide_checks(folder, source, cfg)
 
@@ -115,6 +153,7 @@ def exercise(base, peptides=False):
                 require(p.returncode and error in p.stderr, f"Expected {error}: {p.stdout} {p.stderr}")
             else:
                 require(p.returncode == 0, f"{phase} failed: {p.stdout} {p.stderr}")
+                require("Warning:" not in p.stderr, f"Unexpected {phase} warning: {p.stderr}")
 
         invoke("prepare", "--config", folder / "config.json", "--source", source,
                "--samples", folder / "samples.csv")
@@ -135,11 +174,28 @@ def exercise(base, peptides=False):
         invoke("approve-qc", error="dated after")
         require(not (q / "qc_thresholds.json").exists(), "Premature thresholds")
         dec["timestamp_utc"] = datetime.now(timezone.utc).isoformat()
+        if parquet:
+            require(emp["acquisition_order"]["aliased"] and emp["sample_count"] == 7, "Missed intake order")
+            for bad, reason in [({"S7": " "}, "written reason"), ({"ghost": "failed QC"}, "Unknown sample"),
+                                ({"S1": "QC", "S2": "QC", "S7": "QC"}, "two biological units")]:
+                save(q / "qc_decision.json", dict(dec, exclude_samples=bad))
+                invoke("approve-qc", error=reason)
+            dec["exclude_samples"] = {"S7": "Failed injection with incomplete signal in the synthetic QC audit."}
         save(q / "qc_decision.json", dec)
         invoke("approve-qc")
         design = load(run / D / "design_gate.json")
         require(design["inputs"]["counts"]["sha256"] == digest(q / MODEL), "Design was not rebound")
         registry = load(q / "matrix_registry.json")
+        if parquet:
+            require(registry["matrices"][0]["format"] == "parquet"
+                    and digest(run / D / "source.parquet") == digest(source), "Lost Parquet source")
+            require(digest(run / D / "raw_intensities.csv") != digest(q / MODEL)
+                    and len(load(run / D / "intake_manifest.json")["included"]) == 7
+                    and len(load(run / D / "manifest.json")["included"]) == 6
+                    and design["n_samples_meta"] == 6 and design["biological_units"] == 3,
+                    "Cohort or design was not rebound")
+            require("S7" not in pd.read_csv(q / MODEL).columns, "Excluded sample leaked into fit")
+            pd.testing.assert_frame_equal(pd.read_csv(q / MODEL), pd.read_csv(base / "diann-report" / Q / MODEL))
         validate_schema(registry, load(ROOT / "schemas/matrix_registry.schema.json"))
         for record in (registry, design):
             require((record["modality"], record["unit_level"], record["unit_col"]) ==
@@ -149,9 +205,22 @@ def exercise(base, peptides=False):
         invoke("model")
         for stage in ("stage1", "stage2", "gate_a"):
             report = load(run / ".preflight" / f"{stage}.json")
-            require(report["status"] == "PASS" and not report["fixture"], f"Native {stage} failed")
+            require(report["status"] == "PASS" and not report["fixture"] and not report["warnings"],
+                    f"Native {stage} failed")
         require(not list(run.rglob("counts_qced.csv")), "Unexpected RNA compatibility file")
         de = read_de(run / OUT / DE).set_index("feature_id")
+        verify_sensitivity(run, dec, de)
+        proposal = run / REV / "stage2_proposal.md"
+        if parquet:
+            audit = load(run / OUT / "model_attrition.json")["primary"]
+            require(audit["passed_completeness"] == 111 and audit["modeled"] == 107
+                    and audit["reason_counts"] == {"min_completeness": 24, "min_per_group": 5,
+                                                   "rank_deficient": 1, "no_residual_df": 3},
+                    f"Unexpected attrition {audit}")
+            require(all(s in proposal.read_text() for s in (cfg["study_question"], cfg["estimand_scope"],
+                    "Fixed paired order", "no imputation", "1 had a rank-deficient", "3 had no residual",
+                    "Left-censored MNAR")), "Missing scope, alias, sensitivity or attrition")
+            review_hash = digest(proposal)
         require((de.iloc[:8].log2FoldChange > 1).all() and (de.iloc[8:16].log2FoldChange < -1).all(),
                 "Wrong contrast or unexpected effect direction")
         require(len(de) < 140 and set(de.index) <= {f"P{i:05}" for i in range(140)}, "Bad retention")
@@ -173,7 +242,7 @@ def exercise(base, peptides=False):
         critic(run, "--fixture", "--gemini-adapter", "mock", "--codex-adapter", "mock")
         event(run, "critic-gate-a", "gate", "Mock Gate A", status="TEST_PASS")
         invoke("handoff", error="Fixture and production modes differ")
-        path = run / OUT / DE
+        path = run / OUT / "claims_table.csv"
         original = path.read_bytes()
         path.write_bytes(original + b"\n")
         invoke("handoff", "--fixture", error="Reviewed evidence changed")
@@ -181,6 +250,12 @@ def exercise(base, peptides=False):
         path.write_bytes(original)
         invoke("handoff", "--fixture")
         output = run / "final_handoff"
+        if parquet:
+            require(digest(proposal) == review_hash, "Review scope changed after model")
+            text = subprocess.check_output(["pdftotext", output / "QC_Report.pdf", "-"], text=True)
+            require(all(s in " ".join(text.split()) for s in ("Acquisition-order aliasing", "Fixed paired order",
+                    "no imputation", "Left-censored MNAR", "1 had a rank-deficient", "3 had no residual")),
+                    "Missing scope, order or sensitivity in PDF")
         h = load(output / "HANDOFF.json")
         require(h["status"] == "TEST_PASS" and not h["live_review_performed"], "Fixture promoted to live")
         require(all(digest(output / name) == sha for name, sha in h["artifact_sha256"].items()), "Handoff mismatch")
@@ -191,7 +266,7 @@ def exercise(base, peptides=False):
         # Open truth only after the handoff. Never select thresholds or models by these numbers.
         truth = pd.read_csv(folder / "truth.csv").set_index("feature_id")
         scores = {}
-        for file in (DE, "no_imputation.csv", "qfeatures_limma.csv"):
+        for file in (DE, "no_imputation.csv", "left_censored.csv", "qfeatures_limma.csv"):
             if not (run / OUT / file).exists():
                 continue
             observed = read_de(run / OUT / file).set_index("feature_id")

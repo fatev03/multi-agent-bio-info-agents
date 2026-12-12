@@ -3,6 +3,7 @@
 import argparse
 import csv
 from dataclasses import dataclass
+from itertools import combinations
 import json
 from pathlib import Path
 import tempfile
@@ -70,7 +71,7 @@ def canonical_meta(meta, unit=None):
         require(unit in meta, f"Missing unit column {unit}")
         meta["donor"] = meta[unit]
     elif "donor" not in meta:
-        meta["donor"] = meta.get("unit", meta.index)
+        meta["donor"] = meta.get("unit", meta.get("donor_id", meta.index))
     for col in ("donor", "condition", "batch", "cell_type"):
         if col in meta:
             v = meta[col].astype("string")
@@ -218,8 +219,59 @@ def association(a, b):
     return result
 
 
-def design_stats(m):
+def acquisition_audit(meta, contrast=None):
+    """Audit the recorded sequence, never the order of metadata rows."""
+    columns = [k for k in ("acquisition_order", "injection_timestamp") if k in meta]
+    if not columns:
+        return {"status": "UNAVAILABLE", "aliased": False, "columns": [],
+                "message": "Acquisition order was not supplied. Order confounding cannot be assessed."}
+    ranks = []
+    for key in columns:
+        if key == "acquisition_order":
+            values = pd.to_numeric(meta[key], errors="raise")
+            require(np.isfinite(values).all(), "Nonfinite acquisition order")
+        else:
+            values = pd.to_datetime(meta[key], format="ISO8601", utc=True, errors="raise")
+        require(values.notna().all() and values.is_unique, f"Supply complete, unique {key} values")
+        ranks.append(values.rank().astype(int))
+    require(len(ranks) == 1 or ranks[0].equals(ranks[1]), "Acquisition order disagrees with timestamps")
+    order = ranks[0]
+    # A median injection rank per donor and condition avoids counting technical repeats as pairs.
+    grouped = order.groupby([meta.donor, meta.condition]).median().unstack()
+    pairs = ([(contrast["denominator"], contrast["numerator"])] if contrast else
+             combinations(sorted(meta.condition.unique()), 2))
+    results, alerts = [], []
+    for a, b in pairs:
+        first, second = order[meta.condition == a], order[meta.condition == b]
+        require(len(first) and len(second), "Missing contrast group for acquisition audit")
+        separate = bool(first.max() < second.min() or second.max() < first.min())
+        # Descriptive rank-biserial effect only. Paired injections are not independent.
+        n = len(second)
+        u = pd.concat([first, second]).rank().loc[second.index].sum() - n*(n+1)/2
+        delta = float(2*u/(len(first)*n)-1)
+        diffs = (grouped[b] - grouped[a]).dropna()
+        later, earlier = int((diffs > 0).sum()), int((diffs < 0).sum())
+        fixed = len(diffs) >= 2 and max(later, earlier) == len(diffs)
+        if separate:
+            x, y = (a, b) if delta > 0 else (b, a)
+            alerts.append(f"All {x} injections preceded all {y} injections.")
+        if fixed:
+            x, y = (a, b) if later else (b, a)
+            alerts.append(f"Fixed paired order across all {len(diffs)} donor pairs, with {x} before {y}.")
+        results.append({"reference": a, "comparison": b, "complete_separation": separate,
+                        "rank_biserial": delta, "paired_donors": len(diffs), "comparison_later": later,
+                        "comparison_earlier": earlier, "fixed_pair_order": fixed})
+    message = ("Acquisition-order aliasing. " + " ".join(alerts) +
+               " The contrast cannot separate condition from acquisition effects." if alerts else
+               "No complete order separation or fixed sequence across two or more donor pairs detected.")
+    return {"columns": columns, "status": "ALIAS" if alerts else "CHECKED", "aliased": bool(alerts),
+            "comparisons": results, "message": message}
+
+
+def design_stats(m, paired=False):
     terms = ["condition"] + (["batch"] if "batch" in m else [])
+    if paired:
+        terms.append("donor")
     design = pd.get_dummies(m[terms], drop_first=True, dtype=float)
     design.insert(0, "intercept", 1.)
     rank = np.linalg.matrix_rank(design)
@@ -228,11 +280,15 @@ def design_stats(m):
 
 def confounding(meta, flag):
     require("condition" in meta, "raw-qc requires condition metadata")
-    m = meta.drop_duplicates("donor")
+    # Fixed pairs need a within-donor comparison. Repeated injections of the same
+    # donor in the same condition still block independent-sample inference.
+    m = meta.drop_duplicates(["donor", "condition"])
+    paired = not m.donor.is_unique
     if len(m) != len(meta):
         flag("REPEATED_DONOR", "BLOCK", "Resolve repeated measurements with a declared donor block.")
     counts = m.condition.value_counts()
-    result = {"donors": len(m), "donors_per_condition": counts.to_dict(), **design_stats(m)}
+    result = {"donors": m.donor.nunique(), "donor_block": paired, "donors_per_condition": counts.to_dict(),
+              **design_stats(m, paired)}
     df = result["residual_df"]
     if len(counts) < 2 or counts.min() < 2 or df <= 0:
         flag("NO_REPLICATION", "BLOCK", "Need replicated groups and positive donor residual df.")
@@ -246,6 +302,8 @@ def confounding(meta, flag):
             flag("BATCH_ASSOCIATION", "WARN", "Check batch adjustment and within-batch contrasts.")
     else:
         result["batch"] = None
+        if result["rank"] < result["columns"]:
+            flag("DONOR_CONFOUNDED", "BLOCK", "The paired donor design is rank deficient.")
     return result
 
 
@@ -299,6 +357,9 @@ def raw(view, scale, flag):
     if (missing["depth_rho"] or 0) <= -.6:
         flag("DEPTH_DROPOUT", "WARN", "Check library-depth dependence.")
     design = confounding(view.meta, flag)
+    order = acquisition_audit(view.meta)
+    if order["aliased"]:
+        flag("ACQUISITION_ORDER_ALIAS", "WARN", order["message"])
     # Estimate dispersion within condition, avoiding pure group-mean shifts.
     centered = z.subtract(z.median(), axis=1)
     group = centered.T.groupby(view.meta.condition)
@@ -328,7 +389,7 @@ def raw(view, scale, flag):
                 flag("TYPE_SMALL_SAMPLE", "WARN", f"Review limited donor df for {kind}.")
             if record["pseudobulk_zero_fraction"] >= .5 or record["min_cells_present"] < 10:
                 flag("SPARSE_PSEUDOBULK", "WARN", f"Check coverage and inference for {kind}.")
-    return {"features": len(x), "design": design, "offsets_log2": offsets(z, flag),
+    return {"features": len(x), "design": design, "acquisition_order": order, "offsets_log2": offsets(z, flag),
             "dropout": missing, "log2_variance_slope": slope, "slope_features": int(ok.sum()),
             "single_cell": view.cells}
 
@@ -506,6 +567,7 @@ def markdown(report):
         lines.append(f"## {name}")
         if "design" in view:
             design = view["design"]
+            lines.append(view["acquisition_order"]["message"])
             v = (design["batch"] or {}).get("cramers_v")
             lines.append(f"{view['features']} features, {design['donors']} donors, {design['residual_df']} residual df. "
                          f"Batch V {fmt(v)}, offset range {fmt(view['offsets_log2'].get('max_offset_range'))}, "
@@ -614,6 +676,21 @@ def self_test():
         check("shift", [*raw_args, root / "shift.csv"], ["COMPOSITION_SHIFT"])
         meta.assign(batch=meta.condition).to_csv(path, index=False)
         check("confounding", [*raw_args, root / "clean.csv"], ["BATCH_CONFOUNDED"], True)
+        meta.assign(acquisition_order=range(12)).to_csv(path, index=False)
+        check("separated", [*raw_args, root / "clean.csv"], ["ACQUISITION_ORDER_ALIAS"])
+        paired = meta.drop(columns="batch").assign(donor=samples[:6]*2)
+        order = np.r_[np.arange(0, 12, 2), np.arange(1, 12, 2)]
+        times = pd.date_range("2026-01-01", periods=12, freq="h", tz="UTC")
+        paired.assign(injection_timestamp=times[order]).to_csv(path, index=False)
+        report = check("fixed", [*raw_args, root / "clean.csv"], ["ACQUISITION_ORDER_ALIAS"])
+        audit = report["views"]["clean"]["acquisition_order"]["comparisons"][0]
+        require(audit["fixed_pair_order"] and not audit["complete_separation"]
+                and audit["comparison_later"] == 6, "Missed interleaved within-donor alias")
+        order = np.array([0, 3, 4, 7, 8, 11, 1, 2, 5, 6, 9, 10])
+        paired.assign(acquisition_order=order, injection_timestamp=times[order]).to_csv(path, index=False)
+        check("counterbalanced", [*raw_args, root / "clean.csv"])
+        paired.assign(acquisition_order=order, injection_timestamp=times).to_csv(path, index=False)
+        check("inconsistent", [*raw_args, root / "clean.csv"], ["INVALID_INPUT"], True)
         meta.to_csv(path, index=False)
         sparse_x = x.copy()
         for i in range(12):

@@ -15,7 +15,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def empirical(q, raw, meta, filters):
+def empirical(q, raw, meta, filters, order):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -107,8 +107,8 @@ def empirical(q, raw, meta, filters):
           ylabel=f"PC2  {pca.explained_variance_ratio_[1]:.1%}")
     export(fig, "similarity", "sample_pearson.csv  /  pca_scores.csv")
     evidence = {p.relative_to(q).as_posix(): digest(p) for p in sorted(q.rglob("*")) if p.is_file()}
-    evidence["../01_download/manifest.json"] = digest(q.parent / "01_download/manifest.json")
-    data = {"source_feature_count": len(raw), "sample_count": len(meta), "biological_units": int(n),
+    evidence["../01_download/intake_manifest.json"] = digest(q.parent / "01_download/intake_manifest.json")
+    data = {"acquisition_order": order, "source_feature_count": len(raw), "sample_count": len(meta), "biological_units": int(n),
             "identification_filters": filters, "missing_entries": int(z.isna().sum().sum()),
             "zeros": int(raw.eq(0).sum().sum()), "na_entries": int(raw.isna().sum().sum()),
             "missing_fraction": float(z.isna().to_numpy().mean()), "missing_by_sample": stats.missing_fraction.to_dict(),
@@ -120,6 +120,42 @@ def empirical(q, raw, meta, filters):
             "pca_proteins": len(variable), "explained_variance": pca.explained_variance_ratio_.tolist(),
             "evidence_sha256": evidence}
     (q / "qc_empirical.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+
+
+def scope_text(summary):
+    if summary["estimand_scope"] == "descriptive_fixed_order":
+        return ("Descriptive fixed-order comparison. Estimates describe the observed condition and injection "
+                "sequence together. They cannot identify an order-independent treatment effect.")
+    return "Associational comparison. The estimated differences do not establish a causal treatment effect."
+
+
+def order_text(summary):
+    intake, retained = summary["intake_order"], summary["acquisition_order"]
+    if intake["message"] == retained["message"]:
+        return retained["message"]
+    return f"Intake / {intake['message']} Retained cohort / {retained['message']}"
+
+
+def imputation_text(method):
+    return "no imputation" if method == "none" else "left-censored imputation"
+
+
+def attrition_text(audit):
+    reasons = audit["reason_counts"]
+    return (f"{audit['input_groups']:,} groups entered filtering. {reasons['min_completeness']:,} failed overall "
+            f"completeness and another {reasons['min_per_group']:,} failed per-group coverage. "
+            f"Of {audit['passed_completeness']:,} passing both, {reasons['rank_deficient']:,} had a rank-deficient "
+            f"observed design and {reasons['no_residual_df']:,} had no residual degrees of freedom. "
+            f"{audit['modeled']:,} entered the fit.")
+
+
+def sensitivity_text(method, check):
+    label = {"qfeatures_limma": "QFeatures median log2 precursor aggregation",
+             "no_imputation": "Observed values only", "left_censored": "Left-censored MNAR sensitivity"}[method]
+    return (f"{label}. Of {check['shared']:,} shared groups, {check['same_direction']:,} agreed in direction "
+            f"({check['direction_concordance']:.1%}). At BH < 0.05, {check['primary_bh_lt_005']:,} passed in "
+            f"the primary fit, {check['alt_bh_lt_005']:,} in this fit and {check['shared_bh_lt_005']:,} in both "
+            f"({check['gained']:,} gained, {check['lost']:,} lost).")
 
 
 def report(output, cfg, gate):
@@ -147,6 +183,9 @@ def report(output, cfg, gate):
 
     line(f"{cfg['accession']}  /  Protein abundance", "Heading1")
     line(cfg["question"])
+    line("Acquisition order and claim scope", "Heading2")
+    line(order_text(summary))
+    line(scope_text(summary))
     line("Identification and completeness", "Heading2")
     filt = emp["identification_filters"]
     line(f"{filt['input_rows']:,} source rows. {filt['flagged_or_decoy']:,} flagged rows excluded. "
@@ -166,18 +205,19 @@ def report(output, cfg, gate):
     worst = max(fractions, key=fractions.get)
     line(f"Missingness ranged from {min(fractions.values()):.1%} to {max(fractions.values()):.1%} across "
          f"samples. {worst} had the largest missing fraction. See dist_stats.csv for all samples.")
-    line("QC decision", "Heading2")
-    line(dec["reason"])
     flow.append(PageBreak())
     line("Sample agreement and model", "Heading1")
     line(emp["correlation"] + " " + emp["pca"] + " These diagnostics precede filtering and normalization.")
     picture("similarity")
+    line("QC decision and retained cohort", "Heading2")
+    line(dec["reason"])
+    line(f"{summary['samples']} retained samples. Excluded {len(summary['excluded_samples'])}. "
+         "See qc_decision.json for sample-level reasons.")
     line("Differential protein abundance", "Heading2")
     line(f"{' versus '.join(summary['contrast'])} with design {summary['design']}. "
          f"Minimum observed fraction {dec['filter']['min_completeness']:.0%}, "
          f"minimum per contrast group {dec['filter']['min_per_group']}. "
-         f"Log2 intensities with {dec['normalization']} normalization. Imputation choice "
-         f"{dec['imputation'].replace('_',' ')}. The mean is on the fitted log2 scale.")
+         f"Log2 intensities with {dec['normalization']} normalization and {imputation_text(dec['imputation'])}.")
     if summary["normalization_warning"]:
         line(summary["normalization_warning"])
     line(f"Robust limma empirical Bayes moderated t-tests (trend={summary['trend']}) with "
@@ -186,13 +226,17 @@ def report(output, cfg, gate):
          "p-values below 0.05. See differential_expression.csv.")
     if summary["caveat"]:
         line(summary["caveat"])
-    if dec["imputation"] == "left_censored":
-        line("Imputed values were drawn below each sample's first percentile. This assumes low-signal "
-             "censoring. The fitted standard errors omit imputation uncertainty.")
+    flow.append(PageBreak())
+    line("Protein attrition and sensitivity", "Heading1")
+    for label, audit in summary["attrition"].items():
+        line("Primary protein model" if label == "primary" else "QFeatures sensitivity", "Heading2")
+        line(attrition_text(audit))
+    line("See model_attrition.json and filter_audit.csv for counts, reasons and protein identifiers.")
+    line("Missing-not-at-random (MNAR) sensitivity", "Heading2")
+    line("Left-censored values were drawn below each sample's first percentile. This assumes low-signal "
+         "censoring. The fitted standard errors omit imputation uncertainty.")
     for method, check in summary["sensitivity"].items():
-        label = "QFeatures median log2 precursor aggregation" if method == "qfeatures_limma" else "Observed values only"
-        line(f"{label}. Of {check['shared']} shared groups, {check['same_direction']} agreed in direction and "
-             f"{check['shared_bh_lt_005']} passed BH in both fits. Within-study sensitivity only.")
+        line(sensitivity_text(method, check))
     line("Review scope", "Heading2")
     line("Synthetic data and mock reviewers. No research use." if gate["fixture"] else
          "Gate A covers the frozen analysis. See analyst_vs_critic_log.md for reviewer caveats. "
@@ -265,7 +309,8 @@ def package(run, cfg, gate):
                  "fixture": gate["fixture"], "live_review_performed": not gate["fixture"],
                  "status": "TEST_PASS" if gate["fixture"] else "LIVE_REVIEWED_ANALYSIS",
                  "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE", "approved_scientific_claims": [],
-                 "scientific_question": cfg["question"], "qc_report": "QC_Report.pdf",
+                 "scientific_question": cfg["question"], "estimand_scope": summary["estimand_scope"],
+                 "acquisition_order": summary["acquisition_order"], "qc_report": "QC_Report.pdf",
                  "differential_expression": "04_results/differential_expression.csv", "integration_parent": parent,
                  "artifact_sha256": {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob("*")) if p.is_file()}}
         (out / "HANDOFF.json").write_text(json.dumps(index, indent=2) + "\n")
