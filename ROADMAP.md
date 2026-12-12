@@ -38,6 +38,21 @@ failure modes in [proteomics](studies/proteomics/CALIBRATION.md),
 [epigenomics](studies/epigenomics/CALIBRATION.md). Keep these statistical
 checks distinct from the real-data regression cases below.
 
+## Cross-cutting agent governance · PLANNED
+
+- **Shared skills (vercel-labs/skills).** Use one reviewed `.agents/skills/`
+  layer for Claude Code and Codex. Commit `skills-lock.json` with SHA-256
+  `computedHash` values. Enforce `--frozen-lockfile`, reject drift in CI and
+  prohibit unvetted runtime auto-installs. Prove a one-byte edit fails on both harnesses.
+- **Runner engineering (obra/superpowers).** Isolate concurrent changes with
+  `using-git-worktrees`. Require RED-GREEN-REFACTOR evidence for each guardrail.
+  Follow four-phase `systematic-debugging` by tracing root cause, comparing
+  working cases, testing one hypothesis and verifying the fix. Require fresh
+  command output for `verification-before-completion`. Use `receiving-code-review`
+  to reproduce concerns and give evidence-backed technical rebuttals where warranted.
+  Never enable external global session hooks or transcript-reading diagnostics
+  inside sensitive biological analysis runs.
+
 ## Delivery sequence
 
 ### 1 · IN_FLIGHT · Live Proof #1
@@ -61,11 +76,18 @@ real contrasts separately from their synthetic regression tests.
 alerts and schema-valid, contrast-specific expected outcomes. This is a
 standalone intake command. Existing runners do not invoke it automatically.
 
-### 3 · NEXT · Wave 2B — reusable Stage 3 and replication scout
+**Between-Step A/B bridge · PLANNED.** Adapt CellVoyager's paper context
+into `paper_facts.json` with `biological_background`, `past_analyses_tried` and
+`dataset_details`. Cite sources and distinguish unknowns from negative results.
+Check planned analyses against prior work and justify each deliberate replication.
 
-Build `scripts/run_integration.py` with a common parent verification, harmonization,
-engine dispatch, sensitivity, proposal and Gate B flow. Reuse
+### 3 · IN_FLIGHT · Wave 2B — reusable Stage 3 and replication scout
+
+The [Stage 3 runner](studies/integration/README.md) covers A, matched B1/B2
+and C with parent verification, a reviewed harmonization lock, engine dispatch,
+Gate B and handoff. Replay `scripts/run_integration.py --self-test` and keep
 `validate_integration.py --check-engine` as the deterministic authority.
+Live proof, held-out validation, MINT, multilevel and B3 dispatch remain open.
 
 | Regime | Required replay or rejection |
 |---|---|
@@ -75,7 +97,7 @@ engine dispatch, sensitivity, proposal and Gate B flow. Reuse
 | B3 | Use WNN only for verified paired cells. For B3_unpaired require declared shared states and reject cross-layer cell correlations. |
 | C | Produce side-by-side results for unpaired assays. Reject donor-level cross-layer correlations. |
 
-Add an automated **Independent-Cohort Replication Scout**. Rank candidates by
+Use the offline **Independent-Cohort Replication Scout** to rank candidates by
 predeclared metadata and endpoint compatibility, document overlap checks,
 keep unresolved independence explicit and freeze the replication contrast
 before opening effects. **Exit** requires fixtures for every regime, refusal of
@@ -83,10 +105,18 @@ stale parents and a shortlist that rejects a rediscovered parent cohort.
 
 ### 4 · PLANNED · Between-Step B — visual critic inspection
 
-Extend `run_critic.py` to deliver selected rendered QC and model plots to both
-Gate A and Gate B critics. Record plot hashes, captions and receipt per adapter.
+Build a `run_critic.py` v2 VLM figure-interpretation loop. Deliver rendered
+PCA, volcano, MA, fragment periodicity and WNN weight plots as applicable to
+Gate A/B critics. Record plot hashes, captions, interpretations and receipt per adapter.
 **Exit** requires both critics to identify a planted plot-only defect, expose
 missing image support and invalidate approval when reviewed pixels change.
+
+**Stage 5 editorial diagrams.** Adapt cathrynlavery/diagram-design for
+self-contained HTML+SVG structural visuals with WCAG AA contrast. Cover
+study design, CONSORT or attrition Sankeys and integration architecture.
+Trace every count to verified JSON such as `model_attrition.json` and
+`design_gate.json`. Reject inconsistent totals. Keep statistical data plots
+exclusively in matplotlib or R.
 
 ### 5 · PLANNED · Wave 3A — scATAC-seq and 10x Multiome
 
@@ -108,7 +138,9 @@ Curate one clean and one confounded real case per supported modality. Freeze
 the source, contrast, expected gate, reasons and reviewed evidence per case.
 **Exit** requires no unfilled modality pairs, reproducible clean passes and
 blocks for the intended reasons, and a comparison report for each proposed
-agent or model upgrade. Keep pending cases out of scores.
+agent or model upgrade. Apply CellBench's repeatability bar with **3 runs**
+per case and version. Report all three decisions and reasons, flag disagreement
+and score the gate process alongside outcomes. Keep pending cases out of scores.
 
 ### 8 · PLANNED · Wave 4 — AI Co-Scientist Frontier
 
@@ -116,6 +148,10 @@ agent or model upgrade. Keep pending cases out of scores.
   evidence store with `HYPOTHESIS_GENERATING` labels and provenance. Test that
   no exploratory selection enters confirmatory Gate A claims. Require a new,
   independently specified analysis to confirm a candidate.
+  Bookmark `zou-group/BVSR`. Use exploration blueprints with self-critique and
+  anti-redundancy memory of attempted questions and outcomes. Offer optional
+  pause-every-N-steps steering in exploratory mode only. Test that steering
+  cannot change a frozen confirmatory plan.
 - **Stage 5 Follow-up Experiment & Power Planner.** Produce seeded randomized
   lane or injection layouts, balancing conditions within blocks and reversing
   paired order. Report sample-size and power curves with effect, variance,
@@ -124,7 +160,7 @@ agent or model upgrade. Keep pending cases out of scores.
 
 ### 9 · PLANNED · Wave 5 — v3 Spatial Multi-Omics
 
-Use SpatialData `.zarr` with linked coordinate systems, masks and feature
+Bookmark `zou-group/CORAL`. Use SpatialData `.zarr` with linked coordinate systems, masks and feature
 tables. For spatial transcriptomics, run SegTraQ and flag degraded segmentation.
 For spatial proteomics, quantify lineage spillover and audit field-of-view
 (FOV) and region-of-interest (ROI) nesting within donors. **Exit** requires a

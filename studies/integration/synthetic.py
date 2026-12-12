@@ -1,0 +1,302 @@
+"""Offline, disposable Stage 3 fixtures. Mock approvals never authorize live science."""
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import validate_integration as vi
+from validate_design import validate
+
+H, O, V = "02_harmonization", "04_results", "05_review"
+EST = dict(target_population="synthetic adult donors", numerator_population="treated simulated samples",
+           denominator_population="control simulated samples", feature_id_type="simulation ID",
+           effect_scale="log2 fold change")
+
+
+def save(path, obj):
+    path.write_text(json.dumps(obj, indent=2, allow_nan=False)+"\n")
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def mock(run, stage):
+    proc = subprocess.run([sys.executable, "-B", "scripts/run_critic.py", "--stage", stage, "--run-dir", run,
+                           "--fixture", "--gemini-adapter", "mock", "--codex-adapter", "mock"],
+                          cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode:
+        raise AssertionError(proc.stderr or proc.stdout)
+    record = read(run/V/f"critic_gate_{stage}_r1.json")
+    assert record["gate_status"] == "TEST_PASS"
+    return record
+
+
+def parent(root, name, donors, n_features, seed, *, approved=True):
+    run = root/name
+    d, q, out, rev = [run/k for k in ("01_download", "02_qc_and_prep", O, V)]
+    for p in (d, q, out, rev):
+        p.mkdir(parents=True)
+    n = len(donors)
+    group = np.arange(n) % 2
+    ids = [f"{name}_{i}" for i in range(n)]
+    pd.DataFrame(dict(sample_id=ids, donor=donors, condition=np.where(group, "treated", "control"),
+                      batch=np.where((np.arange(n)//2)%2, "X", "Y"))).to_csv(d/"samples.csv", index=False)
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(n_features, n))
+    x[:n_features//2] += 2.5 * np.outer((-1.)**np.arange(n_features//2), group + np.sin(np.arange(n)*.37))
+    x *= (4 if name == "RNA" else 1)
+    if name == "CITE":
+        x[:,0] += 100
+        (out/"wnn_weights.csv").write_text("cell_id,RNA.weight,ADT.weight\nc1,0.99,0.01\nc2,0.98,0.02\n")
+    matrix = q/"view.csv"
+    pd.DataFrame(x, columns=ids, index=[f"{name}_f{i}" for i in range(n_features)]).to_csv(matrix, index_label="feature_id")
+    thresholds = q/"qc_thresholds.json"
+    save(thresholds, {"min_count": 1})
+    code, design = validate(matrix, d/"samples.csv", "sample_id", "condition", "batch",
+                            numerator="treated", denominator="control", unit_col="donor")
+    assert not code, design
+    design["inputs"] = {"metadata": {"path": "samples.csv", "sha256": vi.sha256(d/"samples.csv")},
+                        "counts": {"path": "../02_qc_and_prep/view.csv", "sha256": vi.sha256(matrix)}}
+    save(d/"design_gate.json", design)
+    code, thresh = validate(None, None, "sample_id", "condition", None, thresholds)
+    assert not code
+    thresh["inputs"] = {"thresholds": {"path": thresholds.name, "sha256": vi.sha256(thresholds)}}
+    save(q/"threshold_gate.json", thresh)
+    features = ["cook", "withheld", "bad_se"] + [f"G{i:02}" for i in range(25)]
+    p = np.full(len(features), .2)
+    if name == "A1":
+        p[1] = np.nan
+    se = rng.uniform(.12, .28, len(p))
+    se[2] = 0
+    pd.DataFrame(dict(feature_id=features, log2FoldChange=np.linspace(-1,1,len(p))+rng.normal(0,.15,len(p)),
+                      lfcSE=se, pvalue=p)).to_csv(out/"differential_expression.csv", index=False)
+    pd.DataFrame(dict(feature_id=features, eligibility_reason=["cooks_outlier" if name=="A1" else "eligible"]
+                      + ["eligible"]*(len(p)-1))).to_csv(out/"fdr_audit.csv", index=False)
+    (rev/"stage2_proposal.md").write_text("# Synthetic donor effects\n")
+    bundle = mock(run, "stage2")["bundle_sha256"] if approved else "0"*64
+    return dict(run_dir=str(run), modality="proteomics" if name=="Protein" else "bulk_rnaseq", assay_id=name,
+                stage2_gate_file="05_review/critic_gate_stage2_r1.json", stage2_bundle_sha256=bundle,
+                contrast_numerator="treated", contrast_denominator="control", unit_column="donor")
+
+
+def manifest(regime, parents):
+    paired = regime in ("B1","B2")
+    engine = {"A":"metafor", "B1":"MOFA2", "B2":"mixOmics", "C":"none"}[regime]
+    entries = deepcopy(parents)
+    for entry in entries:
+        entry["primary_table"] = "02_qc_and_prep/view.csv" if paired else "04_results/differential_expression.csv"
+        entry["primary_table_sha256"] = vi.sha256(Path(entry["run_dir"])/entry["primary_table"])
+        if regime == "A":
+            entry["estimand"] = dict(EST)
+            if entry["assay_id"] == "A1":
+                entry["row_eligibility"] = {"exclude_influence_flagged": True}
+    doc = dict(schema_version="1.0", regime=regime, integration_id="synthetic_"+regime, engine=engine,
+               engine_version=vi.engine_version(engine), question="Do the synthetic views agree across cohorts?",
+               ncbi_taxon_id=9606, container="MultiAssayExperiment" if paired else "none", upstream_runs=entries,
+               donor_overlap_audit=dict(pairing="partial" if paired else "independent" if regime=="A" else "unpaired",
+                                        n_shared_units=24 if paired else 0, cross_layer_donor_correlation=False))
+    if regime=="A":
+        doc["estimand"] = dict(EST)
+    return doc
+
+
+def decision(regime, codes=()):
+    paired = regime in ("B1","B2")
+    return dict(regime=regime, timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                reason="Synthetic audit reviewed. Restrict inference to eligible rows or matched donors and balance variance.",
+                view_scaling="equal_variance" if paired else "none",
+                feature_selection="all_variable" if paired else "eligible_intersection",
+                acknowledged_caveats=sorted(set(codes)))
+
+
+class Guardrails(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        cls.parents = [parent(cls.root, f"A{i}", [f"{i}d{j}" for j in range(12)], 20, i) for i in (1,2)]
+        cls.bad = parent(cls.root, "no_gate", [f"nd{j}" for j in range(12)], 20, 3, approved=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def reject(self, doc, pattern):
+        import run_integration as runner
+        run = self.root/self._testMethodName
+        (run/O).mkdir(parents=True)
+        save(run/vi.MANIFEST_REL, doc)
+        with self.assertRaisesRegex(ValueError, pattern):
+            runner.validate_manifest(run, True)
+
+    def test_unapproved_parent(self):
+        self.reject(manifest("A", [self.parents[0],self.bad]), "approval does not verify")
+
+    def test_estimand(self):
+        doc = manifest("A", self.parents)
+        doc["upstream_runs"][0]["estimand"]["target_population"] = "different population"
+        self.reject(doc, "estimand differs")
+
+    def test_missing_eligibility(self):
+        doc = manifest("A", self.parents)
+        del doc["upstream_runs"][0]["row_eligibility"]
+        self.reject(doc, "exclude_influence_flagged")
+
+    def test_false_donor_map(self):
+        doc = manifest("A", self.parents)
+        doc["upstream_runs"][0]["unit_column"] = "condition"
+        self.reject(doc, "biological unit")
+
+    def test_late_wnn_evidence(self):
+        doc = manifest("A", self.parents)
+        base = self.root/"A2"
+        path = base/O/"wnn_weights.csv"
+        path.write_text("cell_id,RNA_weight,ADT_weight\nc1,0.999,0.001\n")
+        try:
+            self.reject(doc, "outside Gate A")
+        finally:
+            path.unlink()
+
+    def test_cooks_and_withheld(self):
+        import run_integration as runner
+        tab, _ = runner.effects(manifest("A",self.parents)["upstream_runs"][0])
+        self.assertNotIn("cook", tab.index)
+        self.assertNotIn("withheld", tab.index)
+        self.assertNotIn("bad_se", tab.index)
+
+    def test_leverage_and_collapse(self):
+        import run_integration as runner
+        entry = parent(self.root,"CITE",[f"cd{j}" for j in range(12)],20,9)
+        entry["modality"] = "citeseq"
+        result = runner.diagnostics(manifest("C",[self.parents[1],entry]))
+        self.assertTrue({"DONOR_LEVERAGE","WNN_COLLAPSE"} <= {x["code"] for x in result["findings"]})
+
+    def test_unsafe_scaling(self):
+        import run_integration as runner
+        plan = decision("B2", ["VARIANCE_DOMINANCE"])
+        plan["view_scaling"] = "none"
+        with self.assertRaisesRegex(ValueError, "equal_variance"):
+            runner.check_plan(plan, "B2", ["VARIANCE_DOMINANCE"])
+
+    def test_unacknowledged_dominance(self):
+        import run_integration as runner
+        with self.assertRaisesRegex(ValueError, "VARIANCE_DOMINANCE"):
+            runner.check_plan(decision("B2"), "B2", ["VARIANCE_DOMINANCE"])
+
+
+    def test_scout_rejects_overlap(self):
+        import run_integration as runner
+        target = dict(accession="source", species="mouse", tissue="blood", sort_gate="CD4", assay="RNA",
+                      donors=["D1","D2"])
+        clean = dict(target, accession="new", donors=["D3","D4"], sample_size=40, batch_aliased=False)
+        cases = [dict(clean, accession="alias", batch_aliased=True), dict(clean, accession="repeat", donors=["D1"]),
+                 dict(clean, accession="source"), clean]
+        ranked = runner.scout(target, cases)
+        self.assertEqual(ranked[0]["accession"], "new")
+        self.assertEqual(ranked[0]["status"], "CANDIDATE")
+        self.assertTrue(all(r["status"]=="EXCLUDE" for r in ranked[1:]))
+
+
+def exercise(root):
+    import run_integration as runner
+    from types import SimpleNamespace
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Guardrails)
+    if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+        raise AssertionError("Guardrail regression")
+    env = runner.capabilities()
+    print(json.dumps(env),flush=True)
+    independent = [parent(root, f"A{i}", [f"{i}d{j}" for j in range(12)], 20, i) for i in (1,2)]
+    donors = [f"D{i:02}" for i in range(24)]
+    paired = [parent(root,"RNA", donors+["X","Y"], 600, 4),parent(root,"Protein", donors, 40, 5)]
+    for regime in ("A","C","B2","B1"):
+        if regime=="B1" and not env["backend"]["ready"]:
+            print("B1 backend unavailable",env["backend"])
+            continue
+        run = root/regime
+        match = regime in ("B1","B2")
+        doc = manifest(regime, paired if match else independent)
+        manifest_path = root/f"{regime}.json"
+        save(manifest_path,doc)
+
+        def invoke(name):
+            runner.phase(SimpleNamespace(command=name, run_dir=run, fixture=True, manifest=manifest_path))
+
+        def reject(name, reason):
+            try:
+                invoke(name)
+            except ValueError as exc:
+                if reason not in str(exc):
+                    raise
+            else:
+                raise AssertionError(f"Expected {reason}")
+
+        invoke("prepare")
+        audit = read(run/H/runner.AUDIT)
+        plan = decision(regime, audit["caveats"])
+        save(run/H/runner.DECISION, dict(plan, timestamp_utc="2000-01-01T00:00:00Z"))
+        reject("approve-plan","predates audit")
+        if match:
+            assert {"VARIANCE_DOMINANCE","FEATURE_DOMINANCE"} <= set(audit["caveats"])
+            save(run/H/runner.DECISION, dict(plan,view_scaling="none"))
+            reject("approve-plan","equal_variance")
+        save(run/H/runner.DECISION,plan)
+        invoke("approve-plan")
+        lock = read(run/H/runner.LOCK)
+        if match:
+            assert all(abs(v["scaled_variance"]-1)<1e-8 for v in lock["counts"].values())
+            assert lock["common"]==24 and lock["counts"]["RNA"]["unmatched"]==2
+        item = run/H/"model_inputs"/("matched.rds" if match else "effects.csv")
+        original = item.read_bytes()
+        item.write_bytes(original+b"\n")
+        reject("model","Changed evidence")
+        item.write_bytes(original)
+        invoke("model")
+        metrics = read(run/O/"analysis_summary.json")
+        if regime=="A":
+            from scipy.stats import t
+            df = pd.read_csv(run/O/"meta_results.csv")
+            assert set(df.feature_id)=={f"G{i:02}" for i in range(25)} and (df.n_studies==2).all()
+            np.testing.assert_allclose(df.pvalue, 2*t.sf(abs(df.log2FoldChange/df.lfcSE),1), rtol=1e-10)
+            assert "1 df" in (run/V/"gate_b_proposal.md").read_text()
+            assert len(pd.read_csv(run/O/"leave_one_out.csv")) == 50
+        elif regime=="C":
+            assert metrics["scope"]=="NO_STATISTICAL_POOLING" and not (run/O/"meta_results.csv").exists()
+            assert metrics["pairs"][0]["spearman_r"]>.8
+        else:
+            scores = pd.read_csv(run/O/"factor_scores.csv")
+            truth = np.arange(24)%2 + np.sin(np.arange(24)*.37)
+            for view in ("RNA","Protein"):
+                wide = scores.loc[scores.view == view].pivot(index="donor",columns="factor",values="score")
+                assert max(abs(np.corrcoef(truth,wide[k])[0,1]) for k in wide)>.8
+                assert .15 < metrics["joint_R2"][view] <= 1
+        reject("handoff","No gate record")
+        assert not (run/"final_handoff").exists()
+        mock(run,"stage3")
+        path = run/O/"model_attrition.json"
+        original = path.read_bytes()
+        path.write_bytes(original+b" ")
+        reject("handoff","Reviewed evidence changed")
+        path.write_bytes(original)
+        (run/O/"unreviewed.csv").write_text("outside Gate B\n")
+        invoke("handoff")
+        dest = run/"final_handoff"
+        assert not (dest/"unreviewed.csv").exists()
+        text = subprocess.check_output(["pdftotext",dest/"Integration_Report.pdf","-"],text=True)
+        assert "TEST_PASS" in text and len(text.strip().split("\f"))==2
+        assert "<svg" in (run/V/"integration_schematic.html").read_text()
+        assert read(run/".preflight/gate_b.json")["status"]=="PASS"
+        print(regime,"PASS",metrics,flush=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
