@@ -1,0 +1,60 @@
+name: Verify Pipeline & Guardrails
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-airway.txt
+
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements-airway.txt ]; then
+            pip install -r requirements-airway.txt
+          fi
+
+      - name: Enforce repository hygiene & benchmark schema
+        run: |
+          set -euo pipefail
+          if [ -n "$(git ls-files runs/)" ]; then
+            echo "ERROR: Tracked files detected under runs/:"
+            git ls-files runs/
+            exit 1
+          fi
+          if [ -f benchmarks/golden_suite.json ]; then
+            python -c "import json; json.load(open('benchmarks/golden_suite.json'))"
+          fi
+
+      - name: Run Python self-tests (warnings as errors)
+        run: |
+          set -euo pipefail
+          for script in \
+            scripts/validate_design.py \
+            scripts/stage_preflight.py \
+            scripts/validate_integration.py \
+            scripts/run_critic.py \
+            scripts/audit_claims.py \
+            scripts/db_query.py \
+            scripts/metadata_miner.py \
+            scripts/stats_diagnostics.py; do
+            if [ -f "$script" ]; then
+              echo "=== $script --self-test ==="
+              python -W error "$script" --self-test
+            fi
+          done
