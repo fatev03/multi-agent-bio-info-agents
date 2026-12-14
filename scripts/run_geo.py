@@ -5,6 +5,8 @@ import argparse
 import csv
 from datetime import datetime, timezone
 import gzip
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
+import tarfile
 import tempfile
 from urllib.parse import unquote, urlsplit
 import warnings
@@ -98,14 +102,111 @@ def registry(run, archive, config, filtered):
          {"matrices": matrices, "exploratory_pca_scale": "log2(1 + CPM) calculated in memory"})
 
 
+RAW_TAR = "raw_tar"
+SAFE_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+
+
+def validate_raw_tar_config(config):
+    """A GEO ``*_RAW.tar`` of per-sample count files: one configured member per matrix column."""
+    file = config["file"]
+    if not file["name"].endswith(".tar"):
+        raise ValueError("A raw_tar source must be the deposited .tar archive")
+    if file.get("member_format") not in {"tsv", "csv"}:
+        raise ValueError("Set member_format (tsv or csv) for the per-sample files in the raw tar")
+    for key in ("feature_column", "count_column"):
+        if not isinstance(file.get(key), str) or not file[key].strip():
+            raise ValueError(f"A raw_tar source needs file.{key}")
+    members = [row.get("member") for row in config["samples"]]
+    if any(not isinstance(m, str) or not re.fullmatch(SAFE_NAME, m) for m in members) or len(set(members)) != len(members):
+        raise ValueError("Every raw_tar sample row needs a unique, plain member filename")
+    if any(not re.fullmatch(r"[a-f0-9]{64}", str(row.get("member_sha256", ""))) for row in config["samples"]):
+        raise ValueError("Pin the reviewed SHA-256 of every raw_tar member (member_sha256)")
+
+
+def read_raw_tar(path, config):
+    """Assemble one count matrix from a GEO raw tar, checking every member against the configuration.
+
+    The archive must contain exactly the configured members, each a regular file with a plain name whose
+    SHA-256 matches its pinned ``member_sha256``. Every member must share the header, feature order and
+    annotation values; counts must be non-negative integers. Counts are copied unchanged into the column
+    named by the sample row. Returns (frame indexed by feature ID with annotation columns, provenance rows).
+    """
+    file = config["file"]
+    delimiter = "\t" if file["member_format"] == "tsv" else ","
+    feature, count = file["feature_column"], file["count_column"]
+    annotations = file.get("annotation_columns", [])
+    by_member = {row["member"]: row for row in config["samples"]}
+    columns, provenance, features, annotation_values = {}, [], None, None
+    with tarfile.open(path, mode="r:") as archive:
+        members = archive.getmembers()
+        names = [m.name for m in members]
+        if len(set(names)) != len(names):
+            raise ValueError("The raw tar repeats a member name")
+        for member in members:
+            if not member.isreg() or not re.fullmatch(SAFE_NAME, member.name):
+                raise ValueError(f"Unsafe or non-file raw tar member: {member.name!r}")
+        if set(names) != set(by_member):
+            raise ValueError("Raw tar members do not match the complete, exact sample crosswalk "
+                             f"(unlisted: {sorted(set(names) - set(by_member))}, "
+                             f"absent: {sorted(set(by_member) - set(names))})")
+        for member in members:
+            row = by_member[member.name]
+            blob = archive.extractfile(member).read()
+            if hashlib.sha256(blob).hexdigest() != row["member_sha256"]:
+                raise ValueError(f"{member.name} does not match its configured member_sha256")
+            text = (gzip.decompress(blob) if member.name.endswith(".gz") else blob).decode("utf-8-sig")
+            table = pd.read_csv(io.StringIO(text), sep=delimiter, dtype=str, keep_default_na=False)
+            expected = [feature, *annotations, count]
+            if list(table.columns) != expected:
+                raise ValueError(f"{member.name}: header {list(table.columns)} differs from {expected}")
+            ids = table[feature]
+            if not ids.is_unique or ids.str.strip().eq("").any():
+                raise ValueError(f"{member.name}: feature IDs must be unique and nonempty")
+            if not table[count].str.fullmatch(r"\d+").all():
+                raise ValueError(f"{member.name}: counts must be non-negative integers")
+            if features is None:
+                features, annotation_values = ids.tolist(), table[annotations].reset_index(drop=True)
+            elif ids.tolist() != features:
+                raise ValueError(f"{member.name}: feature order differs from the first member")
+            elif not table[annotations].reset_index(drop=True).equals(annotation_values):
+                raise ValueError(f"{member.name}: annotation columns differ from the first member")
+            values = table[count].astype("int64").to_numpy()
+            columns[row["column"]] = values
+            provenance.append({"column": row["column"], "sample_id": row["sample_id"], "geo_id": row["geo_id"],
+                               "member": member.name, "member_bytes": len(blob),
+                               "member_sha256": row["member_sha256"], "library_total": int(values.sum())})
+    order = [row["column"] for row in config["samples"]]
+    frame = pd.DataFrame({column: columns[column] for column in order},
+                         index=pd.Index(features, name=feature))
+    for name in reversed(annotations):
+        frame.insert(0, name, annotation_values[name].to_numpy())
+    return frame, sorted(provenance, key=lambda item: order.index(item["column"]))
+
+
+def check_member_sizes(provenance, filelist):
+    """Every raw tar member must appear in GEO's filelist.txt with its exact byte count."""
+    if filelist is None:
+        raise ValueError("Raw tar intake requires GEO's filelist.txt to verify member sizes")
+    listed = {row[1]: int(row[3]) for row in csv.reader(filelist.splitlines(), delimiter="\t")
+              if len(row) >= 4 and row[0] == "File" and row[3].isdigit()}
+    for item in provenance:
+        if listed.get(item["member"]) != item["member_bytes"]:
+            raise ValueError(f"{item['member']}: {item['member_bytes']} bytes, GEO filelist lists "
+                             f"{listed.get(item['member'])}")
+        item["filelist_bytes"] = listed[item["member"]]
+    return provenance
+
+
 def validate_config(config):
     accession, file, rows = (config[key] for key in ("accession", "file", "samples"))
     if not re.fullmatch(r"GSE[1-9]\d*", accession):
         raise ValueError("Provide a GEO series accession")
     if not re.fullmatch(r"[a-zA-Z0-9._-]+", file["name"]) or file["name"] in {".", ".."}:
         raise ValueError("Invalid GEO archive filename")
-    if not re.fullmatch(r"[a-f0-9]{64}", file["sha256"]) or file["format"] not in {"tsv", "csv"}:
-        raise ValueError("Set the reviewed local SHA-256 and choose a CSV or TSV count table")
+    if not re.fullmatch(r"[a-f0-9]{64}", file["sha256"]) or file["format"] not in {"tsv", "csv", RAW_TAR}:
+        raise ValueError("Set the reviewed local SHA-256 and choose a CSV or TSV count table or a GEO raw tar")
+    if file["format"] == RAW_TAR:
+        validate_raw_tar_config(config)
     if not isinstance(config["question"], str) or not config["question"].strip():
         raise ValueError("State the scientific question")
     taxon = config.get("ncbi_taxon_id")
@@ -180,6 +281,9 @@ def scout_url(config, receipt):
 
 def read_counts(path, config):
     file = config["file"]
+    if file["format"] == RAW_TAR:
+        frame, _ = read_raw_tar(path, config)
+        return frame.drop(columns=file.get("annotation_columns", [])).rename_axis("feature_id")
     delimiter = "\t" if file["format"] == "tsv" else ","
     compressed = file["name"].endswith(".gz")
     with (gzip.open if compressed else open)(path, "rt", encoding="utf-8-sig", newline="") as stream:
@@ -260,7 +364,8 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
         folder.mkdir()
     save(intake / "study_config.json", config)
     shutil.copytree(receipt, intake / "geo_preflight")
-    archive = intake / ("geo_count_source." + file["format"] + (".gz" if file["name"].endswith(".gz") else ""))
+    archive = intake / ("geo_count_source.tar" if file["format"] == RAW_TAR else
+                        "geo_count_source." + file["format"] + (".gz" if file["name"].endswith(".gz") else ""))
     with tempfile.TemporaryDirectory(prefix="geo-transfer-", dir=intake) as work:
         transfer = Path(work) / archive.name
         if source is not None:
@@ -272,6 +377,11 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
             raise ValueError("Count table does not match the configured local SHA-256")
         frame = read_counts(transfer, config)
         sizes = verify_source_size(url, transfer, file["name"], intake, headers_file, filelist_file)
+        provenance = None
+        if file["format"] == RAW_TAR:
+            filelist = intake / "source_filelist.txt"
+            provenance = check_member_sizes(read_raw_tar(transfer, config)[1],
+                                            filelist.read_text() if filelist.is_file() else None)
         transfer.rename(archive)
     (intake / "download_subset.sh").write_text(
         '#!/bin/sh\nset -eu\nfile="$1"\ntest ! -e "$file"\ntmp=$(mktemp "${file}.XXXXXX")\n'
@@ -282,14 +392,21 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
     save(intake / "manifest.json", {
         "accession": config["accession"], "source_filename": file["name"], "source_url": url,
         "archived_path": archive.name, "archive_bytes": archive.stat().st_size, "local_sha256": digest(archive),
-        "verification": "Matched official GEO Content-Length and pinned local SHA-256",
+        "verification": "Matched official GEO Content-Length and pinned local SHA-256" + (
+            "; every raw tar member matched its GEO filelist size and pinned member SHA-256" if provenance else ""),
         "size_evidence": sizes,
+        **({"raw_tar_members": provenance, "column_provenance": "column_provenance.csv"} if provenance else {}),
         "transfer": "local reviewed archive" if source is not None else "HTTPS from NCBI",
         "included": rows, "excluded": [row for row in config["samples"] if not row["include"]],
     })
     metadata = pd.DataFrame(rows).rename(columns={"column": "source_column"}).set_index("sample_id")[
         ["geo_id", "source_column", "condition", "unit"] + (["batch"] if config["adjust_for_batch"] else [])]
     metadata.to_csv(intake / "samples.csv")
+    if provenance:
+        design_fields = {row["column"]: row for row in config["samples"]}
+        pd.DataFrame([{**item, **{key: design_fields[item["column"]].get(key, "") for key in
+                                  ("condition", "unit", "batch", "include", "reason")}}
+                      for item in provenance]).to_csv(intake / "column_provenance.csv", index=False)
     selected = subset(frame, rows)
     selected.to_csv(intake / "raw_selected_counts.csv")
     totals = selected.sum()
@@ -475,6 +592,8 @@ def fit_model(run):
               "fdr_audit": results / "fdr_audit.csv", "summary": results / "analysis_summary.json"}
     if manifest["size_evidence"]["filelist_path"] is not None:
         inputs["source_filelist"] = intake / manifest["size_evidence"]["filelist_path"]
+    if manifest.get("column_provenance"):
+        inputs["column_provenance"] = intake / manifest["column_provenance"]
     if config.get("deep_qc"):
         inputs.update({name: results / filename for name, filename in {
             "edger_results": "edger_results.csv", "edger_normalization": "edger_normalization.csv",
@@ -546,7 +665,112 @@ def fit_model(run):
     print(f"Review evidence ready at {run}")
 
 
+def run_self_test():
+    """Offline checks of the raw tar intake: member size/SHA provenance and exact column assembly."""
+    def member(rows):
+        return gzip.compress("".join("\t".join(map(str, r)) + "\n" for r in rows).encode(), mtime=0)
+
+    head = ["EntrezID", "GeneLength", "Count"]
+    blobs = {"GSM1_a.txt.gz": member([head, [11, 900, 5], [22, 1500, 0], [33, 700, 120]]),
+             "GSM2_b.txt.gz": member([head, [11, 900, 7], [22, 1500, 3], [33, 700, 98]]),
+             "GSM3_c.txt.gz": member([head, [11, 900, 0], [22, 1500, 40], [33, 700, 2]])}
+
+    def build(folder, members, name="GSE1_RAW.tar"):
+        tar_path = folder / name
+        with tarfile.open(tar_path, "w") as tar:
+            for member_name, blob in members.items():
+                info = tarfile.TarInfo(member_name)
+                info.size, info.mtime = len(blob), 0
+                tar.addfile(info, io.BytesIO(blob))
+        return tar_path
+
+    def config(members=blobs):
+        rows = [{"column": m.split(".")[0], "sample_id": f"S{i}", "geo_id": f"GSM{i}", "member": m,
+                 "member_sha256": hashlib.sha256(b).hexdigest(), "condition": "A" if i < 3 else "B",
+                 "unit": f"u{i}", "include": True, "reason": "test"} for i, (m, b) in enumerate(members.items(), 1)]
+        return {"accession": "GSE1", "question": "q", "use_donor_block": False, "adjust_for_batch": False,
+                "filter": {"min_count": 1, "min_samples": 1}, "contrast": {"numerator": "B", "denominator": "A"},
+                "file": {"name": "GSE1_RAW.tar", "sha256": "0" * 64, "format": RAW_TAR, "member_format": "tsv",
+                         "feature_column": "EntrezID", "annotation_columns": ["GeneLength"],
+                         "count_column": "Count"}, "samples": rows}
+
+    def fails(fn, text):
+        try:
+            fn()
+        except ValueError as exc:
+            assert text in str(exc), (text, str(exc))
+        else:
+            raise AssertionError(f"expected failure: {text}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tar_path = build(root, blobs)
+        cfg = config()
+        # Member order in the archive does not matter: columns follow the configured sample order.
+        cfg["samples"] = [cfg["samples"][i] for i in (2, 0, 1)]
+        validate_raw_tar_config(cfg)
+        frame, provenance = read_raw_tar(tar_path, cfg)
+        assert list(frame.columns) == ["GeneLength", "GSM3_c", "GSM1_a", "GSM2_b"], list(frame.columns)
+        assert frame.index.tolist() == ["11", "22", "33"] and frame.index.name == "EntrezID"
+        assert frame["GSM1_a"].tolist() == [5, 0, 120] and frame["GSM3_c"].tolist() == [0, 40, 2]
+        assert all(pd.api.types.is_integer_dtype(t) for t in frame.drop(columns="GeneLength").dtypes)
+        counts = read_counts(tar_path, cfg)
+        assert list(counts.columns) == ["GSM3_c", "GSM1_a", "GSM2_b"] and counts.index.name == "feature_id"
+        assert [p["member"] for p in provenance] == ["GSM3_c.txt.gz", "GSM1_a.txt.gz", "GSM2_b.txt.gz"]
+        assert provenance[1]["member_sha256"] == hashlib.sha256(blobs["GSM1_a.txt.gz"]).hexdigest()
+        assert provenance[1]["member_bytes"] == len(blobs["GSM1_a.txt.gz"]) and provenance[1]["library_total"] == 125
+        # Member sizes are checked against GEO's filelist.txt.
+        filelist = "#Archive/File\tName\tTime\tSize\tType\nArchive\tGSE1_RAW.tar\tt\t" + \
+            f"{tar_path.stat().st_size}\tTAR\n" + "".join(f"File\t{m}\tt\t{len(b)}\tTXT\n" for m, b in blobs.items())
+        checked = check_member_sizes([dict(p) for p in provenance], filelist)
+        assert all(p["filelist_bytes"] == p["member_bytes"] for p in checked)
+        fails(lambda: check_member_sizes([dict(p) for p in provenance],
+                                         filelist.replace(f"GSM2_b.txt.gz\tt\t{len(blobs['GSM2_b.txt.gz'])}\t",
+                                                                          "GSM2_b.txt.gz\tt\t1\t")),
+              "GSM2_b.txt.gz")
+        fails(lambda: check_member_sizes([dict(p) for p in provenance], None), "requires GEO's filelist.txt")
+        # A tampered member, a missing or extra member, and unsafe names are rejected.
+        bad = dict(cfg, samples=[dict(r) for r in cfg["samples"]])
+        bad["samples"][0]["member_sha256"] = "f" * 64
+        fails(lambda: read_raw_tar(tar_path, bad), "does not match its configured member_sha256")
+        (root / "x").mkdir()
+        extra = build(root / "x", {**blobs, "GSM4_d.txt.gz": blobs["GSM1_a.txt.gz"]})
+        fails(lambda: read_raw_tar(extra, cfg), "unlisted: ['GSM4_d.txt.gz']")
+        (root / "y").mkdir()
+        short = build(root / "y", {k: v for k, v in blobs.items() if k != "GSM2_b.txt.gz"})
+        fails(lambda: read_raw_tar(short, cfg), "absent: ['GSM2_b.txt.gz']")
+        (root / "z").mkdir()
+        unsafe = root / "z" / "GSE1_RAW.tar"
+        with tarfile.open(unsafe, "w") as tar:
+            for name, blob in [("../GSM1_a.txt.gz", blobs["GSM1_a.txt.gz"])]:
+                info = tarfile.TarInfo(name)
+                info.size = len(blob)
+                tar.addfile(info, io.BytesIO(blob))
+        fails(lambda: read_raw_tar(unsafe, cfg), "Unsafe or non-file raw tar member")
+        # Feature order, annotation, header and integer checks.
+        for label, rows, text in [
+            ("order", [head, [22, 1500, 3], [11, 900, 7], [33, 700, 98]], "feature order differs"),
+            ("annot", [head, [11, 901, 7], [22, 1500, 3], [33, 700, 98]], "annotation columns differ"),
+            ("header", [["EntrezID", "Length", "Count"], [11, 900, 7], [22, 1500, 3], [33, 700, 98]], "header"),
+            ("float", [head, [11, 900, 7.5], [22, 1500, 3], [33, 700, 98]], "non-negative integers"),
+        ]:
+            altered = {**blobs, "GSM2_b.txt.gz": member(rows)}
+            (root / label).mkdir()
+            alt_cfg = config(altered)
+            fails(lambda: read_raw_tar(build(root / label, altered), alt_cfg), text)
+        # Config validation.
+        fails(lambda: validate_raw_tar_config(dict(cfg, samples=[{**r, "member": "a/b"} for r in cfg["samples"]])),
+              "plain member filename")
+        fails(lambda: validate_raw_tar_config(dict(cfg, samples=[{**r, "member_sha256": ""} for r in cfg["samples"]])),
+              "member_sha256")
+        fails(lambda: validate_raw_tar_config(dict(cfg, file=dict(cfg["file"], member_format=None))), "member_format")
+    print("GEO raw tar intake regression checks passed.")
+    return 0
+
+
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        raise SystemExit(run_self_test())
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     analysis = sub.add_parser("prepare")

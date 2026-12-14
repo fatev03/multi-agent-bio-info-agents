@@ -190,6 +190,26 @@
               }
             },
             "description": "Regime A row rule. Required when the parent table contains influence-flagged rows."
+          },
+          "contrast_binding": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "sha256"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Versioned contrast-lock addendum, relative to the parent run_dir (01_download/harmonization_inputs/contrast_lock_addendum.json)."
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "description": "Regime A: the parent's addendum must bind this primary_table and primary_table_sha256 as the primary contrast; legacy or unbound tables are rejected."
           }
         }
       }

@@ -281,6 +281,82 @@ def influence_flagged(run: Path, entry: dict) -> tuple[int, list[str]]:
     return len(flagged), sorted(flagged)[:5]
 
 
+ADDENDUM_REL = "01_download/harmonization_inputs/contrast_lock_addendum.json"
+
+
+def binding_errors(run: Path, entry: dict) -> list[str]:
+    """Regime A: the parent's versioned contrast-lock addendum must bind this exact primary table and digest."""
+    aid = entry["assay_id"]
+    binding = entry.get("contrast_binding")
+    if not isinstance(binding, dict):
+        return [f"{aid}: regime A requires contrast_binding (the parent's versioned contrast-lock addendum "
+                "binding each contrast to its approved table and SHA-256)"]
+    path = run / binding["path"]
+    if not path.is_file():
+        return [f"{aid}: contrast-lock addendum not found: {binding['path']}"]
+    if sha256(path) != binding["sha256"]:
+        return [f"{aid}: contrast-lock addendum SHA-256 differs from the harmonization manifest"]
+    try:
+        bindings = json.loads(path.read_text(encoding="utf-8"))["bindings"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        return [f"{aid}: contrast-lock addendum is not a valid bindings file: {exc}"]
+    match = [b for b in bindings if b.get("numerator") == entry["contrast_numerator"]
+             and b.get("denominator") == entry["contrast_denominator"] and b.get("role") == "primary"]
+    if len(match) != 1:
+        return [f"{aid}: the addendum must bind exactly one primary table for "
+                f"{entry['contrast_numerator']} vs {entry['contrast_denominator']} (found {len(match)})"]
+    bound = match[0]
+    if bound.get("table") != entry["primary_table"] or bound.get("sha256") != entry.get("primary_table_sha256"):
+        return [f"{aid}: primary_table {entry['primary_table']} is not the table the addendum binds "
+                f"({bound.get('table')}, sha256 {str(bound.get('sha256'))[:12]}...); legacy inputs are rejected"]
+    return []
+
+
+def eligibility_errors(run: Path, entry: dict) -> list[str]:
+    """Rows marked eligible need finite effect, positive finite SE, finite p and a unique feature ID;
+    rows marked ineligible must carry no p-value (inference withheld)."""
+    import math
+
+    aid = entry["assay_id"]
+    table = run / entry["primary_table"]
+    fmt = entry.get("primary_table_format") or infer_format(table) or "csv"
+    if fmt not in ("csv", "tsv"):
+        return []
+    with table.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh, delimiter="," if fmt == "csv" else "\t"))
+    if not rows or "eligible" not in rows[0]:
+        return []
+    effect, se = entry.get("effect_column", "log2FoldChange"), entry.get("se_column", "lfcSE")
+    key = next(iter(rows[0]))
+
+    def num(value):
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return None
+        return out if math.isfinite(out) else None
+
+    errors, ids, bad_eligible, leaked = [], [r[key] for r in rows], 0, 0
+    if len(set(ids)) != len(ids):
+        errors.append(f"{aid}: feature IDs repeat in {entry['primary_table']}")
+    for r in rows:
+        flag = str(r["eligible"]).strip().lower()
+        if flag not in ("true", "false"):
+            errors.append(f"{aid}: eligible must be True/False, got {r['eligible']!r}")
+            break
+        if flag == "true":
+            s_ = num(r.get(se))
+            if num(r.get(effect)) is None or s_ is None or s_ <= 0 or num(r.get("pvalue")) is None:
+                bad_eligible += 1
+        elif num(r.get("pvalue")) is not None:
+            leaked += 1
+    if bad_eligible:
+        errors.append(f"{aid}: {bad_eligible} eligible rows lack a finite effect, positive SE or p-value")
+    if leaked:
+        errors.append(f"{aid}: {leaked} ineligible rows still carry a p-value; withheld inference must be empty")
+    return errors
+
+
 def regime_errors(manifest: dict, project_root: Path) -> list[str]:
     errors = []
     regime = manifest["regime"]
@@ -329,6 +405,8 @@ def regime_errors(manifest: dict, project_root: Path) -> list[str]:
                     errors.append(f"{r['assay_id']}: regime A needs column {col!r} in {r['primary_table']}")
                 if absent:
                     continue
+                errors += binding_errors(resolve_run(r, project_root), r)
+                errors += eligibility_errors(resolve_run(r, project_root), r)
                 n_flagged, examples = influence_flagged(resolve_run(r, project_root), r)
                 if n_flagged and (r.get("row_eligibility") or {}).get("exclude_influence_flagged") is not True:
                     errors.append(f"{r['assay_id']}: {n_flagged} rows have a finite effect and SE but were flagged "
@@ -477,7 +555,8 @@ def _self_test() -> int:
         root = Path(tmp)
         (root / "CLAUDE.md").write_text("# Test Rules\n")
 
-        def upstream(name, units, numerator="treated", denominator="control", extra=None):
+        def upstream(name, units, numerator="treated", denominator="control", extra=None,
+                     bound_table="04_results/differential_expression.csv"):
             run = root / "runs" / name
             for folder in ("01_download", "02_qc_and_prep", "04_results", "05_review"):
                 (run / folder).mkdir(parents=True)
@@ -492,7 +571,12 @@ def _self_test() -> int:
                 "feature_id,baseMean,log2FoldChange,lfcSE,pvalue,padj\nG1,10,1.5,0.3,0.001,0.01\n")
             (run / "05_review/stage2_proposal.md").write_text("# proposal\n")
             for rel, content in (extra or {}).items():
+                (run / rel).parent.mkdir(parents=True, exist_ok=True)
                 (run / rel).write_bytes(content)
+            (run / ADDENDUM_REL).parent.mkdir(parents=True, exist_ok=True)
+            (run / ADDENDUM_REL).write_text(json.dumps({"addendum_version": 2, "bindings": [
+                {"contrast": f"{numerator}_vs_{denominator}", "numerator": numerator, "denominator": denominator,
+                 "role": "primary", "table": bound_table, "sha256": sha256(run / bound_table)}]}))
             for folder, kind, inputs, extra in (
                 ("01_download", "design", {"counts": "../02_qc_and_prep/counts_qced.csv", "metadata": "samples.csv"},
                  {"numerator": numerator, "denominator": denominator, "donor_col": "unit"}),
@@ -527,7 +611,8 @@ def _self_test() -> int:
                  "primary_table": "04_results/differential_expression.csv",
                  "primary_table_sha256": sha256(run / "04_results/differential_expression.csv"),
                  "contrast_numerator": "treated", "contrast_denominator": "control",
-                 "estimand": dict(ESTIMAND)}
+                 "estimand": dict(ESTIMAND),
+                 "contrast_binding": {"path": ADDENDUM_REL, "sha256": sha256(run / ADDENDUM_REL)}}
             e.update(over)
             return e
 
@@ -630,6 +715,42 @@ def _self_test() -> int:
         assert rep["status"] == "PASS", rep["errors"]
         assert any("K: 2 influence-flagged rows are excluded" in w for w in rep["warnings"]), rep["warnings"]
 
+        # 8d. Contrast-lock addendum binding: missing, tampered, or pointing at another table -> BLOCK.
+        nobind = {k: v for k, v in entry(b, gb, "B").items() if k != "contrast_binding"}
+        missing, _ = integration("bindMissing", "A", "metafor", "none", [entry(a, ga, "A"), nobind], "independent", 0)
+        assert any("requires contrast_binding" in e for e in status(missing)["errors"])
+        tampered, _ = integration("bindSha", "A", "metafor", "none",
+                                  [entry(a, ga, "A"), entry(b, gb, "B", contrast_binding={"path": ADDENDUM_REL,
+                                                                                         "sha256": "0" * 64})],
+                                  "independent", 0)
+        assert any("addendum SHA-256 differs" in e for e in status(tampered)["errors"])
+        alt, galt = upstream("cohortAlt", ["h1", "h2", "h3", "h4"], extra={
+            "04_results/contrasts/contrast_treated_vs_control.csv":
+                b"feature_id,baseMean,log2FoldChange,lfcSE,pvalue,padj,eligible,eligibility_reason\n"
+                b"G1,10,1.5,0.3,0.001,0.01,True,eligible\nG2,30,6.0,1.4,,,False,all_zero_in_population\n"})
+        legacy, _ = integration("bindLegacy", "A", "metafor", "none", [entry(a, ga, "A"), entry(alt, galt, "L")],
+                                "independent", 0)
+        assert status(legacy)["status"] == "PASS", status(legacy)["errors"]   # addendum binds the legacy table here
+        # An addendum that binds the eligibility table rejects the legacy table, and accepts the bound one.
+        rebound = alt / ADDENDUM_REL
+        table_rel = "04_results/contrasts/contrast_treated_vs_control.csv"
+        rebound.write_text(json.dumps({"addendum_version": 2, "bindings": [
+            {"numerator": "treated", "denominator": "control", "role": "primary", "table": table_rel,
+             "sha256": sha256(alt / table_rel)}]}))
+        stale, _ = integration("bindStale", "A", "metafor", "none",
+                               [entry(a, ga, "A"), entry(alt, galt, "L")], "independent", 0)
+        assert any("legacy inputs are rejected" in e for e in status(stale)["errors"]), status(stale)["errors"]
+        good = entry(alt, galt, "L", primary_table=table_rel, primary_table_sha256=sha256(alt / table_rel),
+                     contrast_binding={"path": ADDENDUM_REL, "sha256": sha256(rebound)},
+                     row_eligibility={"exclude_influence_flagged": True})
+        assert not binding_errors(alt, good) and not eligibility_errors(alt, good)
+        leak = alt / "04_results/contrasts/leak.csv"
+        leak.write_text("feature_id,log2FoldChange,lfcSE,pvalue,eligible\nG1,1,0.3,0.01,True\nG2,5,1,0.02,False\n"
+                        "G3,1,0,0.01,True\nG3,1,0.2,0.01,True\n")
+        errs = eligibility_errors(alt, dict(good, primary_table="04_results/contrasts/leak.csv"))
+        assert any("1 ineligible rows still carry a p-value" in e for e in errs), errs
+        assert any("1 eligible rows lack" in e for e in errs) and any("feature IDs repeat" in e for e in errs), errs
+
         # 9. End to end: gate file -> preflight stage3/gate_b -> critic stage3 -> verify; then an upstream edit invalidates it.
         report = validate(meta, root, fixture=True)
         write_gate(meta, report)
@@ -695,7 +816,8 @@ def _self_test() -> int:
         rna, grna = upstream("scRNA", ["r1", "r2", "r3", "r4"], extra={"04_results/pseudobulk_de.h5ad": h5})
         atac, gatac = upstream("scATAC", ["t1", "t2", "t3", "t4"], extra={"04_results/da_peaks.h5mu": h5})
         atac2, gatac2 = upstream("scATACshared", ["r1", "r2", "x3", "x4"], extra={"04_results/da_peaks.h5mu": h5})
-        pqr, gpq = upstream("protPQ", ["p1", "p2", "p3", "p4"], extra={"04_results/de.parquet": parquet})
+        pqr, gpq = upstream("protPQ", ["p1", "p2", "p3", "p4"], extra={"04_results/de.parquet": parquet},
+                            bound_table="04_results/de.parquet")
         fake, gfake = upstream("fakeH5", ["f1", "f2", "f3", "f4"], extra={"04_results/de.h5ad": b"gene,c1\nG1,1\n"})
 
         def table(run, gate, aid, rel, modality):
@@ -768,7 +890,7 @@ def _self_test() -> int:
         good_pq = parquet_bytes({"feature_id": ["G1", "G2"], "log2FoldChange": [1.5, -0.4], "lfcSE": [0.3, 0.2],
                                  "padj": [0.01, 0.4]})
         no_se_pq = parquet_bytes({"feature_id": ["G1"], "log2FoldChange": [1.5], "padj": [0.01]})
-        real, greal = upstream("cohortPQ", ["q1", "q2", "q3", "q4"], extra={"04_results/de.parquet": good_pq,
+        real, greal = upstream("cohortPQ", ["q1", "q2", "q3", "q4"], bound_table="04_results/de.parquet", extra={"04_results/de.parquet": good_pq,
                                                                              "04_results/de_nose.parquet": no_se_pq})
         meta_pq, _ = integration("metaPQ", "A", "metafor", "none",
                                  [entry(b, gb, "B"), table(real, greal, "PQ", "04_results/de.parquet", "bulk_rnaseq")],

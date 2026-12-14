@@ -47,7 +47,7 @@ BULK_COUNT_FULL_EVIDENCE = {
     "run/01_download/salmon_gene_tpm.csv", "run/01_download/length_scaled_counts.csv",
     "run/04_results/differential_expression.csv", "run/04_results/fdr_audit.csv",
     "run/04_results/edger_results.csv", "run/04_results/method_comparison.csv",
-    *(f"run/01_download/geo_count_source.{ext}" for ext in ("csv", "csv.gz", "tsv", "tsv.gz")),
+    *(f"run/01_download/geo_count_source.{ext}" for ext in ("csv", "csv.gz", "tsv", "tsv.gz", "tar")),
 }
 
 
@@ -556,7 +556,9 @@ def agy_context(snapshot_dir: Path) -> tuple[str, set[str]]:
         else:
             omitted.append((path, item["bytes"], "not on the inline allow-list"))
             continue
-        candidates.append((priority, path))
+        # Within a priority, the proposal and the cap-exempt runner go first: they are required, and the
+        # priority evidence added alongside them must never crowd them out of the inline budget.
+        candidates.append((priority, 0 if path.startswith("proposal/") or name in AGY_CAP_EXEMPT else 1, path))
 
     parts = []
     visible = set()
@@ -568,7 +570,7 @@ def agy_context(snapshot_dir: Path) -> tuple[str, set[str]]:
         parts.append(entry)
         visible.add(ZERO_AUDIT_PATH)
         remaining -= len(entry.encode("utf-8"))
-    for _, path in sorted(candidates):
+    for *_, path in sorted(candidates):
         body = (snapshot_dir / path).read_text(encoding="utf-8", errors="replace")
         entry = f"\n=== {path} ===\n{body}\n"
         size = len(entry.encode("utf-8"))
@@ -1196,6 +1198,23 @@ def run_self_test(schema_path: Path) -> int:
         # The budget is spent on priority evidence first; the last priority-1 table no longer fits.
         assert "run/02_qc_and_prep/umap_scores.csv" not in visible and "inline budget exhausted" in context
         assert "run/03_confounders/notes/free_text.md (" in context and "not on the inline allow-list" in context
+
+        # Priority-0 evidence larger than the whole budget: the proposal and the cap-exempt runner (which
+        # sorts last by path) are still inlined; the overflow is listed as not inlined.
+        agy_full = root / "agy_full"
+        bodies = {"proposal/stage2_proposal.md": "# proposal\n" + "p" * 20_000,
+                  "run/04_results/scripts/run_geo.py": "# " + "r" * 48_000 + "\n",
+                  "run/01_download/harmonization_inputs/contrast_lock.json": "{}" + " " * 6_000,
+                  **{f"run/03_confounders/qc_phase1/part{i}.md": "q" * 15_000 for i in range(5)}}
+        for rel, body in bodies.items():
+            (agy_full / rel).parent.mkdir(parents=True, exist_ok=True)
+            (agy_full / rel).write_text(body)
+        files = [{"path": p.relative_to(agy_full).as_posix(), "sha256": sha256_file(p), "bytes": p.stat().st_size,
+                  "copied": True} for p in sorted(agy_full.rglob("*")) if p.is_file()]
+        (agy_full / "evidence_manifest.json").write_text(json.dumps({"files": files}))
+        context, visible = agy_context(agy_full)
+        assert {"proposal/stage2_proposal.md", "run/04_results/scripts/run_geo.py"} <= visible, visible
+        assert "run/03_confounders/qc_phase1/part4.md (" in context and "inline budget exhausted" in context
     print("Critic gate regression checks passed.")
     return 0
 
