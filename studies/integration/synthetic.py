@@ -83,6 +83,11 @@ def parent(root, name, donors, n_features, seed, *, approved=True):
     pd.DataFrame(dict(feature_id=features, eligibility_reason=["cooks_outlier" if name=="A1" else "eligible"]
                       + ["eligible"]*(len(p)-1))).to_csv(out/"fdr_audit.csv", index=False)
     (rev/"stage2_proposal.md").write_text("# Synthetic donor effects\n")
+    addendum = run/vi.ADDENDUM_REL
+    addendum.parent.mkdir(parents=True, exist_ok=True)
+    save(addendum, {"addendum_version": 2, "bindings": [
+        {"contrast": "treated_vs_control", "numerator": "treated", "denominator": "control", "role": "primary",
+         "table": "04_results/differential_expression.csv", "sha256": vi.sha256(out/"differential_expression.csv")}]})
     bundle = mock(run, "stage2")["bundle_sha256"] if approved else "0"*64
     return dict(run_dir=str(run), modality="proteomics" if name=="Protein" else "bulk_rnaseq", assay_id=name,
                 stage2_gate_file="05_review/critic_gate_stage2_r1.json", stage2_bundle_sha256=bundle,
@@ -98,6 +103,8 @@ def manifest(regime, parents):
         entry["primary_table_sha256"] = vi.sha256(Path(entry["run_dir"])/entry["primary_table"])
         if regime == "A":
             entry["estimand"] = dict(EST)
+            entry["contrast_binding"] = {"path": vi.ADDENDUM_REL,
+                                         "sha256": vi.sha256(Path(entry["run_dir"])/vi.ADDENDUM_REL)}
             if entry["assay_id"] == "A1":
                 entry["row_eligibility"] = {"exclude_influence_flagged": True}
     doc = dict(schema_version="1.0", regime=regime, integration_id="synthetic_"+regime, engine=engine,

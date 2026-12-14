@@ -447,7 +447,8 @@ def call_subprocess_adapter(cmd: list[str], cwd: Path, out_file: Path | None = N
 
 AGY_FILE_CAP = 26_000
 # Files whose absence would blind the reviewer: exempt from the per-file cap (still bounded by the total).
-AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py", "run_sc.py", "stats_diagnostics.py", "run_epigenomics.py"}
+AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py", "run_sc.py", "stats_diagnostics.py", "run_epigenomics.py",
+                  "run_integration.py", "metadata_miner.py"}
 # The analysis runner and the Tier A validators are inlined before any other script.
 AGY_PRIORITY_SCRIPTS = {"run_geo.py", "run_proteomics.py", "proteomics_report.py", "run_sc.py", "sc_report.py",
                         "run_epigenomics.py", "epigenomics_report.py", "stats_diagnostics.py",
