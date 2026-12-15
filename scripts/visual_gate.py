@@ -26,12 +26,22 @@ release until a later qualifying PASS names it in `resolves`. Each adapter verdi
 transcript (source_review_sha256), re-hashed on every check. Every path must stay inside the run directory
 without symlinks.
 
+Packaging: every modality reporter (sc, proteomics, geo, airway, epigenomics, integration, multiome) calls
+seal_handoff(). It writes figure_manifest.json from run files only (figure_entry: real source/script/output
+hashes, DPI read from the PNG, donor counts from run files), copies the review-frozen agent instructions, renders
+each report into 05_review/visual_pages/<report_id>/ and writes HANDOFF.json with release blocked. PDFs render
+with poppler (pdftoppm, page count checked by pdfinfo). HTML renders with headless Chrome/Chromium
+(VISUAL_GATE_CHROME, else PATH) or Playwright, at a fixed viewport; the render record stores the tool, version,
+viewport and the HTML source SHA-256. A live HTML report with no renderer blocks packaging; a fixture records it
+in `unrendered_reports`, which a live package may never carry. Tests inject HTML_RENDERER_HOOK.
+
     python3 scripts/visual_gate.py status --run-dir runs/<run>    # derived state, flags a stale HANDOFF.json
     python3 scripts/visual_gate.py verify --run-dir runs/<run>    # write state; exit 0 only when released
     python3 scripts/visual_gate.py attest --run-dir runs/<run> --inspector "<name>" --verdict PASS   # humans only
     python3 scripts/visual_gate.py --self-test
 
-Exit codes: 0 released (APPROVED or FIXTURE_ONLY) and consistent, 3 blocked or stale, 2 error. Standard library only.
+Exit codes: 0 released (APPROVED or FIXTURE_ONLY) and consistent, 3 blocked or stale, 2 error. Standard library
+only (poppler and a browser are external tools).
 """
 from __future__ import annotations
 
@@ -40,7 +50,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -167,10 +179,12 @@ def png_size(path: Path) -> tuple[int, int] | None:
 
 # ---------------------------------------------------------------------------------------------- package record
 def build_package(run: Path, folder: Path, *, gate_record_rel: str, fixture: bool, reports: list[dict],
-                  agent_instructions: dict) -> dict:
+                  agent_instructions: dict, unrendered=()) -> dict:
     """The immutable package record. folder holds the final_handoff/ contents (it may still be a temp folder).
 
-    reports: [{report_id, file (name inside folder), media_type, expected_pages, pages_dir (run-relative)}]."""
+    reports: [{report_id, file (name inside folder), media_type, expected_pages, pages_dir (run-relative),
+    render (tool, version, ...; source_sha256 binds the pages to the report bytes)}]. Reporters call
+    seal_handoff(), which renders the reports and fills these in."""
     run = run.resolve()
     gate_path = safe_path(run, gate_record_rel, under="05_review")
     gate = read_json(gate_path) or {}
@@ -181,7 +195,7 @@ def build_package(run: Path, folder: Path, *, gate_record_rel: str, fixture: boo
         pages = page_hashes(safe_path(run, spec["pages_dir"], under="05_review"))
         inventory.append({"report_id": spec["report_id"], "path": f"final_handoff/{spec['file']}",
                           "media_type": spec["media_type"], "sha256": artifacts.get(spec["file"], ""),
-                          "expected_pages": spec["expected_pages"],
+                          "expected_pages": spec["expected_pages"], "render": dict(spec.get("render") or {}),
                           "rendered_pages": {"dir": spec["pages_dir"], "sha256": pages}})
     package = {"schema": PACKAGE_SCHEMA, "run_id": run.name, "package_generation_id": uuid.uuid4().hex,
                "created_utc": now_utc(), "fixture": fixture is True,
@@ -190,7 +204,7 @@ def build_package(run: Path, folder: Path, *, gate_record_rel: str, fixture: boo
                "bundle_sha256": gate.get("bundle_sha256"),
                "figure_manifest": FIGURE_MANIFEST_REL,
                "figure_manifest_sha256": artifacts.get(FIGURE_MANIFEST_REL, ""),
-               "artifact_sha256": artifacts, "reports": inventory,
+               "artifact_sha256": artifacts, "reports": inventory, "unrendered_reports": list(unrendered),
                "agent_instructions_sha256": dict(agent_instructions)}
     problems = package_errors(run, package)
     if problems:
@@ -294,6 +308,14 @@ def package_errors(run: Path, package) -> list[str]:
             safe_path(run, rendered.get("dir"), under="05_review")
         except ValueError as exc:
             errors.append(f"{rid}: rendered pages {exc}")
+        render = item.get("render")
+        if not isinstance(render, dict) or not render.get("tool") or render.get("source_sha256") != sha:
+            errors.append(f"{rid}: render metadata must name the tool and bind source_sha256 to the report sha256")
+        elif item.get("media_type") == "html" and not (isinstance(render.get("viewport"), list)
+                                                       and len(render["viewport"]) == 2):
+            errors.append(f"{rid}: HTML render metadata must record the viewport")
+    if package.get("unrendered_reports") and package.get("fixture") is not True:
+        errors.append("a live package may not carry unrendered reports")
     return errors
 
 
@@ -562,6 +584,294 @@ def attest(run: Path, inspector: str, verdict: str, notes: str, ask=input, inter
     return add_inspections(run, [item])
 
 
+# ------------------------------------------------------------------------------- shared reporter packaging
+PAGES_ROOT = "05_review/visual_pages"            # rendered pages, one folder per report_id
+HTML_VIEWPORT = (1280, 1600)                     # CSS px; recorded with every HTML render
+PDF_RENDER_DPI = 100
+# Tests (or a site wrapper) may inject a deterministic renderer: callable(html_path, out_dir, viewport) -> metadata
+# dict with at least "tool" and "version". It must write page-<n>.png files into out_dir.
+HTML_RENDERER_HOOK = None
+CHROME_CANDIDATES = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                     "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                     "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome")
+
+
+def _tool_version(cmd: list) -> str:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    return ((proc.stdout or proc.stderr).strip().splitlines() or ["unknown"])[0][:120]
+
+
+def pdf_page_count(pdf: Path) -> int:
+    tool = shutil.which("pdfinfo")
+    if tool is None:
+        raise ValueError("pdfinfo (poppler) is required to count report pages")
+    out = subprocess.run([tool, str(pdf)], capture_output=True, text=True, check=True).stdout
+    match = re.search(r"^Pages:\s+(\d+)$", out, re.M)
+    if not match or int(match.group(1)) < 1:
+        raise ValueError(f"{pdf.name}: pdfinfo reports no pages")
+    return int(match.group(1))
+
+
+def render_pdf(pdf: Path, out_dir: Path, dpi: int = PDF_RENDER_DPI) -> dict:
+    """Rasterize every page with pdftoppm and check the page count against pdfinfo."""
+    tool = shutil.which("pdftoppm")
+    if tool is None:
+        raise ValueError("pdftoppm (poppler) is required to render report pages")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run([tool, "-png", "-r", str(dpi), str(pdf), str(out_dir / "page")], check=True,
+                   capture_output=True)
+    pages = sorted(out_dir.glob("*.png"))
+    expected = pdf_page_count(pdf)
+    if len(pages) != expected or any(p.stat().st_size == 0 for p in pages):
+        raise ValueError(f"{pdf.name}: rendered {len(pages)} of {expected} pages")
+    return {"tool": "pdftoppm", "version": _tool_version([tool, "-v"]), "dpi": dpi, "pages": expected}
+
+
+def chrome_binary() -> str | None:
+    for name in ([os.environ["VISUAL_GATE_CHROME"]] if os.environ.get("VISUAL_GATE_CHROME") else []) + \
+            list(CHROME_CANDIDATES):
+        found = name if os.path.isabs(name) and os.access(name, os.X_OK) else shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _chrome_renderer(binary: str):
+    def render(html: Path, out_dir: Path, viewport) -> dict:
+        with tempfile.TemporaryDirectory(prefix="visual_gate_chrome_") as tmp:
+            pdf = Path(tmp) / "page.pdf"
+            subprocess.run([binary, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                            "--hide-scrollbars", "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile",
+                            f"--window-size={viewport[0]},{viewport[1]}", "--no-pdf-header-footer",
+                            "--run-all-compositor-stages-before-draw", "--virtual-time-budget=5000",
+                            f"--print-to-pdf={pdf}", html.resolve().as_uri()],
+                           check=True, capture_output=True, timeout=120)
+            raster = render_pdf(pdf, out_dir)
+        return {"tool": "chrome-headless-print-to-pdf", "version": _tool_version([binary, "--version"]),
+                "rasterizer": raster}
+    return render
+
+
+def _playwright_renderer():
+    try:
+        from playwright.sync_api import sync_playwright  # noqa: F401
+    except ImportError:
+        return None
+
+    def render(html: Path, out_dir: Path, viewport) -> dict:
+        from playwright.sync_api import sync_playwright
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_page(viewport={"width": viewport[0], "height": viewport[1]}, device_scale_factor=1)
+            page.goto(html.resolve().as_uri(), wait_until="load")
+            page.screenshot(path=str(out_dir / "page-1.png"), full_page=True, animations="disabled")
+            version = browser.version
+            browser.close()
+        return {"tool": "playwright-chromium-full-page", "version": version}
+    return render
+
+
+def html_renderer():
+    """The injected hook, else local headless Chrome/Chromium, else Playwright; None when nothing is installed."""
+    if HTML_RENDERER_HOOK is not None:
+        return HTML_RENDERER_HOOK
+    binary = chrome_binary()
+    return _chrome_renderer(binary) if binary else _playwright_renderer()
+
+
+def render_html(html: Path, out_dir: Path, renderer=None, viewport=HTML_VIEWPORT) -> dict:
+    renderer = renderer or html_renderer()
+    if renderer is None:
+        raise ValueError("No deterministic HTML renderer (headless Chrome/Chromium or Playwright) is installed")
+    source = sha256_file(html)
+    meta = dict(renderer(html, out_dir, tuple(viewport)) or {})
+    pages = sorted(out_dir.glob("*.png"))
+    if not pages or any(p.stat().st_size == 0 for p in pages) or not meta.get("tool"):
+        raise ValueError(f"{html.name}: the HTML renderer produced no pages or no metadata")
+    if sha256_file(html) != source:
+        raise ValueError(f"{html.name} changed while it was rendered")
+    return {**meta, "viewport": list(viewport), "pages": len(pages)}
+
+
+def figure_entry(run: Path, folder: Path, *, figure_id: str, sources, plot_script: str, outputs,
+                 biological_unit: str, n_independent_donors: int, donor_count_source: str, uncertainty: str,
+                 synthetic: bool, **extra) -> dict:
+    """One figure_manifest.json entry, computed only from files: hashes of sources, plotting script and outputs,
+    and the export DPI and size read from the PNG header. Raises rather than fill a default."""
+    run = run.resolve()
+    if type(n_independent_donors) is not int or n_independent_donors < 1:
+        raise ValueError(f"{figure_id}: n_independent_donors must be a positive integer from run files")
+    if not biological_unit or not uncertainty or not donor_count_source:
+        raise ValueError(f"{figure_id}: biological_unit, uncertainty and donor_count_source are required")
+    source_sha = {}
+    for rel in sources:
+        path = safe_path(run, rel)
+        if not path.is_file():
+            raise ValueError(f"{figure_id}: missing source table {rel}")
+        source_sha[rel] = sha256_file(path)
+    script = safe_path(run, plot_script)
+    if not script.is_file():
+        raise ValueError(f"{figure_id}: missing archived plotting script {plot_script}")
+    output_sha, png = {}, None
+    for rel in outputs:
+        path = folder / rel
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f"{figure_id}: missing figure output {rel}")
+        output_sha[rel] = sha256_file(path)
+        png = png or (path if path.suffix == ".png" else None)
+    if png is None:
+        raise ValueError(f"{figure_id}: no PNG output to measure")
+    dpi, size = png_dpi(png), png_size(png)
+    if dpi is None or size is None:
+        raise ValueError(f"{figure_id}: {png.name} declares no export resolution")
+    return {"figure_id": figure_id, "source_table": list(sources), "source_sha256": source_sha,
+            "plot_script": plot_script, "plot_script_sha256": sha256_file(script), "output_sha256": output_sha,
+            "biological_unit": biological_unit, "n_independent_donors": n_independent_donors,
+            "donor_count_source": donor_count_source, "uncertainty": uncertainty, "synthetic": synthetic is True,
+            "export_dpi": dpi, "width_in": round(size[0] / dpi, 2), "height_in": round(size[1] / dpi, 2),
+            "visual_inspection": PENDING, **extra}
+
+
+def figures_from_specs(run: Path, folder: Path, specs: dict, *, n_independent_donors: int,
+                       donor_count_source: str, synthetic: bool, figures_dir: str = "figures") -> list[dict]:
+    """Manifest entries for every PNG under folder/figures_dir. Each PNG stem must have a spec (sources,
+    plot_script, biological_unit, uncertainty; optional per-figure donor count): an unlisted figure is an error,
+    never a default. A matching vector PDF is hashed as a second output."""
+    pngs = sorted((folder / figures_dir).glob("*.png"))
+    unknown = sorted(p.name for p in pngs if p.stem not in specs)
+    if unknown:
+        raise ValueError(f"No provenance spec for figures {unknown}")
+    if not pngs:
+        raise ValueError(f"No figures under {figures_dir}/")
+    entries = []
+    for png in pngs:
+        spec = specs[png.stem]
+        outputs = [f"{figures_dir}/{png.name}"]
+        if png.with_suffix(".pdf").is_file():
+            outputs.append(f"{figures_dir}/{png.stem}.pdf")
+        entries.append(figure_entry(
+            run, folder, figure_id=png.stem, sources=spec["sources"], plot_script=spec["plot_script"],
+            outputs=outputs, biological_unit=spec["biological_unit"],
+            n_independent_donors=spec.get("n_independent_donors", n_independent_donors),
+            donor_count_source=spec.get("donor_count_source", donor_count_source),
+            uncertainty=spec["uncertainty"], synthetic=synthetic))
+    return entries
+
+
+def freeze_instructions(run: Path, gate: dict, dest: Path,
+                        required=("CLAUDE.md", "agents/handoff-compiler.md")) -> dict:
+    """Copy the agent instructions frozen with the approved review round (05_review/policy_snapshot/) into dest,
+    verified against that round's evidence manifest. The live repository copies are never read."""
+    run = run.resolve()
+    stage, rnd = gate["stage"], gate["round"]
+    manifest = read_json(safe_path(run, f"05_review/evidence_manifest_{stage}_r{rnd}.json", under="05_review"))
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, list):
+        raise ValueError(f"Missing evidence manifest for {stage} round {rnd}")
+    frozen = {i["path"]: i["sha256"] for i in files
+              if i["path"] in ("CLAUDE.md", "learnings.md") or i["path"].startswith("agents/")}
+    missing = sorted(set(required) - set(frozen))
+    if missing:
+        raise ValueError(f"The approved {stage} round froze no {missing}; re-run the review with the current "
+                         "run_critic.py so agent instructions are captured")
+    for name, digest in sorted(frozen.items()):
+        src = safe_path(run, f"05_review/policy_snapshot/{stage}_r{rnd}/{name}", under="05_review")
+        if not src.is_file() or sha256_file(src) != digest:
+            raise ValueError(f"Frozen instruction {name} is missing or differs from the approved evidence manifest")
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+        if sha256_file(target) != digest:
+            raise ValueError(f"Packaged copy of {name} differs from the frozen instruction")
+    return dict(sorted(frozen.items()))
+
+
+def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], figures: list[dict],
+                 handoff_fields: dict, required_instructions=("CLAUDE.md", "agents/handoff-compiler.md"),
+                 html_renderer_fn=None) -> dict:
+    """Finish a reporter's package: figure manifest, frozen agent instructions, rendered pages of every report,
+    the immutable package record and HANDOFF.json (visual_inspection PENDING, release BLOCKED). folder becomes
+    run/final_handoff. reports: [{report_id, file, media_type}] with files already inside folder.
+
+    A live run fails closed when a declared HTML report cannot be rendered. A fixture (which can never be
+    released) records an unrenderable HTML report in package["unrendered_reports"] instead."""
+    run = run.resolve()
+    dest = run / "final_handoff"
+    if dest.exists():
+        raise ValueError("Already packaged")
+    fixture = gate.get("fixture") is True
+    if fixture != (gate.get("gate_status") == "TEST_PASS"):
+        raise ValueError("Gate record mixes fixture and live status")
+    if not figures:
+        raise ValueError("A package needs at least one figure in figure_manifest.json")
+    if not reports:
+        raise ValueError("A package needs at least one report")
+    (folder / "figures").mkdir(exist_ok=True)
+    manifest = {"schema": "figure_manifest/2", "figures": figures,
+                "note": "Immutable packaging provenance, read from run files. visual_inspection records the state at "
+                        "packaging; the live visual and release state is in HANDOFF.json (scripts/visual_gate.py)."}
+    (folder / FIGURE_MANIFEST_REL).write_text(json.dumps(manifest, indent=2) + "\n")
+    agents = freeze_instructions(run, gate, folder / "agent_instructions", required_instructions)
+    specs, unrendered = [], []
+    with tempfile.TemporaryDirectory(prefix="visual_gate_render_") as tmp:
+        renders = {}
+        for spec in reports:
+            rid, path = spec["report_id"], folder / spec["file"]
+            if not path.is_file() or path.is_symlink():
+                raise ValueError(f"Missing report {spec['file']}")
+            out = Path(tmp) / rid
+            if spec["media_type"] == "pdf":
+                meta = render_pdf(path, out)
+            elif spec["media_type"] == "html":
+                try:
+                    meta = render_html(path, out, html_renderer_fn)
+                except ValueError as exc:
+                    if not fixture:
+                        raise ValueError(f"Live package blocked: HTML report {spec['file']} cannot be visually "
+                                         f"inspected ({exc})") from exc
+                    unrendered.append({"report_id": rid, "path": f"final_handoff/{spec['file']}",
+                                       "media_type": "html", "sha256": sha256_file(path),
+                                       "reason": f"fixture only: {exc}"})
+                    continue
+            else:
+                raise ValueError(f"Unsupported media_type {spec['media_type']!r}")
+            renders[rid] = (out, meta)
+        receipt = run / RECEIPT_REL
+        if receipt.exists():
+            old = read_json(receipt) or {}
+            receipt.rename(receipt.with_name("visual_inspection_receipt.superseded_"
+                                             f"{old.get('package_generation_id', 'unknown')}.json"))
+        pages_root = safe_path(run, PAGES_ROOT, under="05_review")
+        if pages_root.exists():
+            shutil.rmtree(pages_root)                    # derived renders of an earlier attempt
+        for spec in reports:
+            if spec["report_id"] not in renders:
+                continue
+            out, meta = renders[spec["report_id"]]
+            target = pages_root / spec["report_id"]
+            shutil.copytree(out, target)
+            specs.append({**spec, "expected_pages": meta["pages"], "pages_dir": f"{PAGES_ROOT}/{spec['report_id']}",
+                          "render": {**meta, "source_sha256": sha256_file(folder / spec["file"])}})
+    record = build_package(run, folder, gate_record_rel=f"05_review/critic_gate_{gate['stage']}_r{gate['round']}.json",
+                           fixture=fixture, reports=specs, agent_instructions=agents, unrendered=unrendered)
+    index = {**handoff_fields,
+             "status": FIXTURE_ONLY if fixture else BLOCKED, "fixture": fixture,
+             "live_review_performed": not fixture,
+             "scientific_gate": gate["gate_status"], "render_status": "COMPLETE", "visual_inspection": PENDING,
+             "release_status": BLOCKED,
+             "visual_receipt": {"status": "ABSENT", "receipt_sha256": None, "path": RECEIPT_REL, "reasons": []},
+             "bundle_sha256": gate["bundle_sha256"],
+             "figure_ids": [f["figure_id"] for f in figures],
+             "package": record, "package_sha256": canonical_sha256(record)}
+    (folder / "HANDOFF.json").write_text(json.dumps(index, indent=2) + "\n")
+    folder.rename(dest)
+    return index
+
+
 # ---------------------------------------------------------------------------------------- test-only fixture
 def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "pdf", 2),)) -> dict:
     """Write a minimal but fully hashed package (gate record, evidence manifest, figure manifest, reports and
@@ -585,8 +895,11 @@ def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "
         pages.mkdir(exist_ok=True)
         for i in range(1, n + 1):
             (pages / f"page-{i}.png").write_bytes(png + rid.encode() + bytes([i]))
+        render = {"tool": "demo", "source_sha256": sha256_file(out / name)}
+        if media == "html":
+            render["viewport"] = list(HTML_VIEWPORT)
         specs.append({"report_id": rid, "file": name, "media_type": media, "expected_pages": n,
-                      "pages_dir": f"05_review/{rid}_pages"})
+                      "pages_dir": f"05_review/{rid}_pages", "render": render})
     package = build_package(run, out, gate_record_rel="05_review/critic_gate_stage2_r1.json", fixture=fixture,
                             reports=specs, agent_instructions={"CLAUDE.md": "2" * 64})
     handoff = {"status": FIXTURE_ONLY if fixture else BLOCKED, "scientific_gate": status, "render_status": "COMPLETE",
@@ -594,6 +907,21 @@ def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "
                "package_sha256": canonical_sha256(package)}
     write_json(out / "HANDOFF.json", handoff)
     return handoff
+
+
+class _hook:
+    """Temporarily replace HTML_RENDERER_HOOK and hide installed renderers (self-test only)."""
+    def __init__(self, hook):
+        self.hook = hook
+
+    def __enter__(self):
+        global HTML_RENDERER_HOOK, chrome_binary, _playwright_renderer
+        self.saved = HTML_RENDERER_HOOK, chrome_binary, _playwright_renderer
+        HTML_RENDERER_HOOK, chrome_binary, _playwright_renderer = self.hook, (lambda: None), (lambda: None)
+
+    def __exit__(self, *exc):
+        global HTML_RENDERER_HOOK, chrome_binary, _playwright_renderer
+        HTML_RENDERER_HOOK, chrome_binary, _playwright_renderer = self.saved
 
 
 def self_test() -> int:
@@ -650,6 +978,30 @@ def self_test() -> int:
             pass
         else:
             raise AssertionError("legacy handoff evaluated as releasable")
+        # HTML rendering fails closed: no renderer, no pages, missing metadata, or HTML edited mid-render.
+        html = Path(tmp) / "schematic.html"
+        html.write_text("<html><body><svg></svg></body></html>")
+
+        def page(meta=None, edit=False):
+            def render(src, out, viewport):
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "page-1.png").write_bytes(b"\x89PNG" + sha256_file(src).encode())
+                if edit:
+                    src.write_text(src.read_text() + "<!-- edited -->")
+                return meta
+            return render
+        for n, (renderer, why) in enumerate([(None, "No deterministic HTML renderer"),
+                                             (lambda *_: {"tool": "x"}, "no pages"), (page(None), "no metadata"),
+                                             (page({"tool": "x"}, edit=True), "changed while")]):
+            try:
+                with _hook(None):
+                    render_html(html, Path(tmp) / f"html_{n}", renderer=renderer)
+            except ValueError as exc:
+                assert why in str(exc), (why, exc)
+            else:
+                raise AssertionError(f"render_html accepted: {why}")
+        meta = render_html(html, Path(tmp) / "html_ok", renderer=page({"tool": "stub", "version": "1"}))
+        assert meta["viewport"] == list(HTML_VIEWPORT) and meta["pages"] == 1 and meta["tool"] == "stub"
     print("Visual gate self-test passed.")
     return 0
 

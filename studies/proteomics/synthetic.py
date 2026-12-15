@@ -257,8 +257,10 @@ def exercise(base, peptides=False):
                     "no imputation", "Left-censored MNAR", "1 had a rank-deficient", "3 had no residual")),
                     "Missing scope, order or sensitivity in PDF")
         h = load(output / "HANDOFF.json")
-        require(h["status"] == "TEST_PASS" and not h["live_review_performed"], "Fixture promoted to live")
-        require(all(digest(output / name) == sha for name, sha in h["artifact_sha256"].items()), "Handoff mismatch")
+        require(h["status"] == "FIXTURE_ONLY" and h["gate_a"] == "TEST_PASS" and not h["live_review_performed"]
+                and h["release_status"] == "BLOCKED_PENDING_VISUAL_REVIEW", "Fixture promoted to live")
+        require(all(digest(output / name) == sha for name, sha in h["package"]["artifact_sha256"].items()),
+                "Handoff mismatch")
         parent = h["integration_parent"]
         validate_schema(parent, load(ROOT / "schemas/harmonization_manifest.schema.json")["properties"]["upstream_runs"]["items"])
         require(not verify_upstream({"upstream_runs": [parent]}, ROOT, True)[0], "Fixture parent rejected")
@@ -279,5 +281,5 @@ def exercise(base, peptides=False):
                             "recovered_with_correct_sign": recovered}
             print(f"{tag} {file} at BH < 0.05: {recovered}/16 true shifts, {extra} unchanged hits")
         save(base / f"{tag}-recovery.json", scores)
-        print(f"{tag}: {len(de)} proteins, {len(h['artifact_sha256'])} artifacts, TEST_PASS only", flush=True)
+        print(f"{tag}: {len(de)} proteins, {len(h['package']['artifact_sha256'])} artifacts, TEST_PASS only", flush=True)
     print("Bulk proteomics offline tests passed. No live review or scientific release.")

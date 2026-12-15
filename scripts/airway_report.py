@@ -1,4 +1,8 @@
-"""Verify the Airway result rows and assemble the PDF and machine handoff."""
+"""Verify the Airway result rows and assemble the PDF and machine handoff.
+
+Packaging goes through scripts/visual_gate.py: the handoff starts visual_inspection PENDING and release_status
+BLOCKED_PENDING_VISUAL_REVIEW (FIXTURE_ONLY for the packaged fixture) until a receipt binds a PASS to every
+rendered page. reportlab is imported only when the PDF is drawn."""
 import argparse
 import hashlib
 import json
@@ -7,14 +11,27 @@ import shutil
 import tempfile
 
 import pandas as pd
-from reportlab.lib import colors
-from reportlab.lib.utils import ImageReader
-from reportlab.pdfgen.canvas import Canvas
 
-INK = colors.HexColor("#15343d")
-TEAL = colors.HexColor("#156375")
-MUTED = colors.HexColor("#4a6369")
-LIGHT = colors.HexColor("#e5f0f0")
+import visual_gate
+
+PALETTE = {"INK": "#15343d", "TEAL": "#156375", "MUTED": "#4a6369", "LIGHT": "#e5f0f0"}
+PLOT_SCRIPT = "04_results/scripts/run_airway.py"
+FIGURES = {
+    "qc_overview": {"sources": ["02_qc_and_prep/dist_stats.csv", "02_qc_and_prep/zero_audit.csv"],
+                    "plot_script": PLOT_SCRIPT,
+                    "biological_unit": "Panel A: sample (library totals, 2 per donor). Panel B: gene (mean against "
+                                       "zero fraction).",
+                    "uncertainty": "None drawn. Point totals and a hexbin density of genes."},
+    "donor_pca": {"sources": ["02_qc_and_prep/exploratory_vst.csv", "03_confounders/pca_scores.csv"],
+                  "plot_script": PLOT_SCRIPT,
+                  "biological_unit": "sample, exploratory VST PCA before and after donor adjustment; lines join "
+                                     "the two samples of each donor",
+                  "uncertainty": "None drawn. Exploratory embeddings, not tests."},
+    "differential_expression": {"sources": ["04_results/differential_expression.csv"], "plot_script": PLOT_SCRIPT,
+                                "biological_unit": "gene, paired donor fold change from PyDESeq2",
+                                "uncertainty": "None drawn. Point log2 fold changes; lfcSE and BH adjusted P values "
+                                               "are in differential_expression.csv."},
+}
 
 
 def load(path):
@@ -27,6 +44,10 @@ def sha256(path):
 
 
 def make_pdf(destination, figures, summary, claims, gate, geo_preflight):
+    from reportlab.lib import colors
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen.canvas import Canvas
+    INK, TEAL, MUTED, LIGHT = (colors.HexColor(PALETTE[k]) for k in ("INK", "TEAL", "MUTED", "LIGHT"))
     doc = Canvas(str(destination), pagesize=(612, 792), invariant=1)
     doc.setTitle("Airway RNA-seq fixture | Quality control report")
     live = not gate["fixture"]
@@ -236,20 +257,24 @@ def package(run, project, *, fixture=True):
             "3. PyDESeq2 fitted the paired donor and condition design to rounded length-scaled inputs.\n"
             "4. Each reported result row was checked against the saved analysis table.\n"
             "5. Batch metadata is absent. Results are for validation of the pipeline.\n")
-        paths = {path.relative_to(output).as_posix(): sha256(path) for path in sorted(output.rglob("*")) if path.is_file()}
-        handoff = {
+        design = load(run / "01_download/design_gate.json")
+        donors = design.get("biological_n_donors")
+        figures_manifest = visual_gate.figures_from_specs(
+            run, output, FIGURES, n_independent_donors=donors,
+            donor_count_source="01_download/design_gate.json: biological_n_donors",
+            synthetic=False)  # deposited airway counts are real data, even when the reviewers are mocks
+        fields = {
             "schema_version": "1.0", "run_id": run.name, "study_id": "GSE52778",
-            "status": "FIXTURE_ONLY" if fixture else "LIVE_REVIEWED_BENCHMARK",
-            "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE",
-            "live_review_performed": not fixture, "approved_scientific_claims": [],
-            "condition_contrast": "Dexamethasone vs Untreated", "biological_n_donors": 4,
+            "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE", "approved_scientific_claims": [],
+            "condition_contrast": "Dexamethasone vs Untreated", "biological_n_donors": donors,
             "samples": analysis["samples"], "findings": "cleaned_tables/claims_table.csv",
             "evidence": "cleaned_tables/differential_expression.csv", "qc_report": "QC_Report.pdf",
-            "artifact_sha256": paths, "review_bundle_sha256": gate["bundle_sha256"],
+            "review_bundle_sha256": gate["bundle_sha256"],
             "usage": "Pipeline validation and exploratory review only.",
         }
-        (output / "HANDOFF.json").write_text(json.dumps(handoff, indent=2) + "\n")
-        output.rename(run / "final_handoff")
+        return visual_gate.seal_handoff(
+            run, output, gate=gate, figures=figures_manifest, handoff_fields=fields,
+            reports=[{"report_id": "qc_report", "file": "QC_Report.pdf", "media_type": "pdf"}])
 
 
 if __name__ == "__main__":

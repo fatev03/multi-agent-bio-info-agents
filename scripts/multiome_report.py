@@ -7,7 +7,6 @@ only `visual_gate.py verify` can release it, after an inspection receipt bound t
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import textwrap
 
@@ -23,7 +22,7 @@ import visual_gate
 ROOT = Path(__file__).resolve().parents[1]
 INK, TEAL, ORANGE = "#153047", "#087970", "#bb501c"
 EXPORT_DPI = 300
-PAGES_REL = "05_review/multiome_pages"
+PAGES_REL = f"{visual_gate.PAGES_ROOT}/multiome_report"   # rendered PDF pages (seal_handoff)
 REPORT = "Multiome_Report.pdf"
 MAX_WIDTH_IN = 7.2          # double-column maximum (templates/viz_theme/README.md)
 QC_METRICS = (("fragments_in_peaks", "Fragments in peaks"), ("tss_enrichment", "TSS enrichment"), ("frip", "FRiP"),
@@ -207,8 +206,8 @@ def donor_counts(run, info, fid):
 
 
 def figures(run, cfg, info, folder):
-    """Export each figure and return figures/figure_manifest.json, filled only from files in the run.
-    The manifest is immutable provenance: it is written once here and never updated afterwards."""
+    """Export each figure and return its figure_manifest.json entries, filled only from files in the run.
+    seal_handoff() writes the manifest once; it is never updated afterwards."""
     folder.mkdir()
     script = run / "04_results/scripts/multiome_report.py"
     if not script.is_file():
@@ -253,35 +252,7 @@ def figures(run, cfg, info, folder):
             "height_in": height,
             "visual_inspection": visual_gate.PENDING,
         })
-    manifest = {"schema": "figure_manifest/2", "figures": entries,
-                "note": "Immutable packaging provenance. n_independent_donors is the smallest donor count behind "
-                        "any panel. visual_inspection records the state at packaging; the live visual and release "
-                        "state is in HANDOFF.json (scripts/visual_gate.py)."}
-    (folder / "figure_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    return manifest
-
-
-def instruction_snapshot(run, gate, folder):
-    """Copy the agent instructions frozen with the approved review round and verify them against its evidence
-    manifest. The live repository copies are never read here."""
-    stage, rnd = gate["stage"], gate["round"]
-    manifest = read(run / "05_review" / f"evidence_manifest_{stage}_r{rnd}.json")
-    frozen = {i["path"]: i["sha256"] for i in manifest["files"]
-              if i["path"] in ("CLAUDE.md", "learnings.md") or i["path"].startswith("agents/")}
-    needed = {"CLAUDE.md", "agents/multiome-analyst.md", "agents/handoff-compiler.md"}
-    if not needed <= set(frozen):
-        raise ValueError(f"The approved {stage} round froze no {sorted(needed - set(frozen))}; re-run the review "
-                         "with the current run_critic.py so agent instructions are captured")
-    snapshot = run / "05_review/policy_snapshot" / f"{stage}_r{rnd}"
-    for name, digest in sorted(frozen.items()):
-        src, dest = snapshot / name, folder / name
-        if src.is_symlink() or not src.is_file() or sha256(src) != digest:
-            raise ValueError(f"Frozen instruction {name} is missing or differs from the approved evidence manifest")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest)
-        if sha256(dest) != digest:
-            raise ValueError(f"Packaged copy of {name} differs from the frozen instruction")
-    return dict(sorted(frozen.items()))
+    return entries
 
 
 def pdf(run, cfg, info, folder):
@@ -369,25 +340,18 @@ def pdf(run, cfg, info, folder):
 
 
 def package(run, cfg, gate):
+    """Draw the figures, PDF and HTML schematic, then seal final_handoff/ through scripts/visual_gate.py. Both the
+    PDF and the HTML schematic are inspected reports; a live run without an HTML renderer fails closed."""
     info = verified_flow(run)
     fixture = cfg.get("fixture", False)
     review = run / "05_review"
-    dest = run / "final_handoff"
-    if dest.exists():
+    if (run / "final_handoff").exists():
         raise ValueError("Already packaged")
     with tempfile.TemporaryDirectory(dir=run) as tmp:
         folder = Path(tmp) / "package"
         folder.mkdir()
-        figure_manifest = figures(run, cfg, info, folder / "figures")
+        entries = figures(run, cfg, info, folder / "figures")
         pdf(run, cfg, info, folder)
-        renders = Path(tmp) / "pages"
-        renders.mkdir()
-        subprocess.run(["pdftoppm", "-png", "-r", "110", folder / REPORT, renders / "page"], check=True)
-        n_pages = 3 if cfg["modality"] == "multiome" else 2
-        if len(list(renders.glob("*.png"))) != n_pages:
-            raise ValueError("Incomplete PDF rendering")
-        if any(p.stat().st_size == 0 for p in renders.glob("*.png")):
-            raise ValueError("Empty rendered page")
         html = folder / "multiome_schematic.html"
         html.write_text(schematic(info["flow"], fixture))
         for name in ["claims_table.csv", "differential_accessibility.csv", "model_attrition.json", "runtime.json",
@@ -395,32 +359,11 @@ def package(run, cfg, gate):
                                           "wnn_weights.csv"] if cfg["modality"] == "multiome" else []):
             shutil.copyfile(run / "04_results" / name, folder / name)
         shutil.copyfile(review / "stage2_proposal.md", folder / "stage2_proposal.md")
-        agents = instruction_snapshot(run, gate, folder / "agent_instructions")
-        # A new package needs a new inspection: an earlier receipt belongs to another package generation.
-        receipt = run / visual_gate.RECEIPT_REL
-        if receipt.exists():
-            old = visual_gate.read_json(receipt) or {}
-            receipt.rename(receipt.with_name("visual_inspection_receipt.superseded_"
-                                             f"{old.get('package_generation_id', 'unknown')}.json"))
-        pages = run / PAGES_REL
-        if pages.exists():
-            shutil.rmtree(pages)                       # derived renders of an earlier attempt
-        shutil.copytree(renders, pages)
-        record = visual_gate.build_package(
-            run, folder, gate_record_rel=f"05_review/critic_gate_{gate['stage']}_r{gate['round']}.json",
-            fixture=fixture, agent_instructions=agents,
-            reports=[{"report_id": "multiome_report", "file": REPORT, "media_type": "pdf",
-                      "expected_pages": n_pages, "pages_dir": PAGES_REL}])
-        index = {"status": visual_gate.FIXTURE_ONLY if fixture else visual_gate.BLOCKED,
-                 "scientific_gate": gate["gate_status"], "gate_a": gate["gate_status"], "fixture": fixture,
-                 "render_status": "COMPLETE", "visual_inspection": visual_gate.PENDING,
-                 "release_status": visual_gate.BLOCKED,
-                 "visual_receipt": {"status": "ABSENT", "receipt_sha256": None, "path": visual_gate.RECEIPT_REL,
-                                    "reasons": []},
-                 "bundle_sha256": gate["bundle_sha256"],
-                 "figure_ids": [item["figure_id"] for item in figure_manifest["figures"]],
-                 "package": record, "package_sha256": visual_gate.canonical_sha256(record)}
-        (folder / "HANDOFF.json").write_text(json.dumps(index, indent=2) + "\n")
         shutil.copyfile(html, review / html.name)
-        folder.rename(dest)
-    return index
+        fields = {"gate_a": gate["gate_status"], "modality": cfg["modality"], "qc_report": REPORT,
+                  "schematic": html.name, "approved_scientific_claims": []}
+        return visual_gate.seal_handoff(
+            run, folder, gate=gate, figures=entries, handoff_fields=fields,
+            reports=[{"report_id": "multiome_report", "file": REPORT, "media_type": "pdf"},
+                     {"report_id": "multiome_schematic", "file": html.name, "media_type": "html"}],
+            required_instructions=("CLAUDE.md", "agents/multiome-analyst.md", "agents/handoff-compiler.md"))

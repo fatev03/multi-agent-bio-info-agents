@@ -172,7 +172,9 @@ def review(run):
             and visual_gate.evaluate(run)["release_status"] == visual_gate.BLOCKED
             and figures and all(f["synthetic"] is True and f["export_dpi"] == 300 and f["width_in"] <= 7.2
                                 and f["n_independent_donors"] <= f["n_independent_donors_cohort"] for f in figures)
-            and "chromatin_qc" in {f["figure_id"] for f in figures},
+            and "chromatin_qc" in {f["figure_id"] for f in figures}
+            and {r["report_id"] for r in manifest["package"]["reports"] + manifest["package"]["unrendered_reports"]}
+            == {"multiome_report", "multiome_schematic"},
             "Visual release gate")
 
 

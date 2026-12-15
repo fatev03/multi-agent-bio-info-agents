@@ -99,12 +99,32 @@ def resolve_run_dir(payload: dict, root: Path) -> Path | None:
     return None
 
 
-def final_status(payload: dict) -> str | None:
-    """DONE / BLOCKED / NEEDS_USER from the subagent's final message, or None if it has no STATUS line."""
+MAX_RETURN_LINES = 15
+FIELD = re.compile(r"^\s*[-*]?\s*([a-z_]+)\s*:\s*(.*?)\s*$")
+
+
+def final_text(payload: dict) -> str:
+    """The subagent's final message (last_assistant_message, else the last assistant turn of its transcript)."""
     text = payload.get("last_assistant_message")
     if not isinstance(text, str):
         msgs = transcript_messages(payload.get("agent_transcript_path"))
         text = next((t for r, t in reversed(msgs) if r == "assistant"), "")
-    first = next((line for line in text.splitlines() if line.strip()), "")
+    return text
+
+
+def final_status(payload: dict) -> str | None:
+    """DONE / BLOCKED / NEEDS_USER from the subagent's final message, or None if it has no STATUS line."""
+    first = next((line for line in final_text(payload).splitlines() if line.strip()), "")
     m = STATUS.match(first)
     return m.group(1) if m else None
+
+
+def handoff_fields(text: str) -> tuple[dict, int]:
+    """(key: value fields after the STATUS line, number of non-empty lines) of a compact handoff."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    fields = {}
+    for line in lines[1:]:
+        m = FIELD.match(line)
+        if m and m.group(1) not in fields:
+            fields[m.group(1)] = m.group(2)
+    return fields, len(lines)

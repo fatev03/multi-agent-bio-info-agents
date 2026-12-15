@@ -8,6 +8,46 @@ from xml.sax.saxutils import escape
 
 from airway_audit import digest
 
+import visual_gate
+
+REPORT_SCRIPT, DEEP_SCRIPT = "04_results/scripts/geo_report.py", "04_results/scripts/geo_deep_qc.py"
+QC = "02_qc_and_prep/"
+SAMPLE_UNIT = "deposited sample (biological unit per analysis_summary.json)"
+FIGURES = {
+    "count_qc": {"sources": [QC + "dist_stats.csv", QC + "zero_audit.csv"], "plot_script": REPORT_SCRIPT,
+                 "biological_unit": f"Panel A: {SAMPLE_UNIT}, library totals. Panel B: gene, mean against zeros.",
+                 "uncertainty": "None drawn. Point totals and a hexbin density of genes."},
+    "model_qc": {"sources": [QC + "pca_scores.csv", "04_results/differential_expression.csv"],
+                 "plot_script": REPORT_SCRIPT,
+                 "biological_unit": f"Panel A: {SAMPLE_UNIT}, exploratory PCA. Panel B: gene, fold change "
+                                    "estimated across samples.",
+                 "uncertainty": "None drawn. Point log2 fold changes; BH adjusted P values and lfcSE are in "
+                                "differential_expression.csv."},
+    "raw_distributions": {"sources": [QC + "sample_qc_scorecard.csv", QC + "raw_count_histogram.csv"],
+                          "plot_script": DEEP_SCRIPT, "biological_unit": f"{SAMPLE_UNIT}, deposited counts",
+                          "uncertainty": "None drawn. Histograms and per-sample summaries before filtering."},
+    "sample_similarity": {"sources": [QC + "sample_distance.csv", QC + "sample_pearson.csv",
+                                      QC + "sample_spearman.csv"], "plot_script": DEEP_SCRIPT,
+                          "biological_unit": f"{SAMPLE_UNIT}, pairwise distances and correlations",
+                          "uncertainty": "None drawn. Point correlations and distances."},
+    "ordination": {"sources": [QC + "pca_scores.csv", QC + "umap_scores.csv"], "plot_script": DEEP_SCRIPT,
+                   "biological_unit": f"{SAMPLE_UNIT}, exploratory PCA and UMAP coordinates",
+                   "uncertainty": "None drawn. Exploratory embeddings, not tests."},
+    "ordination_report": {"sources": [QC + "pca_scores.csv", QC + "umap_scores.csv", QC + "deep_qc_summary.json"],
+                          "plot_script": DEEP_SCRIPT,
+                          "biological_unit": f"{SAMPLE_UNIT}, exploratory PCA and UMAP coordinates",
+                          "uncertainty": "None drawn. Exploratory embeddings, not tests."},
+    "zero_vs_abundance": {"sources": [QC + "zero_audit.csv"], "plot_script": DEEP_SCRIPT,
+                          "biological_unit": "gene (mean deposited count against zero fraction)",
+                          "uncertainty": "None drawn. Hexbin density of genes."},
+    "sensitivity": {"sources": ["04_results/method_comparison.csv", "04_results/normalization_factors.csv",
+                                "04_results/dispersion_diagnostics.csv", "04_results/sample_influence.csv"],
+                    "plot_script": DEEP_SCRIPT,
+                    "biological_unit": "Panels A-C: gene (method comparison and dispersion). Panel D: deposited "
+                                       "sample (normalization factors).",
+                    "uncertainty": "None drawn. Point estimates from PyDESeq2 and edgeR; tables hold the tests."},
+}
+
 
 def make_plots(qc, selected, fitted, metadata, de):
     import matplotlib
@@ -258,17 +298,22 @@ def package(run, project, gate):
             review_notes[name] = len(caveats)
         (output / "analyst_vs_critic_log.md").write_text("\n".join(notes))
         report(output / "QC_Report.pdf", run, cfg, summary, review_notes)
-        hashes = {path.relative_to(output).as_posix(): digest(path)
-                  for path in sorted(output.rglob("*")) if path.is_file()}
-        handoff = {
+        shutil.copytree(run / "02_qc_and_prep/plots", output / "figures")
+        figures = visual_gate.figures_from_specs(
+            run, output, FIGURES, n_independent_donors=int(sum(summary["biological_units_per_condition"].values())),
+            donor_count_source="04_results/analysis_summary.json: biological_units_per_condition",
+            synthetic=False)
+        fields = {
             "schema_version": "1.0", "study_id": cfg["accession"], "run_id": run.name,
-            "status": "LIVE_REVIEWED_ANALYSIS", "scientific_question": cfg["question"], "gate_a": gate["gate_status"],
-            "gate_b": "NOT_APPLICABLE", "approved_scientific_claims": [], "live_review_performed": True,
+            "scientific_question": cfg["question"], "gate_a": gate["gate_status"],
+            "gate_b": "NOT_APPLICABLE", "approved_scientific_claims": [],
             "samples": summary["samples"], "review_bundle_sha256": gate["bundle_sha256"],
             "qc_report": "QC_Report.pdf", "audit": "04_results/geo_audit.json",
             "differential_expression": "04_results/differential_expression.csv",
-            "artifact_sha256": hashes,
         }
-        (output / "HANDOFF.json").write_text(json.dumps(handoff, indent=2) + "\n")
-        output.rename(run / "final_handoff")
-    print(f"Verified GEO handoff at {run / 'final_handoff'}")
+        index = visual_gate.seal_handoff(
+            run, output, gate=gate, figures=figures, handoff_fields=fields,
+            reports=[{"report_id": "qc_report", "file": "QC_Report.pdf", "media_type": "pdf"}],
+            required_instructions=("CLAUDE.md", "agents/handoff-compiler.md", "agents/stat-modeler.md"))
+    print(f"Packaged GEO handoff at {run / 'final_handoff'}: release {index['release_status']}")
+    return index

@@ -1,4 +1,7 @@
-"""Bulk protein group diagnostics and packaging for verified Gate A runs."""
+"""Bulk protein group diagnostics and packaging for verified Gate A runs.
+
+Packaging goes through scripts/visual_gate.py: the handoff starts visual_inspection PENDING and release_status
+BLOCKED_PENDING_VISUAL_REVIEW until a receipt binds a PASS to every rendered page."""
 import json
 from pathlib import Path
 import shutil
@@ -9,6 +12,22 @@ import numpy as np
 import pandas as pd
 
 from run_critic import sha256_file as digest
+import visual_gate
+
+PLOT_SCRIPT = "04_results/scripts/proteomics_report.py"
+FIGURES = {
+    "distributions": {"sources": ["01_download/raw_intensities.csv", "02_qc_and_prep/zero_audit.csv"],
+                      "plot_script": PLOT_SCRIPT,
+                      "biological_unit": "Panel A: sample (observed log2 intensities per run). Panel B: protein "
+                                         "group (mean observed intensity against missing fraction).",
+                      "uncertainty": "Panel A shows boxplot quartiles and whiskers of observed values; panel B "
+                                     "point values. Before filtering."},
+    "similarity": {"sources": ["02_qc_and_prep/sample_pearson.csv", "02_qc_and_prep/pca_scores.csv"],
+                   "plot_script": PLOT_SCRIPT,
+                   "biological_unit": "sample (pairwise Pearson r of observed log2 values; exploratory PCA scores)",
+                   "uncertainty": "None drawn. Correlations use pairwise-complete observations (denominators in "
+                                  "sample_overlap.csv); PCA uses median fill for display only."},
+}
 
 
 def read(path):
@@ -172,7 +191,7 @@ def report(output, cfg, gate):
     styles["Heading2"].textColor = colors.HexColor("#097977")
     styles["BodyText"].leading = 15
     flow = []
-    status = "SYNTHETIC FIXTURE   /   TEST_PASS ONLY" if gate["fixture"] else "GATE A   /   PASS"
+    status = "SYNTHETIC FIXTURE   /   TEST_PASS ONLY" if gate["fixture"] else f"GATE A   /   {gate['gate_status']}"
 
     def line(text, style="BodyText"):
         flow.append(Paragraph(escape(str(text)), styles[style]))
@@ -305,14 +324,19 @@ def package(run, cfg, gate):
                   "stage2_gate_file": f"05_review/critic_gate_stage2_r{number}.json",
                   "stage2_bundle_sha256": gate["bundle_sha256"],
                   "contrast_numerator": summary["contrast"][0], "contrast_denominator": summary["contrast"][1]}
-        index = {"schema_version": "1.0", "study_id": cfg["accession"], "run_id": run.name,
-                 "fixture": gate["fixture"], "live_review_performed": not gate["fixture"],
-                 "status": "TEST_PASS" if gate["fixture"] else "LIVE_REVIEWED_ANALYSIS",
-                 "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE", "approved_scientific_claims": [],
-                 "scientific_question": cfg["question"], "estimand_scope": summary["estimand_scope"],
-                 "acquisition_order": summary["acquisition_order"], "qc_report": "QC_Report.pdf",
-                 "differential_expression": "04_results/differential_expression.csv", "integration_parent": parent,
-                 "artifact_sha256": {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob("*")) if p.is_file()}}
-        (out / "HANDOFF.json").write_text(json.dumps(index, indent=2) + "\n")
-        out.rename(run / "final_handoff")
-    print(f"Verified {gate['gate_status']} handoff at {run / 'final_handoff'}")
+        emp = read(run / "02_qc_and_prep/qc_empirical.json")
+        figures = visual_gate.figures_from_specs(
+            run, out, FIGURES, n_independent_donors=int(emp["biological_units"]),
+            donor_count_source="02_qc_and_prep/qc_empirical.json: biological_units at intake",
+            synthetic=gate["fixture"])
+        fields = {"schema_version": "1.0", "study_id": cfg["accession"], "run_id": run.name,
+                  "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE", "approved_scientific_claims": [],
+                  "scientific_question": cfg["question"], "estimand_scope": summary["estimand_scope"],
+                  "acquisition_order": summary["acquisition_order"], "qc_report": "QC_Report.pdf",
+                  "differential_expression": "04_results/differential_expression.csv", "integration_parent": parent}
+        index = visual_gate.seal_handoff(
+            run, out, gate=gate, figures=figures, handoff_fields=fields,
+            reports=[{"report_id": "qc_report", "file": "QC_Report.pdf", "media_type": "pdf"}],
+            required_instructions=("CLAUDE.md", "agents/handoff-compiler.md", "agents/proteomics-analyst.md"))
+    print(f"Packaged {gate['gate_status']} handoff at {run / 'final_handoff'}: release {index['release_status']}")
+    return index

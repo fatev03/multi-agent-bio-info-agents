@@ -147,6 +147,10 @@ def exercise(root):
             pdf = run / "final_handoff/QC_Report.pdf"
             text = subprocess.check_output(["pdftotext", str(pdf), "-"], text=True)
             require("TEST_PASS" in text and "Sensitivity" in text, "Missing PDF content")
+            handoff_index = load(run / "final_handoff/HANDOFF.json")
+            require(handoff_index["status"] == "FIXTURE_ONLY" and handoff_index["gate_a"] == "TEST_PASS"
+                    and handoff_index["release_status"] == "BLOCKED_PENDING_VISUAL_REVIEW"
+                    and not (run / "final_handoff/review.json").exists(), "Fixture handoff contract")
         for name in (DE, "limma_voom.csv"):
             de = pd.read_csv(out / name).set_index("feature_id")
             require(list(de.columns) == ["chr", "start", "end", "log2FoldChange", "lfcSE", "pvalue", "padj", "baseMean"]

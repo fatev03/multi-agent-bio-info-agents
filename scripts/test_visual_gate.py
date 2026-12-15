@@ -13,7 +13,9 @@ them with scripts/multiome_report.py (real figures and a real pdftoppm render) a
   g) packaging copies the agent instructions frozen at review and refuses a tampered frozen copy.
 
 Needs numpy, pandas, matplotlib and poppler's pdftoppm. reportlab draws the PDF when installed; otherwise a
-matplotlib stand-in writes the same number of pages, so the render and hashing path stays real.
+matplotlib stand-in writes the same number of pages, so the render and hashing path stays real. The HTML schematic
+is a second inspected report; a deterministic stand-in renderer (visual_gate.HTML_RENDERER_HOOK) renders it here
+because no local machine has headless Chrome or Playwright.
 
     python3 scripts/test_visual_gate.py          # same as --self-test
 """
@@ -134,9 +136,23 @@ def stand_in_pdf(run, cfg, info, folder):
             plt.close(fig)
 
 
+def html_stub(html: Path, out_dir: Path, viewport) -> dict:
+    """Deterministic HTML renderer for tests: one PNG page whose pixels derive from the HTML bytes."""
+    import matplotlib.pyplot as plt
+    out_dir.mkdir(parents=True, exist_ok=True)
+    digest = vg.sha256_file(html)
+    fig = plt.figure(figsize=(viewport[0] / 100, viewport[1] / 100))
+    fig.text(0.05, 0.5, f"{html.name}\n{digest}", family="monospace")
+    fig.savefig(out_dir / "page-1.png", dpi=100, metadata={"Software": None})
+    plt.close(fig)
+    return {"tool": "test-html-stub", "version": "1"}
+
+
 def package(run: Path) -> dict:
     global RENDERER
     cfg, gate = build_run(run)
+    if vg.HTML_RENDERER_HOOK is None and vg.chrome_binary() is None:
+        vg.HTML_RENDERER_HOOK = html_stub
     try:
         import reportlab  # noqa: F401
     except ImportError:
@@ -174,7 +190,12 @@ def test_default_blocked(run: Path, handoff: dict) -> None:
     assert handoff["status"] == vg.BLOCKED and "APPROVED" not in (run / vg.HANDOFF_REL).read_text()
     record = handoff["package"]
     assert not vg.package_errors(run, record) and record["run_id"] == run.name
-    assert len(record["reports"]) == 1 and record["reports"][0]["expected_pages"] == 3
+    reports = {r["report_id"]: r for r in record["reports"]}
+    assert set(reports) == {"multiome_report", "multiome_schematic"} and not record["unrendered_reports"], reports
+    assert reports["multiome_report"]["expected_pages"] == 3 and reports["multiome_report"]["media_type"] == "pdf"
+    html = reports["multiome_schematic"]
+    assert html["media_type"] == "html" and html["render"]["viewport"] == list(vg.HTML_VIEWPORT)
+    assert html["render"]["source_sha256"] == vg.sha256_file(run / html["path"])
     assert record["bundle_sha256"] == json.loads((run / "05_review/critic_gate_stage2_r1.json").read_text())[
         "bundle_sha256"]
     package = run / "final_handoff"

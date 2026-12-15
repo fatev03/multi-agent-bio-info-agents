@@ -301,6 +301,11 @@ def exercise(root):
         text = subprocess.check_output(["pdftotext",dest/"Integration_Report.pdf","-"],text=True)
         assert "TEST_PASS" in text and len(text.strip().split("\f"))==2
         assert "<svg" in (run/V/"integration_schematic.html").read_text()
+        index = read(dest/"HANDOFF.json")
+        assert index["status"] == "FIXTURE_ONLY" and index["gate_b"] == "TEST_PASS" and not (dest/"review.json").exists()
+        package = index["package"]
+        declared = {r["report_id"] for r in package["reports"]} | {r["report_id"] for r in package["unrendered_reports"]}
+        assert declared == {"integration_report", "integration_schematic"}, declared
         assert read(run/".preflight/gate_b.json")["status"]=="PASS"
         print(regime,"PASS",metrics,flush=True)
 
