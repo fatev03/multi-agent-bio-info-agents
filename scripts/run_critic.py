@@ -13,10 +13,12 @@ Compatible with Python 3.9+ stdlib only.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -273,6 +275,115 @@ def backfill_policy_snapshot(run_dir: Path, stage: str, project_root: Path,
     return written
 
 
+RASTER_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+VECTOR_PLOTS = {".svg", ".pdf"}
+# Plot categories in review priority, matched on the lower-cased file name. Anything else raster is "other".
+VISUAL_CATEGORIES = (
+    ("pca", r"pca|principal|(?:^|[_\-.])pc[12](?:[_\-.]|$)"),
+    ("volcano", r"volcano"),
+    ("ma", r"(?:^|[_\-.])m[ad](?:[_\-.]|plot)|maplot|mean[_\-]?difference"),
+    ("fragment_periodicity", r"fragment|periodicity|nucleosome|insert[_\-]?size"),
+    ("wnn_weights", r"wnn"),
+    ("qc_other", r"qc|depth|librar|correl|dispersion|p[_\-]?value|qq|zero|missing|umap|heatmap|mean[_\-]?var|"
+                 r"batch|outlier|density|boxplot|rle|scree"),
+)
+VISUAL_POLICY = {"max_images": 6, "max_image_bytes": 3_000_000, "max_total_bytes": 8_000_000}
+# Adapters that receive the image files. agy (inline excerpts) and mock are text-only: they get metadata.
+VISION_ADAPTERS = {"codex", "gemini-api", "gemini-cli"}
+
+
+def plot_category(path: str) -> tuple[str, int]:
+    name = Path(path).name.lower()
+    for rank, (category, pattern) in enumerate(VISUAL_CATEGORIES, start=1):
+        if re.search(pattern, name):
+            return category, rank
+    return "other", len(VISUAL_CATEGORIES) + 1
+
+
+def select_visual_evidence(files: list[dict], policy: dict | None = None) -> dict:
+    """Pick the rendered plots shown to vision-capable reviewers, deterministically.
+
+    Candidates are raster plots among the hashed run evidence. Each category's best plot (priority, then path)
+    goes first, then the rest in priority order, until the image-count or byte cap is reached. Every plot not
+    shown is listed with its reason. The record is hashed (visual_sha256) and stored in the evidence manifest;
+    the bundle hash is untouched, because every plot already enters it through the files list.
+    """
+    policy = dict(policy or VISUAL_POLICY)
+    rasters, omitted = [], []
+    stems = {str(Path(f["path"]).with_suffix("")) for f in files
+             if f["path"].startswith("run/") and Path(f["path"]).suffix.lower() in RASTER_TYPES}
+    for item in files:
+        path = item["path"]
+        suffix = Path(path).suffix.lower()
+        if not path.startswith("run/"):
+            continue
+        category, rank = plot_category(path)
+        entry = {"path": path, "category": category, "priority": rank, "sha256": item["sha256"], "bytes": item["bytes"]}
+        if suffix in RASTER_TYPES:
+            if item["bytes"] > policy["max_image_bytes"]:
+                omitted.append(dict(entry, reason="exceeds_per_image_bytes"))
+            else:
+                rasters.append(dict(entry, media_type=RASTER_TYPES[suffix]))
+        elif suffix in VECTOR_PLOTS and category != "other":
+            reason = "vector_copy_of_raster" if str(Path(path).with_suffix("")) in stems else "vector_format_no_raster"
+            omitted.append(dict(entry, reason=reason))
+    rasters.sort(key=lambda e: (e["priority"], e["path"]))
+    leaders, seen = [], set()
+    for entry in rasters:
+        if entry["category"] not in seen:
+            seen.add(entry["category"])
+            leaders.append(entry)
+    order = leaders + [e for e in rasters if e not in leaders]
+    selected, total = [], 0
+    for entry in order:
+        if len(selected) >= policy["max_images"]:
+            omitted.append(dict(entry, reason="image_count_cap"))
+        elif total + entry["bytes"] > policy["max_total_bytes"]:
+            omitted.append(dict(entry, reason="total_byte_budget"))
+        else:
+            selected.append(entry)
+            total += entry["bytes"]
+    for entry in omitted:
+        entry.pop("media_type", None)
+    record = {"policy": policy, "selected": selected, "omitted": sorted(omitted, key=lambda e: e["path"])}
+    record["visual_sha256"] = hashlib.sha256(
+        json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return record
+
+
+def visual_images(snapshot_dir: Path) -> list[Path]:
+    """The frozen plot files of this snapshot's visual record, in selection order."""
+    manifest = json.loads((snapshot_dir / "evidence_manifest.json").read_text())
+    selected = (manifest.get("visual_evidence") or {}).get("selected", [])
+    return [snapshot_dir / item["path"] for item in selected if (snapshot_dir / item["path"]).is_file()]
+
+
+def visual_mode(adapter: str, images: list[Path]) -> str:
+    if not images:
+        return "none"
+    return "images" if adapter in VISION_ADAPTERS else "metadata_only"
+
+
+def visual_prompt(visual: dict | None, mode: str) -> str:
+    if not visual or (not visual.get("selected") and not visual.get("omitted")):
+        return ""
+    lines = [f"\nVISUAL EVIDENCE (visual_sha256 {visual['visual_sha256']}):"]
+    lines += [f"- {v['path']} [{v['category']}, sha256 {v['sha256'][:12]}]" for v in visual["selected"]]
+    if mode == "images":
+        lines.append("These rendered plots are attached. Inspect them for outliers, batch or donor structure, "
+                     "mean-variance or periodicity artefacts, and agreement with the tables; cite them by path.")
+    else:
+        lines.append("Your adapter is text-only: these plots were NOT shown to you. Make no visual claims; judge the "
+                     "underlying tables and record any plot you could not verify in assumptions_checked.")
+    omitted = visual.get("omitted", [])
+    if omitted:
+        lines.append(f"Plots not shown ({len(omitted)}):")
+        lines += [f"- {v['path']} ({v['reason']})" for v in omitted[:40]]
+        if len(omitted) > 40:
+            lines.append(f"- ... and {len(omitted) - 40} more, listed in evidence_manifest.json")
+    return "\n".join(lines) + "\n"
+
+
 def build_frozen_bundle(
     project_root: Path,
     run_dir: Path,
@@ -349,6 +460,14 @@ def build_frozen_bundle(
     canonical = json.dumps(files_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
     bundle_sha256 = hashlib.sha256(canonical).hexdigest()
 
+    visual = select_visual_evidence(files_manifest)
+    for item in visual["selected"]:
+        dest = snapshot_dir / item["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(run_dir / item["path"].removeprefix("run/"), dest)
+        if sha256_file(dest) != item["sha256"]:
+            raise ValueError(f"Plot changed while the evidence was frozen: {item['path']}")
+
     manifest = {
         "stage": stage,
         "round": round_num,
@@ -357,6 +476,7 @@ def build_frozen_bundle(
         "policy_snapshot": policy_dir.relative_to(run_dir.resolve()).as_posix(),
         "script_hashes": dict(sorted(script_hashes.items())),
         "files": files_manifest,
+        "visual_evidence": visual,
     }
     (snapshot_dir / "evidence_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
@@ -393,7 +513,8 @@ def build_prompt(reviewer_name: str, stage: str, round_num: int, bundle_sha256: 
     )
 
 
-def call_gemini_api(prompt: str, snapshot_dir: Path, schema_path: Path | None, model: str, timeout: int) -> tuple[int, str, str]:
+def call_gemini_api(prompt: str, snapshot_dir: Path, schema_path: Path | None, model: str, timeout: int,
+                    images: list[Path] = ()) -> tuple[int, str, str]:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return 2, "", "GEMINI_API_KEY environment variable is not set."
@@ -412,7 +533,12 @@ def call_gemini_api(prompt: str, snapshot_dir: Path, schema_path: Path | None, m
         gen_cfg["responseJsonSchema"] = schema
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    body = {"contents": [{"parts": [{"text": full_prompt}]}], "generationConfig": gen_cfg}
+    parts: list[dict] = [{"text": full_prompt}]
+    for image in images:
+        parts.append({"text": f"=== IMAGE: {image.relative_to(snapshot_dir).as_posix()} ==="})
+        parts.append({"inline_data": {"mime_type": RASTER_TYPES[image.suffix.lower()],
+                                      "data": base64.b64encode(image.read_bytes()).decode("ascii")}})
+    body = {"contents": [{"parts": parts}], "generationConfig": gen_cfg}
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
@@ -638,14 +764,19 @@ def invoke_adapter(
     snapshot_dir: Path,
     schema_path: Path | None,
     timeout: int,
+    images: list[Path] = (),
 ) -> tuple[int, str, str]:
+    """Run one reviewer. images are frozen plot files; only vision adapters (VISION_ADAPTERS) receive them."""
     with tempfile.TemporaryDirectory(prefix=f"critic_{reviewer}_") as work_tmp:
         out_file = Path(work_tmp) / f"{reviewer}_result.json"
         if adapter == "gemini-api":
-            return call_gemini_api(prompt, snapshot_dir, schema_path, model, timeout)
+            return call_gemini_api(prompt, snapshot_dir, schema_path, model, timeout, images)
         if adapter == "agy":
             return call_agy(prompt, snapshot_dir, schema_path, model, effort, timeout)
         if adapter == "gemini-cli":
+            refs = "".join(f"\n@{image.relative_to(snapshot_dir).as_posix()}" for image in images)
+            if refs:
+                prompt += "\nAttached plot files (Gemini CLI @-references):" + refs
             cmd = ["gemini", "-m", model, "-p", prompt + "\nOutput ONLY valid raw JSON with no markdown fences."]
             return call_subprocess_adapter(cmd, cwd=snapshot_dir, timeout=timeout)
         if adapter == "codex":
@@ -659,6 +790,9 @@ def invoke_adapter(
             ]
             if schema_path is not None:
                 cmd.extend(["--output-schema", str(schema_path)])
+            if images:
+                # --image takes several values; "--" keeps the prompt from being read as one more image.
+                cmd.extend(["--image", *(str(image) for image in images), "--"])
             cmd.append(prompt)
             return call_subprocess_adapter(cmd, cwd=snapshot_dir, out_file=out_file, timeout=timeout)
         return 2, "", f"Unknown adapter: {adapter}"
@@ -678,6 +812,11 @@ def run_single_reviewer(
     mock_mode: str | None = None,
 ) -> dict:
     prompt = build_prompt(reviewer, stage, round_num, bundle_sha256)
+    snapshot_manifest = json.loads((snapshot_dir / "evidence_manifest.json").read_text())
+    visual = snapshot_manifest.get("visual_evidence")
+    images = visual_images(snapshot_dir)
+    mode = visual_mode(adapter, images)
+    prompt += visual_prompt(visual, mode)
 
     if adapter == "mock":
         if mock_mode == "pass_with_blocker":
@@ -727,13 +866,16 @@ def run_single_reviewer(
             }
             rc, raw_text, stderr = 0, json.dumps(payload, indent=2), ""
     else:
-        rc, raw_text, stderr = invoke_adapter(reviewer, adapter, model, effort, prompt, snapshot_dir, schema_path, timeout)
+        rc, raw_text, stderr = invoke_adapter(reviewer, adapter, model, effort, prompt, snapshot_dir, schema_path,
+                                              timeout, images=images if mode == "images" else [])
 
     result = {
         "reviewer": reviewer,
         "adapter": adapter,
         "model": model,
         "effort": effort,
+        "visual_mode": mode,
+        "images_attached": [p.relative_to(snapshot_dir).as_posix() for p in images] if mode == "images" else [],
         "returncode": rc,
         "raw_text": raw_text,
         "stderr": stderr[:800],
@@ -769,6 +911,8 @@ def run_single_reviewer(
             if item["copied"] and item["bytes"] <= MAX_FILE_BYTES
             and Path(item["path"]).suffix.lower() in ALLOWED_EXTENSIONS
         }
+    if mode == "images":
+        evidence_paths = set(evidence_paths) | set(result["images_attached"])
     val_errors = validate_review_payload(parsed, reviewer, stage, round_num, bundle_sha256, schema, evidence_paths)
     result["parsed"] = parsed
     result["validation_errors"] = val_errors
@@ -955,6 +1099,8 @@ def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
             "adapter": res["adapter"],
             "model": res["model"],
             "effort": res["effort"],
+            "visual_mode": res["visual_mode"],
+            "images_attached": res["images_attached"],
             "returncode": res["returncode"],
             "reported_verdict": parsed.get("verdict", "INVALID"),
             "effective_status": res["effective_status"],
@@ -989,6 +1135,11 @@ def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
         "refutation_status": refutation_status,
         "refutation_notes": refutation_notes,
         "reviewers": summary_reviewers,
+        "visual_evidence": {
+            "visual_sha256": manifest["visual_evidence"]["visual_sha256"],
+            "selected": [item["path"] for item in manifest["visual_evidence"]["selected"]],
+            "omitted_count": len(manifest["visual_evidence"]["omitted"]),
+        },
     }
     (review_dir / f"critic_gate_{args.stage}_r{args.round}.json").write_text(
         json.dumps(gate_record, indent=2), encoding="utf-8"
@@ -1216,6 +1367,109 @@ def run_self_test(schema_path: Path) -> int:
         context, visible = agy_context(agy_full)
         assert {"proposal/stage2_proposal.md", "run/04_results/scripts/run_geo.py"} <= visible, visible
         assert "run/03_confounders/qc_phase1/part4.md (" in context and "inline budget exhausted" in context
+
+        # Visual evidence: deterministic plot selection, cap accounting and manifest hashing.
+        def fake(path, size=1000):
+            return {"path": path, "sha256": hashlib.sha256(path.encode()).hexdigest(), "bytes": size, "copied": False}
+        catalog = [fake("run/02_qc_and_prep/plots/pca_samples.png"), fake("run/02_qc_and_prep/plots/pca_samples.pdf"),
+                   fake("run/04_results/plots/volcano_LP.png"), fake("run/04_results/plots/volcano_ML.png"),
+                   fake("run/04_results/plots/LP_vs_basal_MA.png"), fake("run/03_confounders/fragment_periodicity.png"),
+                   fake("run/04_results/plots/wnn_weights.png"), fake("run/02_qc_and_prep/plots/library_depth.png"),
+                   fake("run/02_qc_and_prep/plots/huge_pca.png", 5_000_000),
+                   fake("run/04_results/plots/mammary_overview.png"), fake("run/04_results/plots/umap.svg"),
+                   fake("run/04_results/differential_expression.csv"), fake("proposal/stage2_proposal.md")]
+        visual = select_visual_evidence(catalog)
+        assert [(v["category"], v["path"].rsplit("/", 1)[1]) for v in visual["selected"]] == [
+            ("pca", "pca_samples.png"), ("volcano", "volcano_LP.png"), ("ma", "LP_vs_basal_MA.png"),
+            ("fragment_periodicity", "fragment_periodicity.png"), ("wnn_weights", "wnn_weights.png"),
+            ("qc_other", "library_depth.png")], visual["selected"]
+        reasons = {v["path"].rsplit("/", 1)[1]: v["reason"] for v in visual["omitted"]}
+        assert reasons == {"volcano_ML.png": "image_count_cap", "mammary_overview.png": "image_count_cap",
+                           "huge_pca.png": "exceeds_per_image_bytes", "pca_samples.pdf": "vector_copy_of_raster",
+                           "umap.svg": "vector_format_no_raster"}, reasons
+        assert len(visual["selected"]) == VISUAL_POLICY["max_images"]
+        assert sum(v["bytes"] for v in visual["selected"]) <= VISUAL_POLICY["max_total_bytes"]
+        assert select_visual_evidence(list(reversed(catalog))) == visual, "selection depends on input order"
+        body = {k: v for k, v in visual.items() if k != "visual_sha256"}
+        assert visual["visual_sha256"] == hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        tweaked = [dict(item, sha256="0" * 64) if item["path"].endswith("pca_samples.png") else item for item in catalog]
+        assert select_visual_evidence(tweaked)["visual_sha256"] != visual["visual_sha256"]
+        tight = select_visual_evidence(catalog, dict(VISUAL_POLICY, max_total_bytes=2500))
+        assert len(tight["selected"]) == 2 and "total_byte_budget" in {v["reason"] for v in tight["omitted"]}
+        empty = select_visual_evidence([])
+        assert select_visual_evidence([fake("run/04_results/notes.csv")]) == empty and not empty["selected"]
+
+        # End to end: plots are frozen into the snapshot, recorded and hashed, the bundle hash is unchanged,
+        # and text-only (mock) reviewers are told the plots were not shown.
+        run, args = make_case("visual")
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        (run / "02_qc_and_prep/plots").mkdir()
+        (run / "02_qc_and_prep/plots/pca_samples.png").write_bytes(png)
+        (run / "02_qc_and_prep/plots/pca_samples.pdf").write_bytes(b"%PDF-1.4\n")
+        rc_, record = evaluate_gate(run, root, schema_path, args)
+        assert record["gate_status"] == "TEST_PASS", record
+        saved = json.loads((run / "05_review/evidence_manifest_stage2_r1.json").read_text())
+        vis = saved["visual_evidence"]
+        assert [v["path"] for v in vis["selected"]] == ["run/02_qc_and_prep/plots/pca_samples.png"]
+        assert vis["selected"][0]["sha256"] == sha256_file(run / "02_qc_and_prep/plots/pca_samples.png")
+        assert record["visual_evidence"]["visual_sha256"] == vis["visual_sha256"]
+        assert {r["visual_mode"] for r in record["reviewers"].values()} == {"metadata_only"}
+        canonical = json.dumps(saved["files"], sort_keys=True, separators=(",", ":")).encode()
+        assert hashlib.sha256(canonical).hexdigest() == record["bundle_sha256"]
+        verify_gate(run, "stage2", fixture=True, project_root=root)
+
+        # Adapters: vision reviewers receive the image files; text-only ones receive metadata only.
+        snap = root / "visual_snapshot"
+        (snap / "run/04_results/plots").mkdir(parents=True)
+        (snap / "run/04_results/plots/volcano_LP.png").write_bytes(png)
+        img_files = [{"path": "run/04_results/plots/volcano_LP.png", "sha256": hashlib.sha256(png).hexdigest(),
+                      "bytes": len(png), "copied": False}]
+        (snap / "evidence_manifest.json").write_text(json.dumps(
+            {"files": img_files, "visual_evidence": select_visual_evidence(img_files)}))
+        images = visual_images(snap)
+        assert images == [snap / "run/04_results/plots/volcano_LP.png"]
+        seen = {}
+
+        def capture(cmd, cwd, out_file=None, timeout=300):
+            seen["cmd"] = cmd
+            return 0, "{}", ""
+        with patch(f"{__name__}.call_subprocess_adapter", side_effect=capture):
+            invoke_adapter("codex", "codex", "m", "high", "PROMPT", snap, None, 30, images=images)
+            cmd = seen["cmd"]
+            assert cmd[cmd.index("--image") + 1] == str(images[0]) and cmd[-2:] == ["--", "PROMPT"], cmd
+            invoke_adapter("gemini", "gemini-cli", "m", "high", "PROMPT", snap, None, 30, images=images)
+            assert "@run/04_results/plots/volcano_LP.png" in seen["cmd"][-1]
+            invoke_adapter("codex", "codex", "m", "high", "PROMPT", snap, None, 30)
+            assert "--image" not in seen["cmd"] and seen["cmd"][-1] == "PROMPT"
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            seen["body"] = json.loads(req.data.decode())
+            return Reply()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch(f"{__name__}.urllib.request.urlopen", side_effect=fake_urlopen):
+            assert invoke_adapter("gemini", "gemini-api", "m", "high", "PROMPT", snap, None, 30, images=images)[0] == 0
+        parts = seen["body"]["contents"][0]["parts"]
+        inline = [p["inline_data"] for p in parts if "inline_data" in p]
+        assert len(inline) == 1 and inline[0]["mime_type"] == "image/png"
+        assert base64.b64decode(inline[0]["data"]) == png
+        note = visual_prompt(json.loads((snap / "evidence_manifest.json").read_text())["visual_evidence"],
+                             "metadata_only")
+        assert "NOT shown" in note and "run/04_results/plots/volcano_LP.png" in note
+        assert "attached" in visual_prompt(select_visual_evidence(img_files), "images")
+        assert visual_prompt(empty, "images") == ""
+        assert visual_mode("agy", images) == "metadata_only" and visual_mode("codex", images) == "images"
+        assert visual_mode("codex", []) == "none"
     print("Critic gate regression checks passed.")
     return 0
 
