@@ -47,9 +47,9 @@ Rasterize only the dense data layer. Axes, ticks, labels, legends, annotations a
 Use the colorblind-safe palettes here (`nature_nv.mplstyle` cycle, `nv_palette` in R; Okabe-Ito based). Never encode a contrast with red versus green alone. Use a sequential palette for magnitudes and a diverging palette centred on zero for signed effects.
 
 ## Export Checks (before `final_handoff/`)
-1. Each figure is exported as a vector file (`.pdf`/`.svg`) and a `.png` at 300 DPI. Check the PNG resolution with `python3 -c "import sys; sys.path.insert(0,'scripts'); import visual_gate; print(visual_gate.png_dpi(__import__('pathlib').Path('<file>.png')))"`.
+1. Each figure is exported as a vector file (`.pdf`/`.svg`) and a `.png` at 300 DPI, at most 7.2 in (183 mm) wide. Check the PNG resolution with `python3 -c "import sys; sys.path.insert(0,'scripts'); import visual_gate; print(visual_gate.png_dpi(__import__('pathlib').Path('<file>.png')))"`.
 2. The PDF has embedded TrueType text (`pdf.fonttype: 42`). `pdffonts <file>.pdf` lists no Type 3 fonts.
 3. The physical width matches the chosen column width.
 4. Outliers, intervals, independent donor $n$ and the source table are all visible or cited.
-5. The figure is listed in `final_handoff/figures/figure_manifest.json` with hashes of its source tables, plotting script and outputs. Every value comes from run files.
+5. The figure is listed in `final_handoff/figures/figure_manifest.json` with hashes of its source tables, plotting script and outputs. Every value comes from run files. State the donors behind each panel from the model outputs (fitted donors per cell type), never the cohort size alone.
 6. Render every report PDF (`pdftoppm -png -r 100`) and look at the pages. Release still waits on the visual gate (`scripts/visual_gate.py`): `visual_inspection` stays `PENDING` until a receipt binds a `PASS` to those exact page hashes.

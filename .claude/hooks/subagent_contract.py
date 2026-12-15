@@ -7,10 +7,13 @@ the stage outputs below in its run (resolved as in subagent_telemetry). A failed
 the hook lets it stop and reports the gap instead of looping. BLOCKED / NEEDS_USER returns are not checked, and
 an unresolvable run is skipped with a note (never blocked).
 
-handoff-compiler: HANDOFF.json must state scientific_gate, render_status, visual_inspection and release_status,
-record agent_instructions_sha256, and ship final_handoff/figures/figure_manifest.json. A release claim
-(release_status APPROVED or visual_inspection PASS) must match the state scripts/visual_gate.py derives from the
-receipt and the rendered page hashes; a pending release stops with a note that it awaits visual sign-off.
+handoff-compiler: a migrated package (HANDOFF.json["package"], scripts/visual_gate.py) must ship every primary
+report its `reports` inventory declares (Multiome_Report.pdf, QC_Report.pdf, ...), state scientific_gate,
+render_status, visual_inspection and release_status, record agent_instructions_sha256 and ship
+final_handoff/figures/figure_manifest.json. Any release claim (release_status APPROVED, visual_inspection PASS or
+status APPROVED) must equal what visual_gate.evaluate() derives from the real file hashes; a pending release stops
+with a note. A legacy package without that record is checked for the report it declares (qc_report) and may not
+claim a release at all. visual_gate.verify, not this hook, is the authority on release.
 """
 from __future__ import annotations
 
@@ -92,21 +95,55 @@ def check_integration(run, problems):
         problems.append("missing or invalid 04_results/harmonization_manifest.json")
 
 
+CLAIM_VALUES = {"release_status": ("APPROVED",), "visual_inspection": ("PASS",), "status": ("APPROVED",)}
+
+
+def release_claims(handoff: dict) -> list[str]:
+    return [f"{k} {handoff.get(k)}" for k, values in CLAIM_VALUES.items() if handoff.get(k) in values]
+
+
+def check_report(run, rel, media, problems):
+    """A declared primary report must exist inside final_handoff/ and look like its media type."""
+    try:
+        path = visual_gate.safe_path(run, rel, under="final_handoff")
+    except ValueError as exc:
+        problems.append(f"primary report {rel!r}: {exc}")
+        return
+    if not path.is_file() or path.stat().st_size == 0:
+        problems.append(f"missing or empty primary report {rel}")
+    elif media == "pdf" and path.read_bytes()[:5] != b"%PDF-":
+        problems.append(f"primary report {rel} is not a PDF")
+
+
 def check_handoff(run, problems, notes):
     handoff = _json(run / "final_handoff/HANDOFF.json")
     if not isinstance(handoff, dict):
         problems.append("missing or invalid final_handoff/HANDOFF.json")
-    _nonempty(run, "final_handoff/trace.md", problems)
-    pdf = run / "final_handoff/QC_Report.pdf"
-    if not pdf.is_file() or pdf.read_bytes()[:5] != b"%PDF-":
-        problems.append("missing or invalid final_handoff/QC_Report.pdf")
-    if not isinstance(handoff, dict):
         return
+    claims = release_claims(handoff)
+    package = handoff.get("package")
+    if package is None:
+        # Legacy reporter (not yet migrated to the visual gate): check the report it declares, and refuse any
+        # release claim, because nothing binds a visual inspection to its pages.
+        check_report(run, f"final_handoff/{handoff.get('qc_report') or 'QC_Report.pdf'}", "pdf", problems)
+        if claims:
+            problems.append(f"HANDOFF.json claims {', '.join(claims)} but has no visual-gate package record (legacy "
+                            "reporter): it cannot be released until its reporter is migrated to scripts/visual_gate.py")
+        else:
+            notes.append("legacy package without a visual-gate record: release is not approved by the visual gate")
+        return
+    reports = package.get("reports") if isinstance(package, dict) else None
+    if not isinstance(reports, list) or not reports:
+        problems.append("HANDOFF.json package record has no reports inventory")
+    else:
+        for item in reports:
+            if isinstance(item, dict):
+                check_report(run, item.get("path"), item.get("media_type"), problems)
     missing = [f for f in RELEASE_FIELDS if not handoff.get(f)]
     if missing:
         problems.append(f"HANDOFF.json must state {', '.join(missing)} explicitly (visual_inspection starts PENDING)")
-    if not handoff.get("agent_instructions_sha256"):
-        problems.append("HANDOFF.json lacks agent_instructions_sha256 (hashes of the .claude/agents/*.md used)")
+    if not isinstance(package, dict) or not package.get("agent_instructions_sha256"):
+        problems.append("HANDOFF.json package lacks agent_instructions_sha256 (the frozen .claude/agents/*.md used)")
     manifest = _json(run / "final_handoff" / visual_gate.FIGURE_MANIFEST_REL)
     figures = manifest.get("figures") if isinstance(manifest, dict) else None
     if not isinstance(figures, list) or not figures:
@@ -115,19 +152,20 @@ def check_handoff(run, problems, notes):
         gaps = sorted({f for item in figures for f in FIGURE_FIELDS if not isinstance(item, dict) or f not in item})
         if gaps:
             problems.append(f"figure_manifest.json entries lack {', '.join(gaps)}")
-    claimed = handoff.get("release_status") == visual_gate.APPROVED or handoff.get("visual_inspection") == "PASS"
     try:
         state = visual_gate.evaluate(run)
-    except (ValueError, OSError, KeyError, TypeError) as exc:
-        if claimed:
-            problems.append(f"HANDOFF.json claims a visual release that cannot be verified: {exc}")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+        problems.append(f"the visual-gate package record cannot be evaluated: {exc}")
         return
-    if claimed and (state["release_status"] != handoff.get("release_status")
-                    or state["visual_inspection"] != handoff.get("visual_inspection")):
-        problems.append(f"HANDOFF.json claims release_status {handoff.get('release_status')} / visual_inspection "
-                        f"{handoff.get('visual_inspection')}, but the receipt and rendered pages give "
-                        f"{state['release_status']} / {state['visual_inspection']}; run scripts/visual_gate.py verify")
-    elif state["release_status"] not in (visual_gate.APPROVED, visual_gate.FIXTURE_ONLY):
+    if state["release_status"] in ("BLOCKED_PACKAGE_INVALID", "BLOCKED_ARTIFACT_CHANGED", "BLOCKED_RENDER_FAILED"):
+        problems.append(f"{state['release_status']}: " + "; ".join(state["visual_receipt"]["reasons"]))
+        return
+    wrong = [c for c in claims if state.get(c.split(" ", 1)[0]) != c.split(" ", 1)[1]]
+    if wrong:
+        problems.append(f"HANDOFF.json claims {', '.join(wrong)}, but the receipt and rendered pages give "
+                        f"release_status {state['release_status']} / visual_inspection {state['visual_inspection']}; "
+                        "run scripts/visual_gate.py verify")
+    elif state["release_status"] not in visual_gate.RELEASED:
         notes.append(f"release deferred: {state['release_status']} (receipt {state['visual_receipt']['status']}); "
                      "awaiting human or vision-critic sign-off on the rendered pages")
 

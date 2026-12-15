@@ -305,7 +305,7 @@ def main():
                                    ("pydeseq2", "numpy", "pandas", "matplotlib", "reportlab", "jsonschema")}}
     write_json(run / "04_results/runtime.json", version_record)
     write_proposal(run, version_record["model_warnings"])
-    for filename in ("run_airway.py", "extract_airway.R", "validate_design.py", "run_critic.py",
+    for filename in ("run_airway.py", "extract_airway.R", "validate_design.py", "run_critic.py", "visual_gate.py",
                      "airway_audit.py", "airway_report.py", "stage_preflight.py"):
         target = run / "04_results/scripts"
         target.mkdir(exist_ok=True)

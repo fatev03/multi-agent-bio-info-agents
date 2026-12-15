@@ -114,7 +114,10 @@ def load_tier_a_blockers(run_dir: Path, stage: str, report_paths: list[str]) -> 
     return blockers
 
 
-POLICY_FILES = {"CLAUDE.md": "CLAUDE.md", "learnings.md": ".claude/learnings.md"}  # bundle name -> repo path
+# bundle name -> repo path. The agent instructions in force are frozen with each review round, so packaging can
+# copy the reviewed versions instead of whatever the repository holds at handoff time.
+POLICY_FILES = {"CLAUDE.md": "CLAUDE.md", "learnings.md": ".claude/learnings.md",
+                **{f"agents/{p.name}": f".claude/agents/{p.name}" for p in sorted((ROOT / ".claude/agents").glob("*.md"))}}
 
 
 def policy_snapshot_dir(run_dir: Path, stage: str, round_num: int) -> Path:
@@ -267,7 +270,7 @@ def backfill_policy_snapshot(run_dir: Path, stage: str, project_root: Path,
             if match is None:
                 unmatched.append((round_num, name))
                 continue
-            snapshot.mkdir(parents=True, exist_ok=True)
+            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(match, snapshot / name)
             written.append(f"{(snapshot / name).relative_to(run_dir).as_posix()} <- {match}")
     for round_num, name in unmatched:
@@ -428,6 +431,7 @@ def build_frozen_bundle(
             continue
         live = project_root / repo_rel
         if live.is_file():
+            (policy_dir / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(live, policy_dir / name)
             include_file(policy_dir / name, name)
 
@@ -933,51 +937,79 @@ def run_single_reviewer(
     return result
 
 
-def gate_visual_receipt(name: str, res: dict, parsed: dict) -> dict:
-    """What this reviewer actually saw of the gate's plots, bound to the frozen image hashes.
+def gate_visual_receipt(name: str, res: dict, parsed, source_review: str | None = None,
+                        source_review_sha256: str | None = None) -> dict:
+    """What this reviewer actually saw of the gate's plots, bound to the frozen image hashes and its transcript.
 
     A text-only adapter (agy, mock) is recorded with can_satisfy_visual_inspection false and verdict
-    NOT_APPLICABLE_TEXT_ONLY, whatever it reported."""
-    reported = parsed.get("verdict")
-    verdict = "PASS" if reported == "PASS" and res["effective_status"] == "PASS" else (
-        "FAIL" if reported in {"BLOCK", "REVISE"} else "INVALID")
+    NOT_APPLICABLE_TEXT_ONLY, whatever it reported. A malformed verdict (list, dict, ...) is INVALID."""
+    reported = parsed.get("verdict") if isinstance(parsed, dict) else None
+    if not isinstance(reported, str):
+        verdict = "INVALID"
+    elif reported == "PASS" and res.get("effective_status") == "PASS":
+        verdict = "PASS"
+    elif reported in {"BLOCK", "REVISE"}:
+        verdict = "FAIL"
+    else:
+        verdict = "INVALID"
     images = res.get("images_sha256") or {}
-    item = visual_gate.inspection(name, res["adapter"], res["visual_mode"], images, verdict,
-                                  scope="gate_review_plots")
+    item = visual_gate.inspection(name, res.get("adapter", "unknown"), res.get("visual_mode", "none"), images,
+                                  verdict, scope="gate_review_plots", source_review=source_review,
+                                  source_review_sha256=source_review_sha256)
     item["offered_images_sha256"] = dict(sorted(images.items()))
+    if not isinstance(reported, str):
+        item["reported_verdict"] = repr(reported)[:80]
     return item
 
 
-VISUAL_REVIEW_SCHEMA = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["verdict", "pages"],
-    "properties": {
-        "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
-        "pages": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["page", "verdict", "issues"],
-            "properties": {"page": {"type": "string"}, "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
-                           "issues": {"type": "array", "items": {"type": "string"}}}}},
-    },
-}
+def visual_review_schema(prior_fail_ids: list[str]) -> dict:
+    """Strict schema for a page inspection. prior_failures must address every unresolved earlier FAIL."""
+    prior = {"type": "object", "additionalProperties": False, "required": ["inspection_id", "resolved", "note"],
+             "properties": {"inspection_id": {"type": "string"}, "resolved": {"type": "boolean"},
+                            "note": {"type": "string"}}}
+    if prior_fail_ids:
+        prior["properties"]["inspection_id"]["enum"] = list(prior_fail_ids)
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["verdict", "pages", "prior_failures"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+            "pages": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["page", "verdict", "issues"],
+                "properties": {"page": {"type": "string"}, "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+                               "issues": {"type": "array", "items": {"type": "string"}}}}},
+            "prior_failures": {"type": "array", "items": prior, "maxItems": len(prior_fail_ids),
+                               "minItems": len(prior_fail_ids)},
+        },
+    }
 
 
-def visual_review_prompt(pages: dict) -> str:
-    listing = "\n".join(f"- pages/{name} (sha256 {digest})" for name, digest in pages.items())
-    return (
+def visual_review_prompt(pages: dict, open_fails: list[dict]) -> str:
+    listing = "\n".join(f"- pages/{key} (sha256 {digest})" for key, digest in pages.items())
+    prompt = (
         "You are inspecting the rendered pages of a scientific report before release. The science was reviewed "
         "separately; judge only what a reader sees. You were given these page images:\n" + listing + "\n\n"
         "On every page check for clipped, overlapping or unreadable text; empty, missing or cut-off panels; axis "
         "labels or legends that are absent or illegible; plots that hide outliers or drop uncertainty intervals; "
         "missing independent donor n or source-table attribution; and rendering artifacts. Report each page by "
-        "its file name (for example page-1.png) with PASS or FAIL and the issues you saw. The overall verdict is "
-        "FAIL if any page fails. Output ONLY JSON matching the schema."
+        "its key exactly as listed without the pages/ prefix (for example report/page-1.png) with PASS or FAIL "
+        "and the issues you saw. The overall verdict is FAIL if any page fails.\n"
     )
+    if open_fails:
+        prompt += "\nEarlier inspectors reported these failures on these exact pages. For each, set resolved to " \
+                  "true only if you checked the pages and the problem is absent; the verdict may be PASS only if " \
+                  "every one is resolved:\n" + "\n".join(
+                      f"- {f['inspection_id']} ({f['inspector']}): {'; '.join(f['findings']) or 'no detail'}"
+                      for f in open_fails) + "\n"
+    else:
+        prompt += "\nThere are no earlier failures: return prior_failures as an empty list.\n"
+    return prompt + "Output ONLY JSON matching the schema."
 
 
-def parse_visual_review(raw: str, pages: dict) -> tuple[str, list[str], list[str]]:
-    """(verdict, findings, validation errors). Anything malformed or incomplete is INVALID, never PASS."""
+def parse_visual_review(raw: str, pages: dict, open_fails: list[dict]) -> tuple[str, list[str], list[str], list[str]]:
+    """(verdict, findings, resolves, validation errors). Anything malformed or incomplete is INVALID."""
     cleaned = raw.strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
@@ -985,67 +1017,83 @@ def parse_visual_review(raw: str, pages: dict) -> tuple[str, list[str], list[str
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError as exc:
-        return "INVALID", [], [f"Malformed JSON output: {exc}"]
-    errors = [e.message for e in Draft202012Validator(VISUAL_REVIEW_SCHEMA).iter_errors(parsed)]
+        return "INVALID", [], [], [f"Malformed JSON output: {exc}"]
+    fail_ids = [f["inspection_id"] for f in open_fails]
+    errors = [e.message for e in Draft202012Validator(visual_review_schema(fail_ids)).iter_errors(parsed)]
     if errors:
-        return "INVALID", [], errors
-    seen = [item["page"].rsplit("/", 1)[-1] for item in parsed["pages"]]
+        return "INVALID", [], [], errors
+    seen = [item["page"].removeprefix("pages/") for item in parsed["pages"]]
     if sorted(seen) != sorted(pages):
-        return "INVALID", [], [f"Reviewed pages {sorted(seen)} differ from the rendered pages {sorted(pages)}"]
+        return "INVALID", [], [], [f"Reviewed pages {sorted(seen)} differ from the rendered pages {sorted(pages)}"]
     findings = [f"{item['page']}: {issue}" for item in parsed["pages"] for issue in item["issues"]]
     page_fail = any(item["verdict"] == "FAIL" for item in parsed["pages"])
-    if page_fail and parsed["verdict"] != "FAIL":
-        return "INVALID", findings, ["A page failed but the overall verdict is PASS"]
-    return parsed["verdict"], findings, []
+    addressed = {p["inspection_id"]: p["resolved"] for p in parsed["prior_failures"]}
+    if sorted(addressed) != sorted(fail_ids):
+        return "INVALID", findings, [], ["prior_failures must address every unresolved earlier failure once"]
+    if parsed["verdict"] == "PASS" and (page_fail or not all(addressed.values())):
+        return "INVALID", findings, [], ["PASS with a failing page or an unresolved earlier failure"]
+    resolves = fail_ids if parsed["verdict"] == "PASS" else []
+    return parsed["verdict"], findings, resolves, []
 
 
 def run_visual_inspection(run_dir: Path, args) -> tuple[int, dict]:
-    """Inspect the rendered report pages and write 05_review/visual_inspection_receipt.json.
+    """Inspect every rendered page of every packaged report and append to the visual receipt.
 
-    Each page image is frozen and hashed before any adapter sees it. Vision adapters receive the images; text-only
-    adapters are not invoked and are recorded as unable to satisfy visual inspection. The release state is then
-    recomputed (scripts/visual_gate.py) and written to final_handoff/HANDOFF.json."""
-    handoff = visual_gate.read_json(run_dir / visual_gate.HANDOFF_REL)
-    if not isinstance(handoff, dict):
-        raise ValueError(f"Missing {visual_gate.HANDOFF_REL}: package the report first")
-    pages_rel, recorded, _ = visual_gate.rendered(handoff)
-    if not pages_rel or visual_gate.page_hashes(run_dir / pages_rel) != recorded or not recorded:
+    Pages are frozen and hashed before any adapter sees them. Vision adapters receive the images; text-only
+    adapters are not invoked and are recorded as unable to satisfy inspection. Every adapter's transcript is
+    saved once and bound by hash. Exit 0 only when the recomputed release_status is APPROVED or FIXTURE_ONLY;
+    3 when release remains blocked (including a vision PASS that cannot release, e.g. an unresolved FAIL)."""
+    run_dir = run_dir.resolve()
+    _, package = visual_gate.load_package(run_dir)
+    problems = visual_gate.package_errors(run_dir, package)
+    if problems:
+        raise ValueError(f"Package record is invalid: {problems}")
+    recorded = visual_gate.recorded_pages(package)
+    if visual_gate.current_pages(run_dir, package) != recorded:
         raise ValueError("Rendered pages differ from the packaged page hashes; re-package before inspecting")
-    review_dir = run_dir / "05_review"
+    receipt = visual_gate.read_json(run_dir / visual_gate.RECEIPT_REL)
+    prior = receipt["inspections"] if visual_gate.receipt_intact(receipt) and \
+        receipt.get("package_generation_id") == package["package_generation_id"] else []
+    open_fails = visual_gate.unresolved_failures(prior, recorded)[1]
     inspections = []
     with tempfile.TemporaryDirectory(prefix="critic_visual_") as tmp:
         snapshot = Path(tmp)
-        (snapshot / "pages").mkdir()
-        for name in recorded:
-            shutil.copyfile(run_dir / pages_rel / name, snapshot / "pages" / name)
-        frozen = visual_gate.page_hashes(snapshot / "pages")
+        for report in package["reports"]:
+            src = visual_gate.safe_path(run_dir, report["rendered_pages"]["dir"], under="05_review")
+            (snapshot / "pages" / report["report_id"]).mkdir(parents=True)
+            for name in report["rendered_pages"]["sha256"]:
+                shutil.copyfile(src / name, snapshot / "pages" / report["report_id"] / name)
+        frozen = {f"{r['report_id']}/{n}": sha256_file(snapshot / "pages" / r["report_id"] / n)
+                  for r in package["reports"] for n in r["rendered_pages"]["sha256"]}
         if frozen != recorded:
             raise ValueError("Page copies changed while freezing")
-        images = [snapshot / "pages" / name for name in frozen]
+        images = [snapshot / "pages" / key for key in frozen]
         schema_path = snapshot / "visual_review.schema.json"
-        schema_path.write_text(json.dumps(VISUAL_REVIEW_SCHEMA))
-        prompt = visual_review_prompt(frozen)
+        schema_path.write_text(json.dumps(visual_review_schema([f["inspection_id"] for f in open_fails])))
+        prompt = visual_review_prompt(frozen, open_fails)
         for name, adapter, model, effort in (("gemini", args.gemini_adapter, args.gemini_model, args.gemini_effort),
                                              ("codex", args.codex_adapter, args.codex_model, args.codex_effort)):
             mode = visual_mode(adapter, images)
-            raw_file = review_dir / f"raw_visual_{name}.json"
             if mode != "images":
-                raw_file.write_text(f"/* {adapter} is text-only: not invoked for visual inspection */\n")
+                saved = visual_gate.save_review(run_dir, name, f"/* {adapter} is text-only: not invoked for visual "
+                                                               "inspection; page images were not shown */\n")
                 inspections.append(visual_gate.inspection(
                     name, adapter, mode, {}, "INVALID", ["text-only adapter: page images were not shown"],
-                    model=model, raw_file=raw_file.relative_to(run_dir).as_posix()))
+                    model=model, **saved))
                 continue
             rc, raw, stderr = invoke_adapter(name, adapter, model, effort, prompt, snapshot, schema_path,
                                              args.reviewer_timeout, images=images)
-            raw_file.write_text(raw or f"/* ERROR rc={rc} {stderr[:400]} */\n", encoding="utf-8")
-            verdict, findings, errors = ("INVALID", [], [f"Process exited with rc={rc}: {stderr[:200]}"]) \
-                if rc != 0 else parse_visual_review(raw, frozen)
+            saved = visual_gate.save_review(run_dir, name, raw or f"/* ERROR rc={rc} {stderr[:400]} */\n")
+            if rc != 0:
+                verdict, findings, resolves, errors = "INVALID", [], [], [f"Process exited with rc={rc}: {stderr[:200]}"]
+            else:
+                verdict, findings, resolves, errors = parse_visual_review(raw, frozen, open_fails)
             inspections.append(visual_gate.inspection(
-                name, adapter, mode, frozen, verdict, findings, model=model, effort=effort,
-                validation_errors=errors, raw_file=raw_file.relative_to(run_dir).as_posix()))
+                name, adapter, mode, frozen, verdict, findings, resolves=resolves, model=model, effort=effort,
+                validation_errors=errors, **saved))
     visual_gate.add_inspections(run_dir, inspections)
     state = visual_gate.apply(run_dir)
-    return (0 if state["visual_inspection"] == visual_gate.PASS else 1), state
+    return (0 if state["release_status"] in visual_gate.RELEASED else 3), state
 
 
 def run_refutation_pass(
@@ -1220,7 +1268,8 @@ def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
             "effort": res["effort"],
             "visual_mode": res["visual_mode"],
             "images_attached": res["images_attached"],
-            "visual_receipt": gate_visual_receipt(name, res, parsed),
+            "visual_receipt": gate_visual_receipt(name, res, parsed, raw_out.relative_to(run_dir).as_posix(),
+                                                  sha256_file(raw_out)),
             "returncode": res["returncode"],
             "reported_verdict": parsed.get("verdict", "INVALID"),
             "effective_status": res["effective_status"],
@@ -1606,41 +1655,77 @@ def run_self_test(schema_path: Path) -> int:
         assert visual_mode("agy", images) == "metadata_only" and visual_mode("codex", images) == "images"
         assert visual_mode("codex", []) == "none"
 
-        # Gate records carry a per-adapter visual receipt; text-only reviewers can never satisfy inspection.
+        # Gate records carry a per-adapter visual receipt bound to the saved transcript; text-only reviewers can
+        # never satisfy inspection.
         for item in record["reviewers"].values():
             receipt = item["visual_receipt"]
             assert receipt["can_satisfy_visual_inspection"] is False and receipt["images_sha256"] == {}
             assert receipt["verdict"] == visual_gate.TEXT_ONLY and receipt["reported_verdict"] == "PASS"
+            assert receipt["source_review"] == item["raw_file"]
+            assert receipt["source_review_sha256"] == sha256_file(run / item["raw_file"])
         shown = {"adapter": "codex", "visual_mode": "images", "effective_status": "PASS",
                  "images_sha256": {"run/04_results/plots/volcano_LP.png": hashlib.sha256(png).hexdigest()}}
         receipt = gate_visual_receipt("codex", shown, {"verdict": "PASS"})
         assert receipt["can_satisfy_visual_inspection"] and receipt["images_sha256"] == shown["images_sha256"]
+        # Malformed verdicts are a deterministic INVALID record, never a TypeError.
+        for odd in (["PASS"], {"verdict": "PASS"}, None, 7):
+            receipt = gate_visual_receipt("codex", shown, {"verdict": odd})
+            assert receipt["verdict"] == "INVALID" and receipt["resolves"] == [], (odd, receipt)
+        assert gate_visual_receipt("codex", shown, ["not", "a", "dict"])["verdict"] == "INVALID"
 
-        # Rendered-page inspection (--visual-pages) writes a receipt bound to the exact page hashes.
-        pkg = root / "packaged"
-        (pkg / "05_review/pages").mkdir(parents=True)
-        (pkg / "final_handoff").mkdir()
-        for i in (1, 2):
-            (pkg / f"05_review/pages/page-{i}.png").write_bytes(png + bytes([i]))
-        pages = visual_gate.page_hashes(pkg / "05_review/pages")
-        (pkg / "final_handoff/HANDOFF.json").write_text(json.dumps({
-            "scientific_gate": "PASS", "render_status": "COMPLETE", "fixture": False,
-            "rendered_pages": {"dir": "05_review/pages", "sha256": pages}, "artifact_sha256": {}}))
+        # Each review round freezes the agent instructions in force, alongside CLAUDE.md.
+        frozen_run, _ = make_case("frozen_agents")
+        bundle = build_frozen_bundle(ROOT, frozen_run, "stage2", 1, root / "frozen_agents_snapshot")
+        names = {item["path"] for item in bundle["files"]}
+        agents = {f"agents/{p.name}" for p in (ROOT / ".claude/agents").glob("*.md")}
+        assert agents and agents | {"CLAUDE.md"} <= names, agents - names
+        frozen = frozen_run / "05_review/policy_snapshot/stage2_r1/agents/handoff-compiler.md"
+        assert sha256_file(frozen) == next(i["sha256"] for i in bundle["files"]
+                                           if i["path"] == "agents/handoff-compiler.md")
+
+        # Rendered-page inspection (--visual-pages): append-only receipt bound to the exact page hashes.
+        pkg = root / "runs" / "2026-12-15_PKG"
+        visual_gate.make_demo_package(pkg)
+        pages = visual_gate.recorded_pages(visual_gate.load_package(pkg)[1])
         text_only = argparse.Namespace(gemini_adapter="agy", gemini_model="m", gemini_effort="high",
                                        codex_adapter="mock", codex_model="m", codex_effort="high", reviewer_timeout=30)
         rc_, state = run_visual_inspection(pkg, text_only)
-        assert rc_ == 1 and state["release_status"] == visual_gate.BLOCKED, state
+        assert rc_ == 3 and state["release_status"] == visual_gate.BLOCKED, state
         saved = json.loads((pkg / visual_gate.RECEIPT_REL).read_text())
         assert not any(item["can_satisfy_visual_inspection"] for item in saved["inspections"])
+        assert all((pkg / item["source_review"]).is_file() for item in saved["inspections"])
+
+        def reply(verdict="PASS", prior=(), keys=pages):
+            return json.dumps({"verdict": verdict, "prior_failures": list(prior),
+                               "pages": [{"page": k, "verdict": verdict, "issues": [] if verdict == "PASS" else
+                                          ["legend clipped"]} for k in keys]})
         vision = argparse.Namespace(**{**vars(text_only), "codex_adapter": "codex"})
-        good = json.dumps({"verdict": "PASS", "pages": [{"page": n, "verdict": "PASS", "issues": []} for n in pages]})
-        for reply, expect in ((good.replace('"page-2.png"', '"page-9.png"'), visual_gate.BLOCKED),
-                              ("looks fine", visual_gate.BLOCKED), (good, visual_gate.APPROVED)):
-            with patch(f"{__name__}.invoke_adapter", return_value=(0, reply, "")) as call:
+        both = argparse.Namespace(**{**vars(vision), "gemini_adapter": "gemini-cli"})
+        for answer, expect in ((reply(keys=[k.replace("page-2", "page-9") for k in pages]), visual_gate.BLOCKED),
+                               ("looks fine", visual_gate.BLOCKED)):
+            with patch(f"{__name__}.invoke_adapter", return_value=(0, answer, "")) as call:
                 rc_, state = run_visual_inspection(pkg, vision)
             assert call.call_args.kwargs["images"], "vision adapter was not shown the pages"
-            assert state["release_status"] == expect, (reply, state)
-        (pkg / "05_review/pages/page-1.png").write_bytes(png + b"\x09")
+            assert rc_ == 3 and state["release_status"] == expect, (answer, state)
+        # Gemini (vision) fails, Codex passes in the same round: the FAIL blocks.
+        with patch(f"{__name__}.invoke_adapter", side_effect=[(0, reply("FAIL"), ""), (0, reply(), "")]):
+            rc_, state = run_visual_inspection(pkg, both)
+        assert rc_ == 3 and state["visual_inspection"] == visual_gate.FAIL, state
+        fail_id = next(e for e in json.loads((pkg / visual_gate.RECEIPT_REL).read_text())["inspections"]
+                       if e["verdict"] == "FAIL")["inspection_id"]
+        # Text-only reruns never clear it; a vision PASS that ignores it is INVALID; one that resolves it releases.
+        assert run_visual_inspection(pkg, text_only)[1]["visual_inspection"] == visual_gate.FAIL
+        with patch(f"{__name__}.invoke_adapter", return_value=(0, reply(), "")):
+            rc_, state = run_visual_inspection(pkg, vision)
+        assert rc_ == 3 and state["visual_inspection"] == visual_gate.FAIL, state
+        resolved = reply(prior=[{"inspection_id": fail_id, "resolved": True, "note": "legend fits on recheck"}])
+        with patch(f"{__name__}.invoke_adapter", return_value=(0, resolved, "")):
+            rc_, state = run_visual_inspection(pkg, vision)
+        assert rc_ == 0 and state["release_status"] == visual_gate.APPROVED, state
+        history = json.loads((pkg / visual_gate.RECEIPT_REL).read_text())["inspections"]
+        assert [e["seq"] for e in history] == list(range(1, len(history) + 1)) and len(history) == 14
+        page = pkg / "05_review/report_pages/page-1.png"
+        page.write_bytes(page.read_bytes() + b"\x09")
         assert visual_gate.apply(pkg)["release_status"] == visual_gate.BLOCKED
     print("Critic gate regression checks passed.")
     return 0

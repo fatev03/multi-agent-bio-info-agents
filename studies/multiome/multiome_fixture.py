@@ -161,7 +161,7 @@ def review(run):
     handoff(run, True)
     manifest = load(package / "HANDOFF.json")
     require(manifest["status"] == "FIXTURE_ONLY" and manifest["gate_a"] == "TEST_PASS"
-            and all(sha256(package / p) == s for p, s in manifest["artifact_sha256"].items())
+            and all(sha256(package / p) == s for p, s in manifest["package"]["artifact_sha256"].items())
             and (package / "Multiome_Report.pdf").read_bytes().startswith(b"%PDF-")
             and "<svg" in (run / REV / "multiome_schematic.html").read_text(), "Invalid package")
     # Scientific approval never implies visual release: the mock reviewers are text-only and cannot inspect pages.
@@ -170,7 +170,9 @@ def review(run):
     require(manifest["release_status"] == visual_gate.BLOCKED and manifest["visual_inspection"] == "PENDING"
             and manifest["render_status"] == "COMPLETE" and manifest["scientific_gate"] == "TEST_PASS"
             and visual_gate.evaluate(run)["release_status"] == visual_gate.BLOCKED
-            and figures and all(f["synthetic"] is True and f["export_dpi"] == 300 for f in figures),
+            and figures and all(f["synthetic"] is True and f["export_dpi"] == 300 and f["width_in"] <= 7.2
+                                and f["n_independent_donors"] <= f["n_independent_donors_cohort"] for f in figures)
+            and "chromatin_qc" in {f["figure_id"] for f in figures},
             "Visual release gate")
 
 

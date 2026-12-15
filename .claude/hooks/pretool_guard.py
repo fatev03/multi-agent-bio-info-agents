@@ -8,8 +8,10 @@ Decisions are deterministic and depend only on agent_type and the resolved targe
 - inside runs/<run>/ each role may write only its documented scope (.claude/agents/<role>.md), and no role
   may write validator- or reviewer-owned files (gate files, review records, frozen upstream copies);
 - targets are resolved with realpath, so '..' segments and symlinks cannot reach a forbidden folder;
-- no subagent may write a visual PASS or a release APPROVED into final_handoff/: only scripts/visual_gate.py
-  verify sets them, from a receipt bound to the rendered page hashes;
+- no subagent may write a visual PASS or a release APPROVED into final_handoff/ (for HANDOFF.json also the
+  legacy "status": "APPROVED", checked on the parsed JSON too): only scripts/visual_gate.py verify sets them,
+  from a receipt bound to the rendered page hashes. This hook is a tripwire, not the authority:
+  visual_gate.verify re-derives release from the files and ignores whatever HANDOFF.json says;
 - Bash: subagents may not attest a visual inspection (visual_gate.py attest) or start the page inspection
   (run_critic.py --visual-pages); those belong to a human and the orchestrator;
 - an unparseable payload is denied (fail closed).
@@ -17,6 +19,7 @@ Other writes through Bash are outside this hook's reach; Tier A gates still hash
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -33,8 +36,11 @@ PROTECTED = ("01_download/design_gate.json", "02_qc_and_prep/threshold_gate.json
              "05_review/critic_gate_*", "05_review/raw_*", "05_review/evidence_manifest_*", "05_review/tier_a_block_*",
              "05_review/release_decision.json", "05_review/reviewer_substitution.json", "05_review/policy_snapshot/*",
              "05_review/visual_inspection_receipt*", "upstream/*", "agent_events.jsonl")
-# Release fields only scripts/visual_gate.py may set to their passing values.
+# Release fields only scripts/visual_gate.py may set to their passing values. HANDOFF.json also carries the legacy
+# top-level "status"; claims tables elsewhere in final_handoff/ may legitimately say "status": "APPROVED".
 RELEASE_CLAIM = re.compile(r'"release_status"\s*:\s*"APPROVED"|"visual_inspection"\s*:\s*"PASS"')
+HANDOFF_CLAIM = re.compile(RELEASE_CLAIM.pattern + r'|"status"\s*:\s*"APPROVED"')
+CLAIM_VALUES = {"release_status": "APPROVED", "visual_inspection": "PASS", "status": "APPROVED"}
 VISUAL_SIGNOFF = re.compile(r"visual_gate\.py\b[^;&|]*\battest\b|run_critic\.py\b[^;&|]*--visual-pages\b")
 ROLE_SCOPE = {
     "gatekeeper-scout": ("01_download/*", "execution_plan.json"),
@@ -57,6 +63,27 @@ def written_text(tool_input: dict) -> str:
     parts = [tool_input.get("content"), tool_input.get("new_string"), tool_input.get("new_source")]
     parts += [e.get("new_string") for e in tool_input.get("edits") or [] if isinstance(e, dict)]
     return "\n".join(p for p in parts if isinstance(p, str))
+
+
+def json_claims(obj) -> bool:
+    """True when parsed JSON sets a release field to its passing value anywhere (catches escaped spellings)."""
+    if isinstance(obj, dict):
+        return any(CLAIM_VALUES.get(k) == v for k, v in obj.items() if isinstance(v, str)) or \
+            any(json_claims(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(json_claims(v) for v in obj)
+    return False
+
+
+def claims_release(inner: str, text: str) -> bool:
+    if inner == "final_handoff/HANDOFF.json":
+        if HANDOFF_CLAIM.search(text):
+            return True
+        try:
+            return json_claims(json.loads(text))
+        except ValueError:
+            return False                               # an Edit fragment: the pattern above is the check
+    return bool(RELEASE_CLAIM.search(text))
 
 
 def decide(payload: dict | None) -> str | None:
@@ -90,7 +117,7 @@ def decide(payload: dict | None) -> str | None:
     run_name, inner = parts[1], "/".join(parts[2:])
     if any(fnmatch(inner, pat) for pat in PROTECTED):
         return f"{agent} may not write {inner}: it is produced by a validator, reviewer or the orchestrator"
-    if inner.startswith("final_handoff/") and RELEASE_CLAIM.search(written_text(tool_input)):
+    if inner.startswith("final_handoff/") and claims_release(inner, written_text(tool_input)):
         return (f"{agent} may not write a visual PASS or release APPROVED into {inner}: run "
                 "scripts/visual_gate.py verify, which sets them only from a receipt bound to the rendered pages")
     if agent == "gatekeeper-scout" and run_name.startswith("_"):

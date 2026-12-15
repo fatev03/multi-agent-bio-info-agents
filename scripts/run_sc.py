@@ -302,7 +302,7 @@ def model(run):
     scripts = out / "scripts"
     scripts.mkdir(exist_ok=True)
     for name in ("run_sc.py", "sc_report.py", "validate_design.py", "stage_preflight.py", "agent_events.py",
-                 "run_critic.py"):
+                 "run_critic.py", "visual_gate.py"):
         shutil.copy2(ROOT / "scripts" / name, scripts)
     for name in ("sc_qc.py", "model.R"):
         shutil.copy2(STUDY / name, scripts)

@@ -146,6 +146,13 @@ def test_guard(h: Harness) -> None:
     assert not guard(h, "handoff-compiler", r / "final_handoff/figures/figure_manifest.json",
                      content='{"figures": [{"visual_inspection": "PASS"}]}')
     assert not guard(h, "handoff-compiler", handoff, tool="Edit", content='"visual_inspection": "PASS"')
+    # Legacy top-level status, and escaped spellings caught by parsing HANDOFF.json.
+    assert not guard(h, "handoff-compiler", handoff, content='{"status": "APPROVED"}')
+    assert not guard(h, "handoff-compiler", handoff, content='{"status": "\\u0041PPROVED"}')
+    assert not guard(h, "handoff-compiler", handoff, content='{"x": {"release_status": "APPROV\\u0045D"}}')
+    assert guard(h, "handoff-compiler", handoff, content='{"status": "BLOCKED_PENDING_VISUAL_REVIEW"}')
+    assert guard(h, "handoff-compiler", r / "final_handoff/cleaned_tables/claims.json",
+                 content='[{"claim_id": "C1", "status": "APPROVED"}]')
     # Visual sign-off belongs to a human (attest) and the orchestrator (--visual-pages), never a subagent.
     for cmd in (f"python3 scripts/visual_gate.py attest --run-dir {r} --inspector me --verdict PASS",
                 f"python3 scripts/run_critic.py --run-dir {r} --visual-pages --codex-adapter codex"):
@@ -241,46 +248,110 @@ def test_contract(h: Harness) -> None:
 
 
 def test_handoff_release(h: Harness, done: str) -> None:
-    """A packaged handoff may stop while release waits for visual sign-off, but never claim an unverified release."""
-    out, pages = h.run / "final_handoff", h.run / "05_review/report_pages"
-    (out / "figures").mkdir(parents=True, exist_ok=True)
-    pages.mkdir(parents=True, exist_ok=True)
-    (out / "trace.md").write_text("# trace\n")
+    """Legacy packages cannot claim release; a migrated package (real hashes, real visual_gate.evaluate) may stop
+    while release waits for visual sign-off, but never claim an unverified release. Report names come from the
+    package inventory, so Multiome_Report.pdf (no QC_Report.pdf, no trace.md) is accepted."""
+    out = h.run / "final_handoff"
+    out.mkdir(exist_ok=True)
+    # Legacy reporter: no package record. Its declared report is checked; a release claim is refused cleanly.
     (out / "QC_Report.pdf").write_bytes(b"%PDF-1.4\n")
-    for i in (1, 2):
-        (pages / f"page-{i}.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([i]) * 32)
-    figure = {"figure_id": "volcano", "source_table": ["04_results/de.csv"], "source_sha256": {"04_results/de.csv": "0"},
-              "plot_script_sha256": "0", "output_sha256": {"figures/volcano.png": "0"}, "biological_unit": "donor",
-              "n_independent_donors": 6, "uncertainty": "95% CI", "synthetic": True, "export_dpi": 300,
-              "visual_inspection": "PENDING"}
-    (out / "figures/figure_manifest.json").write_text(json.dumps({"figures": [figure]}))
-    handoff = {"scientific_gate": "PASS", "render_status": "COMPLETE", "visual_inspection": "PENDING",
-               "release_status": visual_gate.BLOCKED, "fixture": False,
-               "agent_instructions_sha256": {".claude/agents/handoff-compiler.md": "0" * 64},
-               "rendered_pages": {"dir": "05_review/report_pages", "sha256": visual_gate.page_hashes(pages),
-                                  "report": "final_handoff/QC_Report.pdf"},
-               "artifact_sha256": {"QC_Report.pdf": visual_gate.sha256_file(out / "QC_Report.pdf"),
-                                   "figures/figure_manifest.json":
-                                       visual_gate.sha256_file(out / "figures/figure_manifest.json")}}
-    (out / "HANDOFF.json").write_text(json.dumps(handoff))
+    legacy = {"status": "LIVE_REVIEWED_ANALYSIS", "qc_report": "QC_Report.pdf"}
+    (out / "HANDOFF.json").write_text(json.dumps(legacy))
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and "legacy package" in out_msg["systemMessage"], out_msg
+    for claim in ({"status": "APPROVED"}, {"release_status": "APPROVED"}, {"visual_inspection": "PASS"}):
+        (out / "HANDOFF.json").write_text(json.dumps(dict(legacy, **claim)))
+        blocked, out_msg = stop(h, "handoff-compiler", done)
+        assert blocked and "legacy reporter" in out_msg["reason"], (claim, out_msg)
+    (out / "HANDOFF.json").write_text(json.dumps(dict(legacy, qc_report="Missing.pdf")))
+    assert stop(h, "handoff-compiler", done)[0]
+    shutil.rmtree(out)
+    # Migrated package with real hashes, named like the Multiome reporter.
+    visual_gate.make_demo_package(h.run, reports=(("Multiome_Report", "pdf", 2),))
+    path = out / "HANDOFF.json"
+    handoff = json.loads(path.read_text())
+    figure = {"figure_id": "volcano", "source_table": ["04_results/de.csv"], "source_sha256": {}, "plot_script_sha256":
+              "a" * 64, "output_sha256": {}, "biological_unit": "donor", "n_independent_donors": 6,
+              "uncertainty": "95% CI", "synthetic": True, "export_dpi": 300, "visual_inspection": "PENDING"}
+    assert not (out / "QC_Report.pdf").exists() and not (out / "trace.md").exists()
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "figure_manifest.json entries lack" in out_msg["reason"], out_msg   # demo manifest is bare
+    (out / visual_gate.FIGURE_MANIFEST_REL).write_text(json.dumps({"figures": [figure]}))  # edited after packaging
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "BLOCKED_ARTIFACT_CHANGED" in out_msg["reason"], out_msg
+    shutil.rmtree(out)
+    shutil.rmtree(h.run / "05_review")
+    demo_with_manifest(h.run, figure)
+    handoff = json.loads(path.read_text())
     blocked, out_msg = stop(h, "handoff-compiler", done)
     assert not blocked and "release deferred: BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["systemMessage"], out_msg
-    for field in ("visual_inspection", "agent_instructions_sha256"):
-        (out / "HANDOFF.json").write_text(json.dumps({k: v for k, v in handoff.items() if k != field}))
+    for field in ("visual_inspection", "release_status"):
+        path.write_text(json.dumps({k: v for k, v in handoff.items() if k != field}))
         blocked, out_msg = stop(h, "handoff-compiler", done)
         assert blocked and field in out_msg["reason"], (field, out_msg)
-    (out / "HANDOFF.json").write_text(json.dumps(dict(handoff, release_status="APPROVED", visual_inspection="PASS")))
-    blocked, out_msg = stop(h, "handoff-compiler", done)
-    assert blocked and "visual_gate.py verify" in out_msg["reason"], out_msg
-    (out / "HANDOFF.json").write_text(json.dumps(handoff))
-    current = visual_gate.page_hashes(pages)
-    visual_gate.add_inspections(h.run, [visual_gate.inspection("codex", "codex", "images", current, "PASS")])
+    record = handoff["package"]
+    for broken in ({"agent_instructions_sha256": {}}, {"reports": []}):
+        path.write_text(json.dumps(dict(handoff, package=dict(record, **broken))))
+        assert stop(h, "handoff-compiler", done)[0], broken
+    path.write_text(json.dumps(dict(handoff, package=dict(record, reports=[dict(
+        record["reports"][0], path="final_handoff/../../../etc/passwd")]))))
+    assert stop(h, "handoff-compiler", done)[0]
+    for claim in ({"release_status": "APPROVED", "visual_inspection": "PASS"}, {"status": "APPROVED"}):
+        path.write_text(json.dumps(dict(handoff, **claim)))
+        blocked, out_msg = stop(h, "handoff-compiler", done)
+        assert blocked and "visual_gate.py verify" in out_msg["reason"], (claim, out_msg)
+    path.write_text(json.dumps(handoff))
+    pages = visual_gate.recorded_pages(record)
+    review = visual_gate.save_review(h.run, "codex", "{}")
+    visual_gate.add_inspections(h.run, [visual_gate.inspection("codex", "codex", "images", pages, "PASS", **review)])
     assert visual_gate.apply(h.run)["release_status"] == visual_gate.APPROVED
     blocked, out_msg = stop(h, "handoff-compiler", done)
     assert not blocked and out_msg is None, out_msg
-    (pages / "page-2.png").write_bytes((pages / "page-2.png").read_bytes() + b"\0")      # one byte after sign-off
+    page = h.run / "05_review/Multiome_Report_pages/page-2.png"
+    page.write_bytes(page.read_bytes() + b"\0")                                   # one byte after sign-off
     blocked, out_msg = stop(h, "handoff-compiler", done)
     assert blocked and "BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["reason"], out_msg
+
+
+def demo_with_manifest(run: Path, figure: dict) -> None:
+    """make_demo_package, but with a complete figure manifest hashed into the package (as a reporter writes it)."""
+    original = visual_gate.build_package
+
+    def build(run_, folder, **kw):
+        (folder / visual_gate.FIGURE_MANIFEST_REL).write_text(json.dumps({"figures": [figure]}))
+        return original(run_, folder, **kw)
+    visual_gate.build_package = build
+    try:
+        visual_gate.make_demo_package(run, reports=(("Multiome_Report", "pdf", 2),))
+    finally:
+        visual_gate.build_package = original
+
+
+def test_agent_inventory() -> None:
+    """Every .claude/agents/*.md is registered in the hook role tables, telemetry routes and CLAUDE.md."""
+    sys.path.insert(0, str(HOOKS))
+    import _common
+    import agent_events
+    import pretool_guard
+    import subagent_telemetry
+    claude_md = (ROOT / "CLAUDE.md").read_text()
+    agents = sorted((ROOT / ".claude/agents").glob("*.md"))
+    assert agents
+    for path in agents:
+        text = path.read_text()
+        assert text.startswith("---\n"), path.name
+        front = dict(line.split(":", 1) for line in text.split("---\n")[1].splitlines() if ":" in line)
+        name = front.get("name", "").strip()
+        assert name == path.stem, (path.name, name)
+        assert front.get("model", "").strip() and front.get("description", "").strip(), path.name
+        assert name in _common.PIPELINE_ROLES, f"{name} missing from _common.PIPELINE_ROLES"
+        assert name in agent_events.ROLE_STAGE or name in subagent_telemetry.ROLE_ALIAS, \
+            f"{name} has no telemetry route"
+        assert name in pretool_guard.ROLE_SCOPE or name == "stats-specialist", f"{name} has no write scope"
+        assert f"`{name}`" in claude_md, f"{name} is not named in CLAUDE.md"
+    names = {p.stem for p in agents}
+    assert set(_common.PIPELINE_ROLES) <= names, set(_common.PIPELINE_ROLES) - names
+    assert set(_common.MODALITY_ANALYSTS) <= names
 
 
 def test_sanitizer(h: Harness) -> None:
@@ -340,8 +411,24 @@ def test_settings() -> None:
     assert {"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"} <= tools, matchers
 
 
+def test_arcade_release() -> None:
+    """The arcade marks a handoff complete only once it is released (legacy completed statuses excepted)."""
+    import agent_arcade
+    cases = {"done": [{"status": "LIVE_REVIEWED_ANALYSIS"}, {"status": "APPROVED", "release_status": "APPROVED"}],
+             "active": [{"status": visual_gate.BLOCKED, "release_status": visual_gate.BLOCKED}],
+             "blocked": [{"status": s, "release_status": s} for s in ("BLOCKED_ARTIFACT_CHANGED",
+                         "BLOCKED_RENDER_FAILED", "BLOCKED_PACKAGE_INVALID", "BLOCKED_SCIENTIFIC_GATE")]
+             + [{"status": "BLOCKED_PENDING_VISUAL_REVIEW"}],
+             "test": [{"status": "FIXTURE_ONLY", "release_status": visual_gate.BLOCKED, "fixture": True}]}
+    for want, handoffs in cases.items():
+        for handoff in handoffs:
+            assert agent_arcade.handoff_state(handoff) == want, (handoff, want)
+
+
 def self_test() -> int:
     test_settings()
+    test_agent_inventory()
+    test_arcade_release()
     with tempfile.TemporaryDirectory(prefix="hooks_selftest_") as tmp:
         h = Harness(Path(tmp).resolve())
         for test in (test_guard, test_telemetry, test_contract, test_sanitizer):

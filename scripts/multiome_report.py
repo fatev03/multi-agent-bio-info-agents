@@ -25,35 +25,49 @@ INK, TEAL, ORANGE = "#153047", "#087970", "#bb501c"
 EXPORT_DPI = 300
 PAGES_REL = "05_review/multiome_pages"
 REPORT = "Multiome_Report.pdf"
-# Publication figures and their provenance. Units and uncertainty describe what chart() draws; source tables are
-# hashed from the run at packaging time.
+MAX_WIDTH_IN = 7.2          # double-column maximum (templates/viz_theme/README.md)
+QC_METRICS = (("fragments_in_peaks", "Fragments in peaks"), ("tss_enrichment", "TSS enrichment"), ("frip", "FRiP"),
+              ("nucleosome_signal", "Nucleosome signal"), ("blacklist_fraction", "Blacklist fraction"))
+# Publication figures. Units and uncertainty describe what the drawing code shows; source tables, the plotting
+# script and the outputs are hashed from the run at packaging time, and donor counts come from model outputs.
 FIGURES = {
+    "chromatin_qc": {
+        "modalities": ("scatac", "multiome"),
+        "sources": ("02_qc_and_prep/cell_qc.csv", "02_qc_and_prep/donor_qc.csv"),
+        "uncertainty": "None drawn. Panels A-E are histograms of per-cell values before filtering; panel F shows "
+                       "cell counts per donor.",
+    },
     "accessibility": {
-        "paired_only": False,
+        "modalities": ("scatac", "multiome"),
         "sources": ("04_results/lsi_depth.csv", "04_results/differential_accessibility.csv"),
-        "biological_unit": "Panel A: LSI component of the cell-level embedding. Panel B: peak, estimated from "
-                           "donor pseudobulk sums within each cell type.",
         "uncertainty": "None drawn. Panel A shows point correlations with depth; panel B compares point log2 fold "
                        "changes from edgeR and voom. BH adjusted P values are in differential_accessibility.csv.",
     },
     "paired": {
-        "paired_only": True,
+        "modalities": ("multiome",),
         "sources": ("04_results/wnn_weights.csv", "04_results/cis_peak_gene_links.csv"),
-        "biological_unit": "Panel A: cell (WNN RNA modality weight). Panel B: cis peak-gene pair, Spearman "
-                           "correlation across donors within a cell type.",
         "uncertainty": "None drawn. Histograms of point values; dashed lines mark the 0.05 and 0.95 weight "
                        "thresholds.",
     },
 }
 
 
-def plots(q, cells, donors):
+def save_figure(fig, paths):
+    for path in paths:
+        if path.suffix == ".pdf":
+            fig.savefig(path, dpi=EXPORT_DPI, metadata={"CreationDate": None, "ModDate": None})
+        else:
+            fig.savefig(path, dpi=EXPORT_DPI)
+    plt.close(fig)
+    return paths
+
+
+def qc_chart(cells, donors, paths):
+    """Per-cell QC distributions before filtering and cell balance by donor (300 DPI, 7.2 in wide)."""
     with plt.rc_context({"axes.spines.top": False, "axes.spines.right": False,
                          "axes.titlelocation": "left", "text.color": INK}):
-        fig, axes = plt.subplots(3, 2, figsize=(10, 9), layout="constrained")
-        for ax, key, label in zip(axes.flat,
-                ["fragments_in_peaks", "tss_enrichment", "frip", "nucleosome_signal", "blacklist_fraction"],
-                ["Fragments in peaks", "TSS enrichment", "FRiP", "Nucleosome signal", "Blacklist fraction"]):
+        fig, axes = plt.subplots(3, 2, figsize=(MAX_WIDTH_IN, 6.48), layout="constrained")
+        for ax, (key, label) in zip(axes.flat, QC_METRICS):
             ax.hist(cells[key], bins=25, color=TEAL)
             ax.set_title(label)
             ax.set_ylabel("Cells")
@@ -62,8 +76,12 @@ def plots(q, cells, donors):
         ax.set_title("Cell balance by donor")
         ax.set_ylabel("Cells")
         ax.set_xlabel("Donor index")
-        fig.savefig(q / "chromatin_qc.png", dpi=150)
-        plt.close(fig)
+        return save_figure(fig, paths)
+
+
+def plots(q, cells, donors):
+    qc_chart(cells, donors, [q / "chromatin_qc.png"])
+
 
 def read(path):
     return json.loads(path.read_text())
@@ -128,7 +146,7 @@ def schematic(flow, fixture):
 
 def chart(out, stem, paired):
     """Write stem.png (300 DPI) and stem.pdf. The dense scatter layer is rasterized; axes and labels stay vector."""
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
+    fig, axes = plt.subplots(1, 2, figsize=(MAX_WIDTH_IN, 2.88), layout="constrained")
     if paired:
         w = pd.read_csv(out / "wnn_weights.csv")
         axes[0].hist(w["RNA.weight"], range=(0, 1), bins=30, color=TEAL)
@@ -149,56 +167,121 @@ def chart(out, stem, paired):
                         rasterized=True)
         axes[1].axline((0, 0), slope=1, color=INK, ls="--")
         axes[1].set(xlabel="edgeR log2 fold change", ylabel="Voom log2 fold change")
-    paths = [stem.with_suffix(".png"), stem.with_suffix(".pdf")]
-    fig.savefig(paths[0], dpi=EXPORT_DPI)
-    fig.savefig(paths[1], dpi=EXPORT_DPI, metadata={"CreationDate": None, "ModDate": None})
-    plt.close(fig)
-    return paths
+    return save_figure(fig, [stem.with_suffix(".png"), stem.with_suffix(".pdf")])
+
+
+def donor_counts(run, info, fid):
+    """Panels with the independent donors behind each, read from model_attrition.json and checked against
+    the result tables, so a figure never states more donors than were fitted."""
+    flow, fits = info["flow"], info["fits"]
+    cohort_in, cohort_kept = flow["donors"]["input"], flow["donors"]["retained"]
+    if fid == "chromatin_qc":
+        return cohort_in, {}, [
+            {"panel": "A-E", "biological_unit": "cell (per-cell QC metric before filtering)",
+             "n_independent_donors": cohort_in},
+            {"panel": "F", "biological_unit": "donor (cells per donor before filtering)",
+             "n_independent_donors": cohort_in}]
+    assay, table, unit_b = (("atac", "04_results/differential_accessibility.csv",
+                             "peak, estimated from donor pseudobulk sums within each cell type")
+                            if fid == "accessibility" else
+                            ("rna", "04_results/cis_peak_gene_links.csv",
+                             "cis peak-gene pair, Spearman correlation across donors within a cell type"))
+    by_type = {}
+    for kind, fit in fits.items():
+        if assay in fit:
+            if type(fit.get("donors")) is not int or fit["donors"] < 1:
+                raise ValueError(f"model_attrition.json lacks the fitted donor count for {kind}")
+            by_type[kind] = fit["donors"]
+    if not by_type:
+        raise ValueError(f"No fitted {assay} cell types for {fid}")
+    frame = pd.read_csv(run / table, usecols=["cell_type", "n_donors"], dtype={"cell_type": str})
+    for kind, n in frame.groupby("cell_type").n_donors.max().items():
+        if by_type.get(kind) != int(n):
+            raise ValueError(f"{table} reports {n} donors for {kind}; the fit used {by_type.get(kind)}")
+    unit_a = ("LSI component of the cell-level embedding" if fid == "accessibility"
+              else "cell (WNN RNA modality weight)")
+    panels = [{"panel": "A", "biological_unit": f"{unit_a}, cells from retained donors",
+               "n_independent_donors": cohort_kept},
+              {"panel": "B", "biological_unit": unit_b, "n_independent_donors_by_cell_type": by_type}]
+    return min([cohort_kept, *by_type.values()]), by_type, panels
 
 
 def figures(run, cfg, info, folder):
-    """Export each figure and return figures/figure_manifest.json, filled only from files in the run."""
+    """Export each figure and return figures/figure_manifest.json, filled only from files in the run.
+    The manifest is immutable provenance: it is written once here and never updated afterwards."""
     folder.mkdir()
     script = run / "04_results/scripts/multiome_report.py"
     if not script.is_file():
         raise ValueError("Missing the hash-locked plotting script 04_results/scripts/multiome_report.py")
     entries = []
     for fid, spec in FIGURES.items():
-        if spec["paired_only"] and cfg["modality"] != "multiome":
+        if cfg["modality"] not in spec["modalities"]:
             continue
         for rel in spec["sources"]:
             if not (run / rel).is_file():
                 raise ValueError(f"Missing figure source table {rel}")
-        png, vector = chart(run / "04_results", folder / fid, spec["paired_only"])
-        dpi = visual_gate.png_dpi(png)
-        if dpi != EXPORT_DPI:
-            raise ValueError(f"{png.name} exported at {dpi} DPI, expected {EXPORT_DPI}")
+        paths = [folder / f"{fid}.png", folder / f"{fid}.pdf"]
+        if fid == "chromatin_qc":
+            cells = pd.read_csv(run / spec["sources"][0])
+            donors = pd.read_csv(run / spec["sources"][1], index_col=0)
+            qc_chart(cells, donors, paths)
+        else:
+            chart(run / "04_results", folder / fid, fid == "paired")
+        dpi, size = visual_gate.png_dpi(paths[0]), visual_gate.png_size(paths[0])
+        if dpi != EXPORT_DPI or size is None:
+            raise ValueError(f"{paths[0].name} exported at {dpi} DPI, expected {EXPORT_DPI}")
+        width, height = round(size[0] / dpi, 2), round(size[1] / dpi, 2)
+        if width > MAX_WIDTH_IN + 0.01:
+            raise ValueError(f"{paths[0].name} is {width} in wide; the maximum is {MAX_WIDTH_IN} in")
+        n_min, by_type, panels = donor_counts(run, info, fid)
         entries.append({
             "figure_id": fid,
             "source_table": list(spec["sources"]),
             "source_sha256": {rel: sha256(run / rel) for rel in spec["sources"]},
             "plot_script": "04_results/scripts/multiome_report.py",
             "plot_script_sha256": sha256(script),
-            "output_sha256": {f"figures/{p.name}": sha256(p) for p in (png, vector)},
-            "biological_unit": spec["biological_unit"],
-            "n_independent_donors": info["flow"]["donors"]["retained"],
+            "output_sha256": {f"figures/{p.name}": sha256(p) for p in paths},
+            "biological_unit": " ".join(f"Panel {p['panel']}: {p['biological_unit']}." for p in panels),
+            "n_independent_donors": n_min,
+            "n_independent_donors_cohort": panels[0]["n_independent_donors"],
+            "n_independent_donors_by_cell_type": by_type,
+            "panels": panels,
             "uncertainty": spec["uncertainty"],
             "synthetic": cfg.get("fixture", False) is True,
             "export_dpi": dpi,
+            "width_in": width,
+            "height_in": height,
             "visual_inspection": visual_gate.PENDING,
         })
-    manifest = {"schema": "figure_manifest/1", "figures": entries}
+    manifest = {"schema": "figure_manifest/2", "figures": entries,
+                "note": "Immutable packaging provenance. n_independent_donors is the smallest donor count behind "
+                        "any panel. visual_inspection records the state at packaging; the live visual and release "
+                        "state is in HANDOFF.json (scripts/visual_gate.py)."}
     (folder / "figure_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
-def instruction_snapshot(folder):
-    """Copy the active agent instructions and policy into the package and record their hashes."""
-    folder.mkdir()
-    files = sorted((ROOT / ".claude/agents").glob("*.md")) + [ROOT / "CLAUDE.md"]
-    for src in files:
-        shutil.copyfile(src, folder / src.name)
-    return {src.relative_to(ROOT).as_posix(): sha256(src) for src in files}
+def instruction_snapshot(run, gate, folder):
+    """Copy the agent instructions frozen with the approved review round and verify them against its evidence
+    manifest. The live repository copies are never read here."""
+    stage, rnd = gate["stage"], gate["round"]
+    manifest = read(run / "05_review" / f"evidence_manifest_{stage}_r{rnd}.json")
+    frozen = {i["path"]: i["sha256"] for i in manifest["files"]
+              if i["path"] in ("CLAUDE.md", "learnings.md") or i["path"].startswith("agents/")}
+    needed = {"CLAUDE.md", "agents/multiome-analyst.md", "agents/handoff-compiler.md"}
+    if not needed <= set(frozen):
+        raise ValueError(f"The approved {stage} round froze no {sorted(needed - set(frozen))}; re-run the review "
+                         "with the current run_critic.py so agent instructions are captured")
+    snapshot = run / "05_review/policy_snapshot" / f"{stage}_r{rnd}"
+    for name, digest in sorted(frozen.items()):
+        src, dest = snapshot / name, folder / name
+        if src.is_symlink() or not src.is_file() or sha256(src) != digest:
+            raise ValueError(f"Frozen instruction {name} is missing or differs from the approved evidence manifest")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        if sha256(dest) != digest:
+            raise ValueError(f"Packaged copy of {name} differs from the frozen instruction")
+    return dict(sorted(frozen.items()))
 
 
 def pdf(run, cfg, info, folder):
@@ -238,7 +321,7 @@ def pdf(run, cfg, info, folder):
             x = 42 + i*130
             label(x, 707, key.upper(), 10, True, TEAL)
             label(x, 682, f"{row['retained']:,} of {row['input']:,}", 14, True)
-    c.drawImage(str(q / "chromatin_qc.png"), 42, 202, 510, 459)
+    c.drawImage(str(folder / "figures/chromatin_qc.png"), 42, 202, 510, 459)
     label(42, 169, "Before filtering", 14, True)
     para(146, "Peak counts are divided by total fragments for FRiP. Blacklist fraction measures "
          "the share of peak counts in excluded regions. TSS enrichment and nucleosome signal "
@@ -300,7 +383,8 @@ def package(run, cfg, gate):
         renders = Path(tmp) / "pages"
         renders.mkdir()
         subprocess.run(["pdftoppm", "-png", "-r", "110", folder / REPORT, renders / "page"], check=True)
-        if len(list(renders.glob("*.png"))) != (3 if cfg["modality"] == "multiome" else 2):
+        n_pages = 3 if cfg["modality"] == "multiome" else 2
+        if len(list(renders.glob("*.png"))) != n_pages:
             raise ValueError("Incomplete PDF rendering")
         if any(p.stat().st_size == 0 for p in renders.glob("*.png")):
             raise ValueError("Empty rendered page")
@@ -311,30 +395,31 @@ def package(run, cfg, gate):
                                           "wnn_weights.csv"] if cfg["modality"] == "multiome" else []):
             shutil.copyfile(run / "04_results" / name, folder / name)
         shutil.copyfile(review / "stage2_proposal.md", folder / "stage2_proposal.md")
-        agents = instruction_snapshot(folder / "agent_instructions")
-        # A new package needs a new inspection: earlier receipts never carry over, even for identical pages.
+        agents = instruction_snapshot(run, gate, folder / "agent_instructions")
+        # A new package needs a new inspection: an earlier receipt belongs to another package generation.
         receipt = run / visual_gate.RECEIPT_REL
         if receipt.exists():
-            receipt.rename(receipt.with_name(f"visual_inspection_receipt.superseded_{gate['bundle_sha256'][:12]}_"
-                                             f"{visual_gate.now_utc().replace(':', '')}.json"))
+            old = visual_gate.read_json(receipt) or {}
+            receipt.rename(receipt.with_name("visual_inspection_receipt.superseded_"
+                                             f"{old.get('package_generation_id', 'unknown')}.json"))
         pages = run / PAGES_REL
         if pages.exists():
             shutil.rmtree(pages)                       # derived renders of an earlier attempt
         shutil.copytree(renders, pages)
-        page_sha = visual_gate.page_hashes(pages)
-        index = {"status": "FIXTURE_ONLY" if fixture else visual_gate.BLOCKED,
+        record = visual_gate.build_package(
+            run, folder, gate_record_rel=f"05_review/critic_gate_{gate['stage']}_r{gate['round']}.json",
+            fixture=fixture, agent_instructions=agents,
+            reports=[{"report_id": "multiome_report", "file": REPORT, "media_type": "pdf",
+                      "expected_pages": n_pages, "pages_dir": PAGES_REL}])
+        index = {"status": visual_gate.FIXTURE_ONLY if fixture else visual_gate.BLOCKED,
                  "scientific_gate": gate["gate_status"], "gate_a": gate["gate_status"], "fixture": fixture,
                  "render_status": "COMPLETE", "visual_inspection": visual_gate.PENDING,
                  "release_status": visual_gate.BLOCKED,
                  "visual_receipt": {"status": "ABSENT", "receipt_sha256": None, "path": visual_gate.RECEIPT_REL,
                                     "reasons": []},
-                 "rendered_pages": {"dir": PAGES_REL, "report": f"final_handoff/{REPORT}", "sha256": page_sha},
                  "bundle_sha256": gate["bundle_sha256"],
-                 "figure_manifest": visual_gate.FIGURE_MANIFEST_REL,
                  "figure_ids": [item["figure_id"] for item in figure_manifest["figures"]],
-                 "agent_instructions_sha256": agents,
-                 "artifact_sha256": {p.relative_to(folder).as_posix(): sha256(p)
-                                     for p in sorted(folder.rglob("*")) if p.is_file()}}
+                 "package": record, "package_sha256": visual_gate.canonical_sha256(record)}
         (folder / "HANDOFF.json").write_text(json.dumps(index, indent=2) + "\n")
         shutil.copyfile(html, review / html.name)
         folder.rename(dest)
