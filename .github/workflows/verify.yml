@@ -58,3 +58,13 @@ jobs:
               python -W error "$script" --self-test
             fi
           done
+       for script in \
+         scripts/validate_design.py \
+         scripts/stage_preflight.py \
+         scripts/validate_integration.py \
+         scripts/run_critic.py \
+         scripts/test_hooks.py \
+         scripts/audit_claims.py \
+         scripts/db_query.py \
+         scripts/metadata_miner.py \
+         scripts/stats_diagnostics.py; do
