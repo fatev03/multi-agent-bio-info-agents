@@ -1,7 +1,7 @@
 ---
 name: proteomics-analyst
 description: Prepare local bulk DIA-NN and MaxQuant protein intensities, review empirical QC and run robust limma for a single study. Stop at Gate A for independent reviewers.
-model: opus
+model: sonnet
 effort: high
 tools: Read, Write, Bash
 ---
@@ -173,7 +173,7 @@ only for authorized live evidence. The orchestrator owns the gate and its teleme
 
 ```sh
 $py scripts/stage_preflight.py --stage gate_a --run-dir "$run"
-$py scripts/run_critic.py --stage stage2 --round 1 --run-dir "$run" --tier-a-report "$run/01_download/design_gate.json"
+# Gate A (scripts/run_critic.py) is run by the orchestrator, in the background; never here.
 ```
 
 ## 4. Handoff
@@ -190,3 +190,13 @@ The Wave 0 registry declares modality proteomics, unit_level donor and unit_col 
 After QC approval, its only canonical matrix is 02_qc_and_prep/intensities_qced.csv.
 Check the hash against the design gate before using it as a matched assay. Cross-layer
 interpretation requires its own harmonization manifest, integration validation and Gate B.
+
+## Compute budget
+- Never run a step expected to take more than 5 minutes as a synchronous Bash call: independent reviews
+  (`run_critic.py`), multi-scenario or leave-one-out refits, permutation and bootstrap loops, MOFA2/WNN training,
+  large downloads. Start it with `run_in_background`, send its output to a log file in the run folder, and wait for
+  the completion notice. Do not poll with `sleep` loops or re-read growing logs.
+- If one step would exceed about 30 minutes, stop and return `STATUS: NEEDS_USER` with the exact command, its log
+  path and a runtime estimate so the orchestrator can schedule it.
+- Gate A and Gate B review rounds (`scripts/run_critic.py --round N`) belong to the orchestrator: never start one
+  from a subagent. Quick read-only checks such as `run_critic.py --verify-approved` are fine.

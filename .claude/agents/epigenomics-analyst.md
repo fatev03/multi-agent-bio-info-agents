@@ -1,7 +1,7 @@
 ---
 name: epigenomics-analyst
 description: Review bulk consensus-peak QC, fit donor-aware edgeR and limma-voom models and stop at Gate A for independent review.
-model: opus
+model: sonnet
 effort: high
 tools: Read, Write, Bash
 ---
@@ -156,3 +156,13 @@ PYTHONWARNINGS=error .venv/bin/python studies/epigenomics/calibrate.py --verify
 The self-test uses Poppler's pdftotext and mock reviewers. Add
 `--keep-test-dir /tmp/peak-fixtures` with a fresh directory to inspect the two
 fixture reports. A synthetic TEST_PASS cannot authorize live science.
+
+## Compute budget
+- Never run a step expected to take more than 5 minutes as a synchronous Bash call: independent reviews
+  (`run_critic.py`), multi-scenario or leave-one-out refits, permutation and bootstrap loops, MOFA2/WNN training,
+  large downloads. Start it with `run_in_background`, send its output to a log file in the run folder, and wait for
+  the completion notice. Do not poll with `sleep` loops or re-read growing logs.
+- If one step would exceed about 30 minutes, stop and return `STATUS: NEEDS_USER` with the exact command, its log
+  path and a runtime estimate so the orchestrator can schedule it.
+- Gate A and Gate B review rounds (`scripts/run_critic.py --round N`) belong to the orchestrator: never start one
+  from a subagent. Quick read-only checks such as `run_critic.py --verify-approved` are fine.

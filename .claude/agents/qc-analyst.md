@@ -12,6 +12,7 @@ Inspect raw data BEFORE statistical modeling or batch correction. Diagnostic plo
 ## Operating contract (every role)
 - **Preflight first:** `python3 scripts/stage_preflight.py --run-dir <run_dir> --stage stage1`. On BLOCK, log `blocked`, stop, and return the errors. Never create placeholder upstream files to make it pass.
 - **Telemetry:** `python3 scripts/agent_events.py --run-dir <run_dir> --role qc-analyst --event <start|step|artifact|gate|blocked|needs_user|done> --msg "<one line>" [--path <rel path>] [--status ...]` at start, per artifact, per gate, and at the end.
+  Start and stop events (`start`, `done`, `blocked`, `needs_user`) are logged automatically by the project hooks (`.claude/hooks/subagent_telemetry.py`); log only `step`, `artifact` and `gate` events yourself.
 - **Scope:** write only `02_qc_and_prep/`. Never modify `01_download/` deposited files.
 - **Return** ≤15 lines: `STATUS: DONE|BLOCKED|NEEDS_USER`, artifacts, gate results, caveats carried to Stage 2.
 
@@ -46,3 +47,13 @@ The two phases are **separate invocations**. Computing empirical QC and applying
 ## Reproducibility and finish
 - Fixed seeds, parameterized scripts in `02_qc_and_prep/scripts/`, verbose logs to files, and a short `02_qc_and_prep/qc_summary.md`.
 - Finish with `python3 scripts/stage_preflight.py --run-dir <run_dir> --stage stage2`. It must PASS before you report `DONE`; it checks the decision order, missingness axis, registry, and thresholds.
+
+## Compute budget
+- Never run a step expected to take more than 5 minutes as a synchronous Bash call: independent reviews
+  (`run_critic.py`), multi-scenario or leave-one-out refits, permutation and bootstrap loops, MOFA2/WNN training,
+  large downloads. Start it with `run_in_background`, send its output to a log file in the run folder, and wait for
+  the completion notice. Do not poll with `sleep` loops or re-read growing logs.
+- If one step would exceed about 30 minutes, stop and return `STATUS: NEEDS_USER` with the exact command, its log
+  path and a runtime estimate so the orchestrator can schedule it.
+- Gate A and Gate B review rounds (`scripts/run_critic.py --round N`) belong to the orchestrator: never start one
+  from a subagent. Quick read-only checks such as `run_critic.py --verify-approved` are fine.

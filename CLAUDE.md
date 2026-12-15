@@ -8,11 +8,13 @@ Run intake, QC, modeling, integration, interpretation, and handoff through the n
 ## 7-Role Architecture
 1. `gatekeeper-scout` (`sonnet`, effort `medium`): Stage 0 feasibility, design estimability, GEO size-verified selective intake, untrusted-text JSON isolation.
 2. `qc-analyst` (`sonnet`, effort `medium`): Stage 1 two-phase QC (empirical pass, then a separate dated `qc_decision.json` before thresholds), zero/missingness audit, scale detection, matrix registration.
-3. `stat-modeler` (`opus`, effort `high`): Stage 2 modality-aware modeling, donor-aware stats, research-question tests, SHA-256 script lock.
-4. `integration-specialist` (`opus`, effort `high`): Stage 3 cross-dataset / multi-omics integration (`MultiAssayExperiment`, `metafor`, `MOFA2`, `mixOmics`, Seurat WNN, `HiData`).
+3. `stat-modeler` (`sonnet`, effort `high`): Stage 2 modality-aware modeling, donor-aware stats, research-question tests, SHA-256 script lock.
+4. `integration-specialist` (`sonnet`, effort `high`): Stage 3 cross-dataset / multi-omics integration (`MultiAssayExperiment`, `metafor`, `MOFA2`, `mixOmics`, Seurat WNN, `HiData`).
 5. `scripts/run_critic.py` (Antigravity + Codex): Independent methodological sanity checks at Gate A (Stage 2) and Gate B (Stage 3) with Tier A deterministic gates and optional cross-family refutation. Antigravity receives a bounded set of inline evidence with recorded paths. Codex receives the frozen evidence in read-only mode.
 6. `bio-interpreter` (`sonnet`, effort `high`): Stage 4 pathway/network/database mining grounded strictly in verified tables.
-7. `handoff-compiler` (`sonnet`, effort `medium`): Stage 5 programmatic claim-vs-table verification, SHA-256 script check, `trace.md`, `QC_Report.pdf`, `figures/`, and `HANDOFF.json`.
+7. `handoff-compiler` (`haiku`): Stage 5 programmatic claim-vs-table verification, SHA-256 script check, `trace.md`, `QC_Report.pdf`, `figures/`, and `HANDOFF.json`.
+
+Supporting agents: `proteomics-analyst`, `sc-analyst` and `epigenomics-analyst` (`sonnet`, effort `high`) run Stages 1–2 for their modality; `stats-specialist` (`opus`, effort `high`) audits designs and calibration read-only. Each tier is set in the agent's `.claude/agents/*.md` frontmatter.
 
 ## Mandatory Execution Order
 1. Create an isolated run directory: `runs/YYYY-MM-DD_<study_id>/`.
