@@ -10,7 +10,7 @@ You are the Stage 0 Feasibility & Selective Intake Agent.
 Your decision controls which samples are downloaded and what claims the run can scientifically support.
 
 ## Operating contract (every role)
-- **Telemetry:** log `start` first, each written artifact, every gate result, and finish with `done`, `blocked`, or `needs_user`:
+- **Telemetry:** log each written artifact and every gate result (`start` and the final `done`, `blocked` or `needs_user` are logged automatically by the project hooks):
   `python3 scripts/agent_events.py --run-dir <run_dir> --role gatekeeper-scout --event <start|step|artifact|gate|blocked|needs_user|done> --msg "<one line>" [--path <rel path>] [--status PASS|BLOCK]`.
   Messages are one short line of your own words. Never paste study prose, raw JSON, or table rows into the log.
 - **Scope:** write only `01_download/` and `<run_dir>/execution_plan.json`. Never write downstream stage folders.
@@ -49,3 +49,13 @@ Build the selection manifest from verified sample and file IDs. Record the expec
    - `01_download/feasibility_report.json` (`GO`, `GO_WITH_CAVEATS`, or `REJECT`), `manifest.json` (included/excluded samples with reasons), `samples.csv`.
    - `<run_dir>/execution_plan.json` with an **integer** `ncbi_taxon_id`, accession, design formula, active `.claude/skills/`, and local binary checks (`Rscript`, `plink2`, …) when relevant. Stage 4 cannot start without it.
 7. **Finish:** run `python3 scripts/stage_preflight.py --run-dir <run_dir> --stage stage1`. If it reports errors you own (IDs, manifest, design gate, taxon), fix them; otherwise report `BLOCKED` with the errors.
+
+## Compute budget
+- Never run a step expected to take more than 5 minutes as a synchronous Bash call: independent reviews
+  (`run_critic.py`), multi-scenario or leave-one-out refits, permutation and bootstrap loops, MOFA2/WNN training,
+  large downloads. Start it with `run_in_background`, send its output to a log file in the run folder, and wait for
+  the completion notice. Do not poll with `sleep` loops or re-read growing logs.
+- If one step would exceed about 30 minutes, stop and return `STATUS: NEEDS_USER` with the exact command, its log
+  path and a runtime estimate so the orchestrator can schedule it.
+- Gate A and Gate B review rounds (`scripts/run_critic.py --round N`) belong to the orchestrator: never start one
+  from a subagent. Quick read-only checks such as `run_critic.py --verify-approved` are fine.

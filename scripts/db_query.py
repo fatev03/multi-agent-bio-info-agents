@@ -260,6 +260,7 @@ def _self_test() -> int:
         os.environ.pop("NCBI_API_KEY", None)
         NCBI_HOSTS = saved_hosts if "saved_hosts" in locals() else NCBI_HOSTS
         srv.shutdown()
+        srv.server_close()
     print("db_query self-test passed")
     return 0
 

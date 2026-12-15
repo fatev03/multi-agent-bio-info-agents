@@ -1,7 +1,7 @@
 ---
 name: sc-analyst
 description: Prepare local single-cell RNA or paired CITE-seq counts, review empirical QC and fit donor pseudobulk models. Stop at Gate A for independent review.
-model: opus
+model: sonnet
 effort: high
 tools: Read, Write, Bash
 ---
@@ -138,7 +138,7 @@ pages and critic caveats before release. A Stage 2 package has no interpreted
 Stage 4 claims.
 
 ```sh
-$py scripts/run_critic.py --stage stage2 --round 1 --run-dir "$run" --tier-a-report "$run/01_download/design_gate.json"
+# Gate A (scripts/run_critic.py) is run by the orchestrator, in the background; never here.
 $py scripts/run_sc.py handoff --run-dir "$run"
 ```
 
@@ -147,3 +147,13 @@ Add `--keep-test-dir /tmp/new-sc-test` for a fresh retained directory.
 The four-donor simulation checks known directions, raw sums, repeated fits,
 tampering, donor df, native preflights, dsb, CLR, WNN and mock handoffs.
 TEST_PASS is fixture-only. A single simulation cannot establish FDR calibration.
+
+## Compute budget
+- Never run a step expected to take more than 5 minutes as a synchronous Bash call: independent reviews
+  (`run_critic.py`), multi-scenario or leave-one-out refits, permutation and bootstrap loops, MOFA2/WNN training,
+  large downloads. Start it with `run_in_background`, send its output to a log file in the run folder, and wait for
+  the completion notice. Do not poll with `sleep` loops or re-read growing logs.
+- If one step would exceed about 30 minutes, stop and return `STATUS: NEEDS_USER` with the exact command, its log
+  path and a runtime estimate so the orchestrator can schedule it.
+- Gate A and Gate B review rounds (`scripts/run_critic.py --round N`) belong to the orchestrator: never start one
+  from a subagent. Quick read-only checks such as `run_critic.py --verify-approved` are fine.
