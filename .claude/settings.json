@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {"type": "command", "command": "python3 -B \"$CLAUDE_PROJECT_DIR/.claude/hooks/pretool_guard.py\"", "timeout": 15}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "WebFetch",
+        "hooks": [
+          {"type": "command", "command": "python3 -B \"$CLAUDE_PROJECT_DIR/.claude/hooks/webfetch_sanitizer.py\"", "timeout": 30}
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {"type": "command", "command": "python3 -B \"$CLAUDE_PROJECT_DIR/.claude/hooks/subagent_telemetry.py\"", "timeout": 15}
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {"type": "command", "command": "python3 -B \"$CLAUDE_PROJECT_DIR/.claude/hooks/subagent_telemetry.py\"", "timeout": 15},
+          {"type": "command", "command": "python3 -B \"$CLAUDE_PROJECT_DIR/.claude/hooks/subagent_contract.py\"", "timeout": 15}
+        ]
+      }
+    ]
+  }
+}
