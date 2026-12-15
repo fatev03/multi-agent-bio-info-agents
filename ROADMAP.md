@@ -103,6 +103,15 @@ keep unresolved independence explicit and freeze the replication contrast
 before opening effects. **Exit** requires fixtures for every regime, refusal of
 stale parents and a shortlist that rejects a rediscovered parent cohort.
 
+### IN_FLIGHT · Between-Step B1 — Hooks and agent governance
+
+| Status | Work | Exit check |
+|---|---|---|
+| IN_FLIGHT | Between-Step B1 Hooks | Replay allowed and blocked operations and verify that failures leave review evidence intact. |
+| IN_FLIGHT | `PostToolUse` prompt-injection sanitizer | Flag planted instructions in tool output while preserving legitimate study text and raw evidence. |
+| IN_FLIGHT | Subagent model-tiering | Verify each agent's declared tier against its role and replay representative review cases. |
+| IN_FLIGHT | GitHub Actions CI | Track [the verification workflow](.github/workflows/verify.yml) on pushes and pull requests and confirm a planted failure blocks the checks. |
+
 ### 4 · PLANNED · Between-Step B — visual critic inspection
 
 Build a `run_critic.py` v2 VLM figure-interpretation loop. Deliver rendered
