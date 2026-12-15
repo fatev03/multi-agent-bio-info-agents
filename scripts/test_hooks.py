@@ -5,7 +5,7 @@ Feeds synthetic hook payloads (the JSON Claude Code writes to a hook's stdin) in
 subprocess, inside a throwaway project tree, and checks each ALLOW and BLOCK decision. Hooks run under the
 interpreter Claude Code uses (python3 on PATH when present) with warnings promoted to errors.
 
-    python3 scripts/test_hooks.py --self-test
+    python3 scripts/test_hooks.py            # same as --self-test
 """
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import visual_gate  # noqa: E402  (stdlib only)
+
 HOOKS = ROOT / ".claude" / "hooks"
 SETTINGS = ROOT / ".claude" / "settings.json"
 RUN = "2026-01-01_TESTSTUDY"
@@ -63,9 +66,13 @@ class Harness:
         return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
 
-def guard(h: Harness, agent, path, tool="Write", main_thread=False) -> bool:
+def guard(h: Harness, agent, path, tool="Write", main_thread=False, content="x") -> bool:
+    if tool == "Bash":
+        tool_input = {"command": path}
+    else:
+        tool_input = {"notebook_path" if tool == "NotebookEdit" else "file_path": str(path), "content": content}
     payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "cwd": str(h.root), "session_id": "s1",
-               "tool_input": {"notebook_path" if tool == "NotebookEdit" else "file_path": str(path), "content": "x"}}
+               "tool_input": tool_input}
     if agent:
         payload["agent_type"] = agent
         if not main_thread:
@@ -93,6 +100,9 @@ def test_guard(h: Harness) -> None:
              ("integration-specialist", r / "04_results/harmonization_manifest.json"),
              ("stats-specialist", r / "diagnostics_2026-01-01/audit.json"),
              ("sc-analyst", r / "04_results/pseudobulk.csv"),
+             ("multiome-analyst", r / "02_qc_and_prep/qc_decision.json"),
+             ("multiome-analyst", r / "04_results/model_attrition.json"),
+             ("handoff-compiler", r / "final_handoff/figures/figure_manifest.json"),
              ("bio-interpreter", Path(tempfile.gettempdir()) / "scratch_note.md")]
     deny = [("bio-interpreter", r / "04_results/claims_table.csv"),
             ("bio-interpreter", r / "04_results/differential_expression.csv"),
@@ -109,6 +119,9 @@ def test_guard(h: Harness) -> None:
             ("integration-specialist", r / "04_results/integration_gate.json"),
             ("stats-specialist", r / "04_results/sensitivity.csv"),
             ("sc-analyst", r / "01_download/cells.h5mu"),
+            ("multiome-analyst", r / "01_download/source.h5mu"),
+            ("multiome-analyst", r / "final_handoff/HANDOFF.json"),
+            ("handoff-compiler", r / "05_review/visual_inspection_receipt.json"),
             ("general-purpose", r / "04_results/anything.csv"),
             ("stat-modeler", h.root / "scripts/run_geo.py"),
             ("qc-analyst", h.root / "CLAUDE.md"),
@@ -126,6 +139,20 @@ def test_guard(h: Harness) -> None:
     (r / "04_results/db_queries").mkdir(parents=True, exist_ok=True)
     os.symlink(r / "01_download", r / "04_results/db_queries/escape")
     assert not guard(h, "bio-interpreter", r / "04_results/db_queries/escape/samples.csv")
+    # Only scripts/visual_gate.py may write a visual PASS or a release APPROVED into the package.
+    handoff = r / "final_handoff/HANDOFF.json"
+    assert guard(h, "handoff-compiler", handoff, content='{"release_status": "BLOCKED_PENDING_VISUAL_REVIEW"}')
+    assert not guard(h, "handoff-compiler", handoff, content='{"release_status":  "APPROVED"}')
+    assert not guard(h, "handoff-compiler", r / "final_handoff/figures/figure_manifest.json",
+                     content='{"figures": [{"visual_inspection": "PASS"}]}')
+    assert not guard(h, "handoff-compiler", handoff, tool="Edit", content='"visual_inspection": "PASS"')
+    # Visual sign-off belongs to a human (attest) and the orchestrator (--visual-pages), never a subagent.
+    for cmd in (f"python3 scripts/visual_gate.py attest --run-dir {r} --inspector me --verdict PASS",
+                f"python3 scripts/run_critic.py --run-dir {r} --visual-pages --codex-adapter codex"):
+        assert not guard(h, "handoff-compiler", cmd, tool="Bash"), cmd
+        assert guard(h, "handoff-compiler", cmd, tool="Bash", main_thread=True), cmd
+    assert guard(h, "handoff-compiler", f"python3 scripts/visual_gate.py verify --run-dir {r}", tool="Bash")
+    assert guard(h, "qc-analyst", "ls runs/", tool="Bash")
     # Unparseable payloads fail closed.
     rc, out, _ = h.call("pretool_guard.py", "not json")
     assert rc == 0 and out["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -139,6 +166,14 @@ def test_telemetry(h: Harness) -> None:
     assert rc == 0 and out is None, err
     ev = h.events()[before:]
     assert [(e["role"], e["event"]) for e in ev] == [("qc-analyst", "start")], ev
+    # Wave 3A: the multiome analyst owns Stages 1-2 and logs under stat-modeler.
+    rc, _, err = h.call("subagent_telemetry.py", {"hook_event_name": "SubagentStart", "agent_type": "multiome-analyst",
+                                                   "agent_id": "m1", "cwd": str(h.root)},
+                        env={"BIOINFO_RUN_DIR": str(h.run)})
+    assert rc == 0, err
+    last = h.events()[-1]
+    assert last["role"] == "stat-modeler" and "agent_type=multiome-analyst" in last["msg"], last
+    before = len(h.events()) - 1                     # the checks below count one logged start from here
     # Start without a resolvable run is parked, then logged when the stop reveals the run.
     tr = h.transcript(f"Stage 2 for run {h.run} (sister arm runs/2026-01-02_OTHER is read-only)", "STATUS: BLOCKED x")
     rc, _, err = h.call("subagent_telemetry.py", {"hook_event_name": "SubagentStart", "agent_type": "sc-analyst",
@@ -199,9 +234,53 @@ def test_contract(h: Harness) -> None:
     blocked, out = stop(h, "handoff-compiler", done, active=True)
     assert not blocked and "contract" in out.get("systemMessage", "")
     assert stop(h, "handoff-compiler", done)[0]
+    test_handoff_release(h, done)
     # Unresolvable run: skipped with a note, never blocked.
     blocked, out = stop(h, "bio-interpreter", done, prompt="No run named here.")
     assert not blocked and "skipped" in out.get("systemMessage", "")
+
+
+def test_handoff_release(h: Harness, done: str) -> None:
+    """A packaged handoff may stop while release waits for visual sign-off, but never claim an unverified release."""
+    out, pages = h.run / "final_handoff", h.run / "05_review/report_pages"
+    (out / "figures").mkdir(parents=True, exist_ok=True)
+    pages.mkdir(parents=True, exist_ok=True)
+    (out / "trace.md").write_text("# trace\n")
+    (out / "QC_Report.pdf").write_bytes(b"%PDF-1.4\n")
+    for i in (1, 2):
+        (pages / f"page-{i}.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([i]) * 32)
+    figure = {"figure_id": "volcano", "source_table": ["04_results/de.csv"], "source_sha256": {"04_results/de.csv": "0"},
+              "plot_script_sha256": "0", "output_sha256": {"figures/volcano.png": "0"}, "biological_unit": "donor",
+              "n_independent_donors": 6, "uncertainty": "95% CI", "synthetic": True, "export_dpi": 300,
+              "visual_inspection": "PENDING"}
+    (out / "figures/figure_manifest.json").write_text(json.dumps({"figures": [figure]}))
+    handoff = {"scientific_gate": "PASS", "render_status": "COMPLETE", "visual_inspection": "PENDING",
+               "release_status": visual_gate.BLOCKED, "fixture": False,
+               "agent_instructions_sha256": {".claude/agents/handoff-compiler.md": "0" * 64},
+               "rendered_pages": {"dir": "05_review/report_pages", "sha256": visual_gate.page_hashes(pages),
+                                  "report": "final_handoff/QC_Report.pdf"},
+               "artifact_sha256": {"QC_Report.pdf": visual_gate.sha256_file(out / "QC_Report.pdf"),
+                                   "figures/figure_manifest.json":
+                                       visual_gate.sha256_file(out / "figures/figure_manifest.json")}}
+    (out / "HANDOFF.json").write_text(json.dumps(handoff))
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and "release deferred: BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["systemMessage"], out_msg
+    for field in ("visual_inspection", "agent_instructions_sha256"):
+        (out / "HANDOFF.json").write_text(json.dumps({k: v for k, v in handoff.items() if k != field}))
+        blocked, out_msg = stop(h, "handoff-compiler", done)
+        assert blocked and field in out_msg["reason"], (field, out_msg)
+    (out / "HANDOFF.json").write_text(json.dumps(dict(handoff, release_status="APPROVED", visual_inspection="PASS")))
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "visual_gate.py verify" in out_msg["reason"], out_msg
+    (out / "HANDOFF.json").write_text(json.dumps(handoff))
+    current = visual_gate.page_hashes(pages)
+    visual_gate.add_inspections(h.run, [visual_gate.inspection("codex", "codex", "images", current, "PASS")])
+    assert visual_gate.apply(h.run)["release_status"] == visual_gate.APPROVED
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and out_msg is None, out_msg
+    (pages / "page-2.png").write_bytes((pages / "page-2.png").read_bytes() + b"\0")      # one byte after sign-off
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["reason"], out_msg
 
 
 def test_sanitizer(h: Harness) -> None:
@@ -244,7 +323,7 @@ def test_settings() -> None:
     want = {("PreToolUse", "pretool_guard.py"), ("SubagentStart", "subagent_telemetry.py"),
             ("SubagentStop", "subagent_telemetry.py"), ("SubagentStop", "subagent_contract.py"),
             ("PostToolUse", "webfetch_sanitizer.py")}
-    seen = set()
+    seen, matchers = set(), set()
     for event, groups in cfg.items():
         for group in groups:
             for hook in group["hooks"]:
@@ -253,10 +332,12 @@ def test_settings() -> None:
                 assert (HOOKS / name).is_file(), name
                 seen.add((event, name))
                 if name == "pretool_guard.py":
-                    assert {"Write", "Edit"} <= set(group["matcher"].split("|"))
+                    matchers.add(group["matcher"])
                 if name == "webfetch_sanitizer.py":
                     assert group["matcher"] == "WebFetch"
     assert want <= seen, want - seen
+    tools = {tool for m in matchers for tool in m.split("|")}
+    assert {"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"} <= tools, matchers
 
 
 def self_test() -> int:
@@ -271,8 +352,6 @@ def self_test() -> int:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--self-test", action="store_true")
-    args = ap.parse_args()
-    if not args.self_test:
-        ap.error("use --self-test")
+    ap.add_argument("--self-test", action="store_true", help="run the hook regression checks (the default)")
+    ap.parse_args()
     sys.exit(self_test())

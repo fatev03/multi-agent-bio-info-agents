@@ -34,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+import visual_gate  # noqa: E402  (stdlib only; owns the vision-adapter list and the release receipts)
+
 MAX_ROUNDS = 2
 EVIDENCE_SUBDIRS = ("01_download", "02_qc_and_prep", "03_confounders", "04_results")
 ALLOWED_EXTENSIONS = {".md", ".json", ".csv", ".tsv", ".py", ".r", ".sh", ".yml", ".yaml", ".txt"}
@@ -289,7 +291,7 @@ VISUAL_CATEGORIES = (
 )
 VISUAL_POLICY = {"max_images": 6, "max_image_bytes": 3_000_000, "max_total_bytes": 8_000_000}
 # Adapters that receive the image files. agy (inline excerpts) and mock are text-only: they get metadata.
-VISION_ADAPTERS = {"codex", "gemini-api", "gemini-cli"}
+VISION_ADAPTERS = visual_gate.VISION_ADAPTERS
 
 
 def plot_category(path: str) -> tuple[str, int]:
@@ -574,10 +576,11 @@ def call_subprocess_adapter(cmd: list[str], cwd: Path, out_file: Path | None = N
 AGY_FILE_CAP = 26_000
 # Files whose absence would blind the reviewer: exempt from the per-file cap (still bounded by the total).
 AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py", "run_sc.py", "stats_diagnostics.py", "run_epigenomics.py",
-                  "run_integration.py", "metadata_miner.py"}
+                  "run_multiome.py", "run_integration.py", "metadata_miner.py"}
 # The analysis runner and the Tier A validators are inlined before any other script.
 AGY_PRIORITY_SCRIPTS = {"run_geo.py", "run_proteomics.py", "proteomics_report.py", "run_sc.py", "sc_report.py",
-                        "run_epigenomics.py", "epigenomics_report.py", "stats_diagnostics.py",
+                        "run_epigenomics.py", "epigenomics_report.py", "run_multiome.py", "multiome_report.py",
+                        "stats_diagnostics.py",
                         "validate_design.py", "airway_audit.py", "validate_integration.py"}
 # The locked estimand, the structured source facts and the dated phase-1 QC review define what the analysis
 # may claim; reviewers must see them before results.
@@ -876,6 +879,7 @@ def run_single_reviewer(
         "effort": effort,
         "visual_mode": mode,
         "images_attached": [p.relative_to(snapshot_dir).as_posix() for p in images] if mode == "images" else [],
+        "images_sha256": {p.relative_to(snapshot_dir).as_posix(): sha256_file(p) for p in images},
         "returncode": rc,
         "raw_text": raw_text,
         "stderr": stderr[:800],
@@ -927,6 +931,121 @@ def run_single_reviewer(
         result["effective_status"] = "PASS"
 
     return result
+
+
+def gate_visual_receipt(name: str, res: dict, parsed: dict) -> dict:
+    """What this reviewer actually saw of the gate's plots, bound to the frozen image hashes.
+
+    A text-only adapter (agy, mock) is recorded with can_satisfy_visual_inspection false and verdict
+    NOT_APPLICABLE_TEXT_ONLY, whatever it reported."""
+    reported = parsed.get("verdict")
+    verdict = "PASS" if reported == "PASS" and res["effective_status"] == "PASS" else (
+        "FAIL" if reported in {"BLOCK", "REVISE"} else "INVALID")
+    images = res.get("images_sha256") or {}
+    item = visual_gate.inspection(name, res["adapter"], res["visual_mode"], images, verdict,
+                                  scope="gate_review_plots")
+    item["offered_images_sha256"] = dict(sorted(images.items()))
+    return item
+
+
+VISUAL_REVIEW_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["verdict", "pages"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+        "pages": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["page", "verdict", "issues"],
+            "properties": {"page": {"type": "string"}, "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+                           "issues": {"type": "array", "items": {"type": "string"}}}}},
+    },
+}
+
+
+def visual_review_prompt(pages: dict) -> str:
+    listing = "\n".join(f"- pages/{name} (sha256 {digest})" for name, digest in pages.items())
+    return (
+        "You are inspecting the rendered pages of a scientific report before release. The science was reviewed "
+        "separately; judge only what a reader sees. You were given these page images:\n" + listing + "\n\n"
+        "On every page check for clipped, overlapping or unreadable text; empty, missing or cut-off panels; axis "
+        "labels or legends that are absent or illegible; plots that hide outliers or drop uncertainty intervals; "
+        "missing independent donor n or source-table attribution; and rendering artifacts. Report each page by "
+        "its file name (for example page-1.png) with PASS or FAIL and the issues you saw. The overall verdict is "
+        "FAIL if any page fails. Output ONLY JSON matching the schema."
+    )
+
+
+def parse_visual_review(raw: str, pages: dict) -> tuple[str, list[str], list[str]]:
+    """(verdict, findings, validation errors). Anything malformed or incomplete is INVALID, never PASS."""
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        return "INVALID", [], [f"Malformed JSON output: {exc}"]
+    errors = [e.message for e in Draft202012Validator(VISUAL_REVIEW_SCHEMA).iter_errors(parsed)]
+    if errors:
+        return "INVALID", [], errors
+    seen = [item["page"].rsplit("/", 1)[-1] for item in parsed["pages"]]
+    if sorted(seen) != sorted(pages):
+        return "INVALID", [], [f"Reviewed pages {sorted(seen)} differ from the rendered pages {sorted(pages)}"]
+    findings = [f"{item['page']}: {issue}" for item in parsed["pages"] for issue in item["issues"]]
+    page_fail = any(item["verdict"] == "FAIL" for item in parsed["pages"])
+    if page_fail and parsed["verdict"] != "FAIL":
+        return "INVALID", findings, ["A page failed but the overall verdict is PASS"]
+    return parsed["verdict"], findings, []
+
+
+def run_visual_inspection(run_dir: Path, args) -> tuple[int, dict]:
+    """Inspect the rendered report pages and write 05_review/visual_inspection_receipt.json.
+
+    Each page image is frozen and hashed before any adapter sees it. Vision adapters receive the images; text-only
+    adapters are not invoked and are recorded as unable to satisfy visual inspection. The release state is then
+    recomputed (scripts/visual_gate.py) and written to final_handoff/HANDOFF.json."""
+    handoff = visual_gate.read_json(run_dir / visual_gate.HANDOFF_REL)
+    if not isinstance(handoff, dict):
+        raise ValueError(f"Missing {visual_gate.HANDOFF_REL}: package the report first")
+    pages_rel, recorded, _ = visual_gate.rendered(handoff)
+    if not pages_rel or visual_gate.page_hashes(run_dir / pages_rel) != recorded or not recorded:
+        raise ValueError("Rendered pages differ from the packaged page hashes; re-package before inspecting")
+    review_dir = run_dir / "05_review"
+    inspections = []
+    with tempfile.TemporaryDirectory(prefix="critic_visual_") as tmp:
+        snapshot = Path(tmp)
+        (snapshot / "pages").mkdir()
+        for name in recorded:
+            shutil.copyfile(run_dir / pages_rel / name, snapshot / "pages" / name)
+        frozen = visual_gate.page_hashes(snapshot / "pages")
+        if frozen != recorded:
+            raise ValueError("Page copies changed while freezing")
+        images = [snapshot / "pages" / name for name in frozen]
+        schema_path = snapshot / "visual_review.schema.json"
+        schema_path.write_text(json.dumps(VISUAL_REVIEW_SCHEMA))
+        prompt = visual_review_prompt(frozen)
+        for name, adapter, model, effort in (("gemini", args.gemini_adapter, args.gemini_model, args.gemini_effort),
+                                             ("codex", args.codex_adapter, args.codex_model, args.codex_effort)):
+            mode = visual_mode(adapter, images)
+            raw_file = review_dir / f"raw_visual_{name}.json"
+            if mode != "images":
+                raw_file.write_text(f"/* {adapter} is text-only: not invoked for visual inspection */\n")
+                inspections.append(visual_gate.inspection(
+                    name, adapter, mode, {}, "INVALID", ["text-only adapter: page images were not shown"],
+                    model=model, raw_file=raw_file.relative_to(run_dir).as_posix()))
+                continue
+            rc, raw, stderr = invoke_adapter(name, adapter, model, effort, prompt, snapshot, schema_path,
+                                             args.reviewer_timeout, images=images)
+            raw_file.write_text(raw or f"/* ERROR rc={rc} {stderr[:400]} */\n", encoding="utf-8")
+            verdict, findings, errors = ("INVALID", [], [f"Process exited with rc={rc}: {stderr[:200]}"]) \
+                if rc != 0 else parse_visual_review(raw, frozen)
+            inspections.append(visual_gate.inspection(
+                name, adapter, mode, frozen, verdict, findings, model=model, effort=effort,
+                validation_errors=errors, raw_file=raw_file.relative_to(run_dir).as_posix()))
+    visual_gate.add_inspections(run_dir, inspections)
+    state = visual_gate.apply(run_dir)
+    return (0 if state["visual_inspection"] == visual_gate.PASS else 1), state
 
 
 def run_refutation_pass(
@@ -1101,6 +1220,7 @@ def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
             "effort": res["effort"],
             "visual_mode": res["visual_mode"],
             "images_attached": res["images_attached"],
+            "visual_receipt": gate_visual_receipt(name, res, parsed),
             "returncode": res["returncode"],
             "reported_verdict": parsed.get("verdict", "INVALID"),
             "effective_status": res["effective_status"],
@@ -1351,6 +1471,21 @@ def run_self_test(schema_path: Path) -> int:
         assert "run/02_qc_and_prep/umap_scores.csv" not in visible and "inline budget exhausted" in context
         assert "run/03_confounders/notes/free_text.md (" in context and "not on the inline allow-list" in context
 
+        # Wave 3A: the multiome runner is cap-exempt and, with its report, inlined before generic helpers.
+        agy_mo = root / "agy_multiome"
+        for rel, body in {"proposal/stage2_proposal.md": "# proposal\n",
+                          "run/04_results/scripts/run_multiome.py": "# " + "m" * 30_000 + "\n",
+                          "run/04_results/scripts/multiome_report.py": "# report\n",
+                          "run/04_results/scripts/helper.py": "# " + "h" * 30_000 + "\n"}.items():
+            (agy_mo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (agy_mo / rel).write_text(body)
+        files = [{"path": p.relative_to(agy_mo).as_posix(), "sha256": sha256_file(p), "bytes": p.stat().st_size,
+                  "copied": True} for p in sorted(agy_mo.rglob("*")) if p.is_file()]
+        (agy_mo / "evidence_manifest.json").write_text(json.dumps({"files": files}))
+        _, visible = agy_context(agy_mo)
+        assert {"run/04_results/scripts/run_multiome.py", "run/04_results/scripts/multiome_report.py"} <= visible
+        assert "run/04_results/scripts/helper.py" not in visible
+
         # Priority-0 evidence larger than the whole budget: the proposal and the cap-exempt runner (which
         # sorts last by path) are still inlined; the overflow is listed as not inlined.
         agy_full = root / "agy_full"
@@ -1470,6 +1605,43 @@ def run_self_test(schema_path: Path) -> int:
         assert visual_prompt(empty, "images") == ""
         assert visual_mode("agy", images) == "metadata_only" and visual_mode("codex", images) == "images"
         assert visual_mode("codex", []) == "none"
+
+        # Gate records carry a per-adapter visual receipt; text-only reviewers can never satisfy inspection.
+        for item in record["reviewers"].values():
+            receipt = item["visual_receipt"]
+            assert receipt["can_satisfy_visual_inspection"] is False and receipt["images_sha256"] == {}
+            assert receipt["verdict"] == visual_gate.TEXT_ONLY and receipt["reported_verdict"] == "PASS"
+        shown = {"adapter": "codex", "visual_mode": "images", "effective_status": "PASS",
+                 "images_sha256": {"run/04_results/plots/volcano_LP.png": hashlib.sha256(png).hexdigest()}}
+        receipt = gate_visual_receipt("codex", shown, {"verdict": "PASS"})
+        assert receipt["can_satisfy_visual_inspection"] and receipt["images_sha256"] == shown["images_sha256"]
+
+        # Rendered-page inspection (--visual-pages) writes a receipt bound to the exact page hashes.
+        pkg = root / "packaged"
+        (pkg / "05_review/pages").mkdir(parents=True)
+        (pkg / "final_handoff").mkdir()
+        for i in (1, 2):
+            (pkg / f"05_review/pages/page-{i}.png").write_bytes(png + bytes([i]))
+        pages = visual_gate.page_hashes(pkg / "05_review/pages")
+        (pkg / "final_handoff/HANDOFF.json").write_text(json.dumps({
+            "scientific_gate": "PASS", "render_status": "COMPLETE", "fixture": False,
+            "rendered_pages": {"dir": "05_review/pages", "sha256": pages}, "artifact_sha256": {}}))
+        text_only = argparse.Namespace(gemini_adapter="agy", gemini_model="m", gemini_effort="high",
+                                       codex_adapter="mock", codex_model="m", codex_effort="high", reviewer_timeout=30)
+        rc_, state = run_visual_inspection(pkg, text_only)
+        assert rc_ == 1 and state["release_status"] == visual_gate.BLOCKED, state
+        saved = json.loads((pkg / visual_gate.RECEIPT_REL).read_text())
+        assert not any(item["can_satisfy_visual_inspection"] for item in saved["inspections"])
+        vision = argparse.Namespace(**{**vars(text_only), "codex_adapter": "codex"})
+        good = json.dumps({"verdict": "PASS", "pages": [{"page": n, "verdict": "PASS", "issues": []} for n in pages]})
+        for reply, expect in ((good.replace('"page-2.png"', '"page-9.png"'), visual_gate.BLOCKED),
+                              ("looks fine", visual_gate.BLOCKED), (good, visual_gate.APPROVED)):
+            with patch(f"{__name__}.invoke_adapter", return_value=(0, reply, "")) as call:
+                rc_, state = run_visual_inspection(pkg, vision)
+            assert call.call_args.kwargs["images"], "vision adapter was not shown the pages"
+            assert state["release_status"] == expect, (reply, state)
+        (pkg / "05_review/pages/page-1.png").write_bytes(png + b"\x09")
+        assert visual_gate.apply(pkg)["release_status"] == visual_gate.BLOCKED
     print("Critic gate regression checks passed.")
     return 0
 
@@ -1494,6 +1666,8 @@ def main() -> int:
     parser.add_argument("--mock-mode", choices=["clean_pass", "pass_with_blocker", "malformed", "bad_hash"], default="clean_pass")
     parser.add_argument("--fixture", action="store_true", help="Allow two mock reviewers, yielding TEST_PASS only.")
     parser.add_argument("--verify-approved", action="store_true", help="Recheck the approval and reviewed file hashes.")
+    parser.add_argument("--visual-pages", action="store_true",
+                        help="Inspect the packaged report's rendered pages and write the visual release receipt.")
     parser.add_argument("--strict-current-policy", action="store_true",
                         help="With --verify-approved: fail if the repository CLAUDE.md/learnings.md changed since approval.")
     parser.add_argument("--backfill-policy-snapshot", action="store_true",
@@ -1518,6 +1692,10 @@ def main() -> int:
             written = backfill_policy_snapshot(Path(args.run_dir), args.stage, Path.cwd(), args.policy_source)
             print("\n".join(written) if written else f"Policy snapshots already present for {args.stage}")
             return 0
+        if args.visual_pages:
+            rc, state = run_visual_inspection(Path(args.run_dir).resolve(), args)
+            print(json.dumps(state, indent=2))
+            return rc
         if args.verify_approved:
             warnings_out: list[str] = []
             record = verify_gate(Path(args.run_dir), args.stage, fixture=args.fixture, project_root=Path.cwd(),

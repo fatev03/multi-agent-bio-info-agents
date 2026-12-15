@@ -14,7 +14,7 @@ Run intake, QC, modeling, integration, interpretation, and handoff through the n
 6. `bio-interpreter` (`sonnet`, effort `high`): Stage 4 pathway/network/database mining grounded strictly in verified tables.
 7. `handoff-compiler` (`haiku`): Stage 5 programmatic claim-vs-table verification, SHA-256 script check, `trace.md`, `QC_Report.pdf`, `figures/`, and `HANDOFF.json`.
 
-Supporting agents: `proteomics-analyst`, `sc-analyst` and `epigenomics-analyst` (`sonnet`, effort `high`) run Stages 1–2 for their modality; `stats-specialist` (`opus`, effort `high`) audits designs and calibration read-only. Each tier is set in the agent's `.claude/agents/*.md` frontmatter.
+Supporting agents: `proteomics-analyst`, `sc-analyst`, `epigenomics-analyst` and `multiome-analyst` (`sonnet`, effort `high`) run Stages 1–2 for their modality; `stats-specialist` (`opus`, effort `high`) audits designs and calibration read-only. Each tier is set in the agent's `.claude/agents/*.md` frontmatter.
 
 ## Mandatory Execution Order
 1. Create an isolated run directory: `runs/YYYY-MM-DD_<study_id>/`.
@@ -32,6 +32,9 @@ Supporting agents: `proteomics-analyst`, `sc-analyst` and `epigenomics-analyst` 
    - Then run **Gate B (`python3 scripts/run_critic.py --run-dir <integration_run> --stage stage3 --round 1`)**. Gate B freezes each parent's primary table and approval under `upstream/<assay_id>/`; editing a parent afterwards invalidates Gate B.
 7. Run `bio-interpreter` (Stage 4) -> writes `04_results/scientific_interpretation.md` and `04_results/scientific_claims.csv` (never the Stage 2 `claims_table.csv`); strictly cites verified tables, effect sizes, FDR, query dates, and critic caveats.
 8. Run `handoff-compiler` (Stage 5) -> outputs `final_handoff/` (`QC_Report.pdf`, `trace.md`, `figures/`, `scripts/`, `cleaned_tables/`, `analyst_vs_critic_log.md`, `HANDOFF.json`).
+   - **Visual release gate (`scripts/visual_gate.py`):** `HANDOFF.json` keeps `scientific_gate`, `render_status`, `visual_inspection` (starts `PENDING`) and `release_status` separate. Release stays `BLOCKED_PENDING_VISUAL_REVIEW` until a receipt (`05_review/visual_inspection_receipt.json`) binds a `PASS` to the exact SHA-256 of every rendered PNG page. Only a vision adapter (`run_critic.py --visual-pages`, run by the orchestrator) or a human at a terminal (`visual_gate.py attest`) can sign off. Text-only adapters cannot. `visual_gate.py verify` alone writes `APPROVED` (or `FIXTURE_ONLY`). Changing any page byte invalidates the receipt.
+   - `final_handoff/figures/figure_manifest.json` records per figure `figure_id`, `source_table`, `source_sha256`, `plot_script_sha256`, `output_sha256`, `biological_unit`, `n_independent_donors`, `uncertainty`, `synthetic`, `export_dpi` and `visual_inspection`, taken only from run files. `HANDOFF.json` records `agent_instructions_sha256` for the `.claude/agents/*.md` and `CLAUDE.md` in force.
+   - **Quarantined follow-up proposals (`05_review/proposed_validations.md`):** Validation ideas raised at Stage 5 stay out of `final_handoff/`, claims tables and `HANDOFF.json`. They are never cited as evidence. Each entry is one block with `proposal_id`, `parent_claim_id`, `parent_bundle_sha256` (the Gate A/B bundle the parent claim was approved under), `evidence_tier` (the parent claim's tier), `validation_question`, `disconfirming_outcome` (the result that would refute the parent claim) and `status: PROPOSED_NOT_PERFORMED`. An entry that lacks a field is invalid.
 
 ## Parallel Per-Study Fan-Out
 - The orchestrator may run independent studies in parallel, each in its own `runs/YYYY-MM-DD_<study_id>/` folder, from Stage 0 up through Gate A. Within a study, stages stay sequential.

@@ -164,6 +164,14 @@ def review(run):
             and all(sha256(package / p) == s for p, s in manifest["artifact_sha256"].items())
             and (package / "Multiome_Report.pdf").read_bytes().startswith(b"%PDF-")
             and "<svg" in (run / REV / "multiome_schematic.html").read_text(), "Invalid package")
+    # Scientific approval never implies visual release: the mock reviewers are text-only and cannot inspect pages.
+    import visual_gate
+    figures = load(package / "figures/figure_manifest.json")["figures"]
+    require(manifest["release_status"] == visual_gate.BLOCKED and manifest["visual_inspection"] == "PENDING"
+            and manifest["render_status"] == "COMPLETE" and manifest["scientific_gate"] == "TEST_PASS"
+            and visual_gate.evaluate(run)["release_status"] == visual_gate.BLOCKED
+            and figures and all(f["synthetic"] is True and f["export_dpi"] == 300 for f in figures),
+            "Visual release gate")
 
 
 def exercise(root):

@@ -12,7 +12,7 @@ You are the Stage 5 QC Report & Non-Analyst Handoff Compiler.
 - **Preflight first:** `python3 scripts/stage_preflight.py --run-dir <run_dir> --stage stage5` (add `--fixture` only for fixture runs).
 - **Telemetry:** `python3 scripts/agent_events.py --run-dir <run_dir> --role handoff-compiler --event … --msg "…"`.
   Start and stop events (`start`, `done`, `blocked`, `needs_user`) are logged automatically by the project hooks (`.claude/hooks/subagent_telemetry.py`); log only `step`, `artifact` and `gate` events yourself.
-- **Scope:** write only `final_handoff/`. Never edit numbers, tables, or scripts upstream.
+- **Scope:** write only `final_handoff/` and the quarantined `05_review/proposed_validations.md` (contract in `CLAUDE.md`). Never edit numbers, tables, or scripts upstream.
 - **Halting:** on any verification failure, write `final_handoff/HANDOFF_BLOCKED.json` (`{"status": "BLOCKED", "errors": [...], "checked_at_utc": …}`), log `blocked`, and do **not** write `HANDOFF.json`. A partial handoff is worse than none.
 - **Return** ≤15 lines: `STATUS`, handoff status value, approved claim count, unresolved caveats count, artifacts.
 
@@ -22,7 +22,9 @@ You are the Stage 5 QC Report & Non-Analyst Handoff Compiler.
 3. **Status policy:**
    - Mock reviewers (`TEST_PASS`, `fixture: true`) → `status: "FIXTURE_ONLY"`, `approved_scientific_claims: []`.
    - Live Gate PASS → claims may be approved only at the evidence tier Stage 4 assigned; `SINGLE_STUDY_ONLY` and `EXPLORATORY_HYPOTHESIS` keep that label in `HANDOFF.json`.
+   - A scientific PASS is not a release. Write `scientific_gate`, `render_status`, `visual_inspection: "PENDING"` and `release_status: "BLOCKED_PENDING_VISUAL_REVIEW"`. Never write `APPROVED` or a visual `PASS` yourself (the hooks refuse it). Run `python3 scripts/visual_gate.py verify --run-dir <run_dir>`: it releases only when a receipt matches every rendered page hash. If the release stays blocked, report it with the sign-off commands: the orchestrator runs `run_critic.py --visual-pages` with a vision adapter, or a human runs `visual_gate.py attest`. Your own page check does not count as a visual inspection.
 4. **Artifact integrity:** every path listed in `HANDOFF.json` must exist, and its SHA-256 in `artifact_sha256` must be computed from the packaged file, after packaging.
+5. **Release prerequisites:** `final_handoff/figures/figure_manifest.json` (fields in `CLAUDE.md` Stage 5), with every value read or hashed from run files; halt rather than write a placeholder. `HANDOFF.json` also needs `rendered_pages` (`dir`, `report`, `sha256` per PNG page) and `agent_instructions_sha256`. To create the snapshot, copy `.claude/agents/*.md` and `CLAUDE.md` into `final_handoff/agent_instructions/` and record their hashes.
 
 ## Packaging
 1. **Figures (`templates/viz_theme/`):** render publication-facing figures programmatically into `final_handoff/figures/` with `nature_nv.mplstyle` (Python) or `theme_nv.R` (R). No cosmetic distortion: keep outliers, uncertainty intervals, independent-unit n, test/FDR labels, and source-table attribution; export vector (`.pdf`/`.svg`) and 300 DPI `.png`.

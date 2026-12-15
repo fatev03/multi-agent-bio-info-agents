@@ -15,8 +15,9 @@ CODE_ROOT = Path(__file__).resolve().parents[2]
 
 # Pipeline subagents, keyed by Claude Code agent_type. Modality analysts own Stage 1-2 for their assay.
 PIPELINE_ROLES = ("gatekeeper-scout", "qc-analyst", "stat-modeler", "integration-specialist", "bio-interpreter",
-                  "handoff-compiler", "proteomics-analyst", "sc-analyst", "epigenomics-analyst", "stats-specialist")
-MODALITY_ANALYSTS = ("proteomics-analyst", "sc-analyst", "epigenomics-analyst")
+                  "handoff-compiler", "proteomics-analyst", "sc-analyst", "epigenomics-analyst", "multiome-analyst",
+                  "stats-specialist")
+MODALITY_ANALYSTS = ("proteomics-analyst", "sc-analyst", "epigenomics-analyst", "multiome-analyst")
 RUN_NAME = re.compile(r"runs/(\d{4}-\d{2}-\d{2}_[A-Za-z0-9_.-]+)")
 STATUS = re.compile(r"^\W*STATUS:\s*(DONE|BLOCKED|NEEDS_USER)\b")
 
