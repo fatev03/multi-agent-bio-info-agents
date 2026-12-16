@@ -18,13 +18,29 @@ Two kinds of record, never mixed:
     release_status     APPROVED | FIXTURE_ONLY | BLOCKED_PENDING_VISUAL_REVIEW | BLOCKED_ARTIFACT_CHANGED |
                        BLOCKED_RENDER_FAILED | BLOCKED_PACKAGE_INVALID | BLOCKED_SCIENTIFIC_GATE
 
-The receipt (05_review/visual_inspection_receipt.json) is bound to the canonical hash of the package record and
-holds an append-only list of inspections. Only an inspection that saw every rendered page of every report counts:
-a vision adapter in images mode (run_critic.py --visual-pages) or a human at an interactive terminal. Text-only
-adapters and invalid reviews are recorded but never count, and never clear anything. A qualifying FAIL blocks
-release until a later qualifying PASS names it in `resolves`. Each adapter verdict is bound to its saved
-transcript (source_review_sha256), re-hashed on every check. Every path must stay inside the run directory
-without symlinks.
+Inspections live in an append-only, hash-chained revision log per package generation:
+05_review/visual_receipts/<package_generation_id>/rev_0000.json (genesis, written at sealing), rev_0001.json, ...
+one inspection per revision. Each revision is created exclusively (never overwritten) and records the full package
+binding (run_id, generation, canonical package digest, bundle_sha256, figure_manifest_sha256, report and page
+hashes), previous_revision_sha256 and its own revision_sha256, with monotonic timestamps. Writers take an
+exclusive fcntl lock on 05_review/visual_receipts.lock and re-check the package digest while holding it; readers
+take a shared lock. Malformed, truncated, duplicate-key, re-ordered or shortened history blocks and can never be
+extended. If any binding no longer matches the package under the same generation id, DRIFT_DETECTED.json is
+written and that generation stays blocked permanently: re-package to inspect again.
+
+Only an inspection that saw every rendered page of every report counts: a vision adapter in images mode
+(run_critic.py --visual-pages) or a human at an interactive terminal. Every entry is re-derived on every check:
+adapter transcripts (05_review/visual_transcripts/raw_visual_*.json) are re-parsed by parse_visual_review(), the
+one parser run_critic.py also uses, and human attestations are structured records (human_attestation_*.json:
+identity, TTY metadata, pages, verdict, resolved failures, package digest) validated by parse_attestation(). The
+verdict, page coverage and resolved failure ids must equal the entry exactly; a transcript path is unique,
+canonical and run-local. Text-only adapters and invalid reviews are recorded but never count, and never clear
+anything. A qualifying FAIL blocks release until a later qualifying PASS names it in `resolves`.
+
+Release also re-verifies the complete scientific gate (gate_verify.verify_gate, shared with run_critic.py): the
+latest canonical gate record, both reviewers, the fixture flag, evidence bytes, Tier A reports and, for Stage 3,
+every parent's Gate A. execution_plan.json["fixture"] is checked centrally: a fixture-marked run never seals or
+releases as live. Every path must stay inside the run directory without symlinks.
 
 Packaging: every modality reporter (sc, proteomics, geo, airway, epigenomics, integration, multiome) calls
 seal_handoff(). It writes figure_manifest.json from run files only (figure_entry: real source/script/output
@@ -32,8 +48,11 @@ hashes, DPI read from the PNG, donor counts from run files), copies the review-f
 each report into 05_review/visual_pages/<report_id>/ and writes HANDOFF.json with release blocked. PDFs render
 with poppler (pdftoppm, page count checked by pdfinfo). HTML renders with headless Chrome/Chromium
 (VISUAL_GATE_CHROME, else PATH) or Playwright, at a fixed viewport; the render record stores the tool, version,
-viewport and the HTML source SHA-256. A live HTML report with no renderer blocks packaging; a fixture records it
-in `unrendered_reports`, which a live package may never carry. Tests inject HTML_RENDERER_HOOK.
+viewport and the source SHA-256, hashed before and after rendering (a change during rendering fails). Report ids
+must be canonical, every rendered PNG must decode, and the renderer must report a version. A live HTML report with
+no renderer blocks packaging; a fixture records it in `unrendered_reports`, which a live package may never carry.
+HTML_RENDERER_HOOK (tests) is honoured for fixtures only; live tests use a stub browser via VISUAL_GATE_CHROME.
+artifact_drift() compares the whole final_handoff/ inventory, so an unexpected added file also blocks.
 
     python3 scripts/visual_gate.py status --run-dir runs/<run>    # derived state, flags a stale HANDOFF.json
     python3 scripts/visual_gate.py verify --run-dir runs/<run>    # write state; exit 0 only when released
@@ -46,6 +65,8 @@ only (poppler and a browser are external tools).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -56,12 +77,11 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 PACKAGE_SCHEMA = "visual_package/2"
-RECEIPT_SCHEMA = "visual_inspection_receipt/2"
-RECEIPT_REL = "05_review/visual_inspection_receipt.json"
 HANDOFF_REL = "final_handoff/HANDOFF.json"
 FIGURE_MANIFEST_REL = "figures/figure_manifest.json"          # relative to final_handoff/
 STATE_KEYS = ("status", "scientific_gate", "render_status", "visual_inspection", "release_status",
@@ -78,6 +98,7 @@ APPROVED = "APPROVED"
 FIXTURE_ONLY = "FIXTURE_ONLY"
 RELEASED = (APPROVED, FIXTURE_ONLY)
 HEX64 = re.compile(r"[0-9a-f]{64}")
+REPORT_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 class LegacyPackage(ValueError):
@@ -118,10 +139,30 @@ def write_json(path: Path, obj) -> None:
 
 
 def read_json(path: Path):
+    """Lenient read for records whose absence and corruption mean the same thing (None). Receipt history uses
+    load_json_strict, which never hides corruption."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def _no_duplicate_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def load_json_strict(path: Path):
+    """Parse a JSON file or raise ValueError naming it: truncated, malformed, non-UTF-8 or duplicate-key JSON is
+    an error, never silently None."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"{path.name}: malformed JSON ({exc})") from exc
 
 
 def safe_path(run: Path, rel, under: str | None = None) -> Path:
@@ -175,6 +216,53 @@ def png_size(path: Path) -> tuple[int, int] | None:
         if kind == b"IHDR" and len(body) >= 8:
             return struct.unpack(">II", body[:8])
     return None
+
+
+def png_errors(path: Path) -> list[str]:
+    """Full structural check of a rendered page: signature, CRC of every chunk, IHDR first, IEND last, and image
+    data that decompresses to exactly the declared size (non-interlaced). Empty list when the PNG decodes."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return [f"{path.name}: unreadable ({exc})"]
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return [f"{path.name}: not a PNG file"]
+    pos, chunks = 8, []
+    while pos < len(data):
+        if pos + 12 > len(data):
+            return [f"{path.name}: truncated chunk"]
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body, crc = data[pos + 8:pos + 8 + length], data[pos + 8 + length:pos + 12 + length]
+        if len(body) != length or len(crc) != 4 or struct.unpack(">I", crc)[0] != zlib.crc32(kind + body):
+            return [f"{path.name}: corrupt {kind!r} chunk"]
+        chunks.append((kind, body))
+        pos += 12 + length
+        if kind == b"IEND":
+            break
+    if pos != len(data) or not chunks or chunks[0][0] != b"IHDR" or chunks[-1][0] != b"IEND":
+        return [f"{path.name}: chunks must run from IHDR to IEND with nothing after"]
+    width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", chunks[0][1][:13])
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
+    if width < 1 or height < 1 or channels is None:
+        return [f"{path.name}: invalid IHDR"]
+    try:
+        raw = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
+    except zlib.error as exc:
+        return [f"{path.name}: image data does not decompress ({exc})"]
+    if interlace == 0 and len(raw) != height * (1 + (width * channels * depth + 7) // 8):
+        return [f"{path.name}: decoded image size does not match IHDR"]
+    return []
+
+
+def png_bytes(width: int = 64, height: int = 8, seed: bytes = b"", dpi: int | None = None) -> bytes:
+    """A valid grayscale PNG (standard library only) whose pixels derive from seed; optional pHYs resolution."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    fill = hashlib.sha256(seed).digest() * (width // 32 + 1)
+    raw = b"".join(b"\0" + fill[:width] for _ in range(height))
+    phys = chunk(b"pHYs", struct.pack(">IIB", round(dpi / 0.0254), round(dpi / 0.0254), 1)) if dpi else b""
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)) + phys
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
 # ---------------------------------------------------------------------------------------------- package record
@@ -282,8 +370,8 @@ def package_errors(run: Path, package) -> list[str]:
             errors.append("malformed report entry")
             continue
         rid = item.get("report_id")
-        if not isinstance(rid, str) or not rid or rid in seen or "/" in rid:
-            errors.append(f"report_id {rid!r} is missing, duplicated or contains '/'")
+        if not isinstance(rid, str) or not REPORT_ID.fullmatch(rid) or rid in seen:
+            errors.append(f"report_id {rid!r} is missing, duplicated or not canonical ({REPORT_ID.pattern})")
         seen.add(rid)
         if item.get("media_type") not in MEDIA_TYPES:
             errors.append(f"{rid}: media_type must be one of {sorted(MEDIA_TYPES)}")
@@ -316,7 +404,25 @@ def package_errors(run: Path, package) -> list[str]:
             errors.append(f"{rid}: HTML render metadata must record the viewport")
     if package.get("unrendered_reports") and package.get("fixture") is not True:
         errors.append("a live package may not carry unrendered reports")
+    errors += plan_fixture_errors(run, package.get("fixture") is True)
     return errors
+
+
+def plan_fixture_errors(run: Path, fixture: bool) -> list[str]:
+    """execution_plan.json["fixture"] is checked centrally: a run its plan marks as a fixture can never be
+    packaged or released as live, whatever the reporter or its command line says."""
+    plan = run.resolve() / "execution_plan.json"
+    if not plan.is_file():
+        return []
+    try:
+        flag = load_json_strict(plan).get("fixture", False)
+    except (ValueError, AttributeError) as exc:
+        return [f"execution_plan.json is unreadable: {exc}"]
+    if not isinstance(flag, bool):
+        return ["execution_plan.json fixture must be true or false"]
+    if flag and not fixture:
+        return ["execution_plan.json marks this run as a fixture: it cannot be packaged or released as live"]
+    return []
 
 
 def recorded_pages(package: dict) -> dict[str, str]:
@@ -334,12 +440,20 @@ def current_pages(run: Path, package: dict) -> dict[str, str]:
 
 
 def artifact_drift(run: Path, package: dict) -> list[str]:
-    """Packaged files whose bytes no longer match the immutable package record."""
+    """Packaged files whose bytes no longer match the immutable package record, plus any file (or symlink) now
+    in final_handoff/ that the sealed inventory does not list. Only HANDOFF.json's mutable state keys may change."""
     drift = []
     for rel, digest in package["artifact_sha256"].items():
         path = safe_path(run, f"final_handoff/{rel}", under="final_handoff")
         if not path.is_file() or sha256_file(path) != digest:
             drift.append(rel)
+    root = run.resolve() / "final_handoff"
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel == "HANDOFF.json" or (path.is_dir() and not path.is_symlink()):
+            continue
+        if rel not in package["artifact_sha256"]:
+            drift.append(f"unexpected: {rel}")
     return sorted(drift)
 
 
@@ -354,24 +468,293 @@ def load_package(run: Path) -> tuple[dict, dict]:
 
 
 # --------------------------------------------------------------------------------------------- inspections
+# Receipt history: one directory per package generation, 05_review/visual_receipts/<generation>/rev_NNNN.json.
+# rev_0000 (genesis) is written at packaging; each later revision holds one inspection. Revisions are created
+# exclusively (never overwritten), hash-chained through previous_revision_sha256 and bound to the package.
+RECEIPTS_ROOT = "05_review/visual_receipts"
+RECEIPTS_LOCK = "05_review/visual_receipts.lock"
+TRANSCRIPTS_ROOT = "05_review/visual_transcripts"
+REVISION_SCHEMA = "visual_receipt_revision/3"
+ATTESTATION_SCHEMA = "human_visual_attestation/1"
+DRIFT_MARKER = "DRIFT_DETECTED.json"
+REVISION_NAME = re.compile(r"rev_(\d{4})\.json")
+TRANSCRIPT_NAME = re.compile(r"05_review/visual_transcripts/(raw_visual|human_attestation)_\d{8}T\d{12}_"
+                             r"[0-9a-f]{12}_[A-Za-z0-9_.-]{1,40}\.json")
+INSPECTOR = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+
+
+def receipt_dir_rel(package: dict) -> str:
+    return f"{RECEIPTS_ROOT}/{package['package_generation_id']}"
+
+
+def package_bindings(package: dict) -> dict:
+    """Everything a visual inspection is bound to. A revision whose bindings differ is same-generation drift."""
+    return {"run_id": package["run_id"], "package_generation_id": package["package_generation_id"],
+            "package_sha256": canonical_sha256(package), "bundle_sha256": package["bundle_sha256"],
+            "figure_manifest_sha256": package["figure_manifest_sha256"],
+            "report_sha256": {r["report_id"]: r["sha256"] for r in package["reports"]},
+            "rendered_pages_sha256": recorded_pages(package)}
+
+
+@contextlib.contextmanager
+def receipts_lock(run: Path, exclusive: bool = True):
+    """Per-run interprocess lock (fcntl.flock) serialising every receipt read-modify-write."""
+    path = safe_path(run.resolve(), RECEIPTS_LOCK, under="05_review")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def write_new_json(path: Path, obj) -> None:
+    """Create path exactly once: fully written to a temporary file outside the history folder, then hard-linked
+    into place, which fails if the name already exists. A reader never sees a partial or replaced record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent.parent, prefix=f".tmp_{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
+
+
+def write_genesis(run: Path, package: dict) -> None:
+    """rev_0000: binds the receipt history of this generation to the package record at packaging time."""
+    body = {"schema": REVISION_SCHEMA, "kind": "genesis", "seq": 0, "previous_revision_sha256": None,
+            "binding": package_bindings(package), "inspection": None, "written_utc": now_utc()}
+    body["revision_sha256"] = canonical_sha256(body)
+    write_new_json(safe_path(run, f"{receipt_dir_rel(package)}/rev_0000.json", under="05_review"), body)
+
+
+def load_chain(run: Path, package: dict) -> tuple[list[dict], list[str], bool]:
+    """(inspection entries in order, errors, drift). Any error means the history cannot be trusted: release
+    blocks and nothing may be appended. drift is True for same-generation package drift."""
+    folder = safe_path(run, receipt_dir_rel(package), under="05_review")
+    if not folder.is_dir():
+        return [], ["the receipt genesis for this package generation is missing: re-package"], False
+    names = sorted(p.name for p in folder.iterdir())
+    errors, entries, drift = [], [], DRIFT_MARKER in names
+    if drift:
+        errors.append("same-generation package drift was detected earlier: re-package and inspect again")
+    revisions = [n for n in names if n != DRIFT_MARKER]
+    unexpected = [n for n in revisions if not REVISION_NAME.fullmatch(n) or (folder / n).is_symlink()
+                  or not (folder / n).is_file()]
+    if unexpected:
+        errors.append(f"unexpected files in the receipt history: {unexpected}")
+    seqs = sorted(int(REVISION_NAME.fullmatch(n).group(1)) for n in revisions if REVISION_NAME.fullmatch(n))
+    if seqs != list(range(len(seqs))) or not seqs:
+        errors.append(f"receipt revisions are not a contiguous sequence from rev_0000: {seqs}")
+        return [], errors, drift
+    expected, previous, last_written = package_bindings(package), None, None
+    for seq in seqs:
+        name = f"rev_{seq:04d}.json"
+        try:
+            rev = load_json_strict(folder / name)
+        except ValueError as exc:
+            errors.append(f"receipt history is unreadable: {exc}")
+            break
+        if not isinstance(rev, dict) or rev.get("schema") != REVISION_SCHEMA:
+            errors.append(f"{name} is not a {REVISION_SCHEMA} record")
+            break
+        if canonical_sha256({k: v for k, v in rev.items() if k != "revision_sha256"}) != rev.get("revision_sha256"):
+            errors.append(f"{name} fails its hash check")
+            break
+        if rev.get("seq") != seq or rev.get("previous_revision_sha256") != previous:
+            errors.append(f"{name} breaks the hash chain or the sequence order")
+            break
+        binding = rev.get("binding") if isinstance(rev.get("binding"), dict) else {}
+        changed = sorted(k for k in expected if binding.get(k) != expected[k])
+        if changed:
+            errors.append(f"{name} is bound to a different package record ({', '.join(changed)}): same-generation "
+                          "package drift; re-package and inspect again")
+            drift = True
+            break
+        written = parse_utc(rev.get("written_utc"))
+        if written is None or (last_written is not None and written < last_written):
+            errors.append(f"{name} has a missing or non-monotonic written_utc")
+            break
+        last_written, previous = written, rev["revision_sha256"]
+        entry = rev.get("inspection")
+        if seq == 0:
+            if rev.get("kind") != "genesis" or entry is not None:
+                errors.append("rev_0000 is not a genesis record")
+                break
+            continue
+        if rev.get("kind") != "inspection" or not isinstance(entry, dict) or entry.get("seq") != seq or \
+                entry.get("inspection_id") != f"{package['package_generation_id'][:12]}-{seq}":
+            errors.append(f"{name} does not hold inspection {seq} of this generation")
+            break
+        entries.append(entry)
+    return entries, errors, drift
+
+
+def mark_drift(run: Path, package: dict, reasons: list[str]) -> None:
+    """Fail the generation closed permanently: the marker is never removed, so no later inspection counts."""
+    path = safe_path(run, f"{receipt_dir_rel(package)}/{DRIFT_MARKER}", under="05_review")
+    if not path.exists():
+        try:
+            write_new_json(path, {"detected_utc": now_utc(), "reasons": reasons,
+                                  "package_sha256_seen": canonical_sha256(package)})
+        except FileExistsError:
+            pass
+
+
+def receipt_entries(run: Path) -> tuple[list[dict], list[str]]:
+    """(entries, errors) of the current generation's history, read under a shared lock."""
+    run = run.resolve()
+    with receipts_lock(run, exclusive=False):
+        _, package = load_package(run)
+        entries, errors, _ = load_chain(run, package)
+        return entries, errors
+
+
+# ---------------------------------------------------------------------- shared visual-review parsing (stdlib)
+def visual_review_schema(prior_fail_ids) -> dict:
+    """JSON schema the adapter output must match (sent to adapters; parse_visual_review enforces the same rules)."""
+    prior = {"type": "object", "additionalProperties": False, "required": ["inspection_id", "resolved", "note"],
+             "properties": {"inspection_id": {"type": "string"}, "resolved": {"type": "boolean"},
+                            "note": {"type": "string"}}}
+    if prior_fail_ids:
+        prior["properties"]["inspection_id"]["enum"] = list(prior_fail_ids)
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": False,
+        "required": ["verdict", "pages", "prior_failures"],
+        "properties": {
+            "verdict": {"type": "string", "enum": [PASS, FAIL]},
+            "pages": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["page", "verdict", "issues"],
+                "properties": {"page": {"type": "string"}, "verdict": {"type": "string", "enum": [PASS, FAIL]},
+                               "issues": {"type": "array", "items": {"type": "string"}}}}},
+            "prior_failures": {"type": "array", "items": prior, "maxItems": len(prior_fail_ids),
+                               "minItems": len(prior_fail_ids)},
+        },
+    }
+
+
+def _exact_keys(obj, keys) -> bool:
+    return isinstance(obj, dict) and set(obj) == set(keys)
+
+
+def parse_visual_review(raw: str, pages: dict, open_fail_ids) -> tuple[str, list[str], list[str], list[str]]:
+    """(verdict, findings, resolves, errors) from a vision adapter transcript. Anything malformed, incomplete or
+    not covering exactly these pages is INVALID. Used when recording and again at every verify."""
+    fail_ids = list(open_fail_ids)
+    cleaned = (raw or "").strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
+    try:
+        parsed = json.loads(cleaned, object_pairs_hook=_no_duplicate_keys)
+    except ValueError as exc:
+        return "INVALID", [], [], [f"Malformed JSON output: {exc}"]
+    if not _exact_keys(parsed, ("verdict", "pages", "prior_failures")):
+        return "INVALID", [], [], ["output must have exactly verdict, pages and prior_failures"]
+    if parsed["verdict"] not in (PASS, FAIL) or not isinstance(parsed["pages"], list) or \
+            not isinstance(parsed["prior_failures"], list):
+        return "INVALID", [], [], ["verdict must be PASS or FAIL; pages and prior_failures must be lists"]
+    for item in parsed["pages"]:
+        if not _exact_keys(item, ("page", "verdict", "issues")) or not isinstance(item["page"], str) or \
+                item["verdict"] not in (PASS, FAIL) or not isinstance(item["issues"], list) or \
+                not all(isinstance(i, str) for i in item["issues"]):
+            return "INVALID", [], [], ["each page needs exactly page, verdict (PASS|FAIL) and issues (strings)"]
+    for item in parsed["prior_failures"]:
+        if not _exact_keys(item, ("inspection_id", "resolved", "note")) or item["inspection_id"] not in fail_ids \
+                or not isinstance(item["resolved"], bool) or not isinstance(item["note"], str):
+            return "INVALID", [], [], ["each prior failure needs exactly a known inspection_id, resolved and note"]
+    seen = [item["page"].removeprefix("pages/") for item in parsed["pages"]]
+    if sorted(seen) != sorted(pages):
+        return "INVALID", [], [], [f"Reviewed pages {sorted(seen)} differ from the rendered pages {sorted(pages)}"]
+    findings = [f"{item['page']}: {issue}" for item in parsed["pages"] for issue in item["issues"]]
+    page_fail = any(item["verdict"] == FAIL for item in parsed["pages"])
+    addressed = [p["inspection_id"] for p in parsed["prior_failures"]]
+    if sorted(addressed) != sorted(fail_ids):
+        return "INVALID", findings, [], ["prior_failures must address every unresolved earlier failure once"]
+    resolved = {p["inspection_id"]: p["resolved"] for p in parsed["prior_failures"]}
+    if parsed["verdict"] == PASS and (page_fail or not all(resolved.values())):
+        return "INVALID", findings, [], ["PASS with a failing page or an unresolved earlier failure"]
+    return parsed["verdict"], findings, (fail_ids if parsed["verdict"] == PASS else []), []
+
+
+def review_text(pages: dict, verdict: str = PASS, open_fail_ids=(), issues=None) -> str:
+    """A well-formed adapter transcript (tests and demos; real adapters produce this from the schema)."""
+    issues = issues or {}
+    return json.dumps({"verdict": verdict,
+                       "pages": [{"page": key, "verdict": FAIL if issues.get(key) else PASS,
+                                  "issues": list(issues.get(key, []))} for key in sorted(pages)],
+                       "prior_failures": [{"inspection_id": i, "resolved": verdict == PASS, "note": "rechecked"}
+                                          for i in open_fail_ids]})
+
+
+def parse_attestation(raw: str, bindings: dict, open_fail_ids) -> tuple[str, list[str], list[str], list[str], dict]:
+    """(verdict, findings, resolves, errors, reviewed pages) from a structured human attestation record."""
+    try:
+        record = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+    except ValueError as exc:
+        return "INVALID", [], [], [f"malformed attestation: {exc}"], {}
+    keys = ("schema", "inspector", "user", "tty", "package_generation_id", "package_sha256", "report_sha256",
+            "reviewed_pages", "verdict", "resolves", "open_failures_at_review", "confirmation", "notes",
+            "attested_utc")
+    if not _exact_keys(record, keys) or record["schema"] != ATTESTATION_SCHEMA:
+        return "INVALID", [], [], [f"attestation must be a {ATTESTATION_SCHEMA} record with exactly {keys}"], {}
+    errors, pages = [], record["reviewed_pages"]
+    tty = record["tty"]
+    if not _exact_keys(tty, ("interactive", "stdin_isatty", "stdout_isatty", "tty_name")) or \
+            tty["interactive"] is not True or not all(isinstance(tty[k], bool) for k in ("stdin_isatty",
+                                                                                          "stdout_isatty")):
+        errors.append("attestation lacks the interactive terminal record")
+    if not isinstance(record["inspector"], str) or not record["inspector"].strip() or \
+            not isinstance(record["user"], str) or not isinstance(record["notes"], str):
+        errors.append("attestation needs a named inspector, user and notes")
+    for key in ("package_generation_id", "package_sha256", "report_sha256"):
+        if record[key] != bindings[key]:
+            errors.append(f"attestation {key} does not match the package")
+    if pages != bindings["rendered_pages_sha256"]:
+        errors.append("attestation did not cover exactly the rendered pages of the package")
+    if record["verdict"] not in (PASS, FAIL) or parse_utc(record["attested_utc"]) is None:
+        errors.append("attestation verdict must be PASS or FAIL with a zoned attested_utc")
+    if sorted(record["open_failures_at_review"] or []) != sorted(open_fail_ids):
+        errors.append("attestation open failures differ from the receipt entry")
+    want = sorted(open_fail_ids) if record["verdict"] == PASS else []
+    if sorted(record["resolves"] or []) != want:
+        errors.append("a PASS attestation must resolve every open failure; a FAIL resolves none")
+    if not isinstance(pages, dict) or record["confirmation"] != canonical_sha256(pages)[:8]:
+        errors.append("attestation confirmation does not match the reviewed pages")
+    if errors:
+        return "INVALID", [], [], errors, {}
+    return record["verdict"], ([record["notes"]] if record["notes"] else []), want, [], pages
+
+
 def sees_images(adapter, visual_mode, images_sha256) -> bool:
     return (visual_mode == "images" and isinstance(images_sha256, dict) and bool(images_sha256)
             and (adapter in VISION_ADAPTERS or adapter == HUMAN))
 
 
-def save_review(run: Path, inspector: str, text: str) -> dict:
-    """Write a reviewer transcript once (never overwritten) and return its binding fields."""
+def _save_transcript(run: Path, kind: str, inspector: str, text: str) -> dict:
+    if not INSPECTOR.fullmatch(inspector or ""):
+        raise ValueError(f"inspector name {inspector!r} must match {INSPECTOR.pattern}")
     run = run.resolve()
-    name = f"raw_visual_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}_{uuid.uuid4().hex[:8]}_{inspector}.json"
-    rel = f"05_review/{name}"
-    path = safe_path(run, rel, under="05_review")
+    name = f"{kind}_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}_{uuid.uuid4().hex[:12]}_{inspector}.json"
+    path = safe_path(run, f"{TRANSCRIPTS_ROOT}/{name}", under="05_review")
+    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "x", encoding="utf-8") as fh:
         fh.write(text)
-    return {"source_review": rel, "source_review_sha256": sha256_file(path)}
+    return {"source_review": f"{TRANSCRIPTS_ROOT}/{name}", "source_review_sha256": sha256_file(path)}
+
+
+def save_review(run: Path, inspector: str, text: str) -> dict:
+    """Write an adapter transcript once (never overwritten) and return its binding fields."""
+    return _save_transcript(run, "raw_visual", inspector, text)
 
 
 def inspection(inspector: str, adapter: str, visual_mode: str, images_sha256: dict, verdict: str,
-               findings=(), *, resolves=(), **detail) -> dict:
+               findings=(), *, resolves=(), open_failures=(), **detail) -> dict:
     """One inspector's entry. A text-only adapter is recorded but can never satisfy visual inspection."""
     if verdict not in VERDICTS:
         raise ValueError(f"verdict must be one of {sorted(VERDICTS)}, not {verdict!r}")
@@ -381,26 +764,88 @@ def inspection(inspector: str, adapter: str, visual_mode: str, images_sha256: di
             "images_sha256": dict(sorted(images_sha256.items())) if can else {},
             "verdict": verdict if can else TEXT_ONLY, "reported_verdict": verdict,
             "findings": [str(f) for f in findings], "resolves": list(resolves) if can and verdict == PASS else [],
+            "open_failures_at_review": list(open_failures) if can else [],
             "inspected_at_utc": now_utc(), **detail}
 
 
-def receipt_intact(receipt) -> bool:
-    if not isinstance(receipt, dict) or receipt.get("schema") != RECEIPT_SCHEMA:
-        return False
-    body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
-    return canonical_sha256(body) == receipt.get("receipt_sha256")
+def adapter_inspection(run: Path, name: str, adapter: str, mode: str, pages: dict, raw: str, open_fail_ids=(),
+                       *, rc: int = 0, stderr: str = "", **detail) -> dict:
+    """Save an adapter's transcript and build its entry from that transcript, through parse_visual_review (the
+    same parse verify repeats). Text-only adapters and failed calls are recorded but never count."""
+    if mode != "images" or adapter not in VISION_ADAPTERS:
+        saved = save_review(run, name, f"/* {adapter} is text-only: page images were not shown */\n{raw or ''}")
+        return inspection(name, adapter, mode, {}, "INVALID", ["text-only adapter: page images were not shown"],
+                          **detail, **saved)
+    if rc != 0:
+        saved = save_review(run, name, f"/* ERROR rc={rc} {stderr[:400]} */\n{raw or ''}")
+        verdict, findings, resolves, errors = "INVALID", [], [], [f"Process exited with rc={rc}: {stderr[:200]}"]
+    else:
+        saved = save_review(run, name, raw or "")
+        verdict, findings, resolves, errors = parse_visual_review(raw, pages, open_fail_ids)
+    return inspection(name, adapter, mode, pages, verdict, findings, resolves=resolves, open_failures=open_fail_ids,
+                      validation_errors=errors, **detail, **saved)
 
 
-def transcript_errors(run: Path, entry: dict) -> list[str]:
-    if entry.get("adapter") == HUMAN:
-        return []
+def entry_errors(run: Path, entry: dict, prior: list[dict], bindings: dict, used: set) -> list[str]:
+    """Re-derive one inspection from its saved transcript or attestation record and require exact equality."""
+    iid = entry.get("inspection_id") or entry.get("inspector")
+    rel = entry.get("source_review")
+    if not isinstance(rel, str) or not TRANSCRIPT_NAME.fullmatch(rel):
+        return [f"{iid}: transcript path {rel!r} is not a canonical {TRANSCRIPTS_ROOT}/ record"]
+    if rel in used:
+        return [f"{iid}: transcript {rel} is reused by another inspection"]
+    used.add(rel)
     try:
-        path = safe_path(run, entry.get("source_review"), under="05_review")
+        path = safe_path(run, rel, under="05_review")
     except ValueError as exc:
-        return [f"{entry.get('inspection_id')}: transcript {exc}"]
+        return [f"{iid}: transcript {exc}"]
     if not path.is_file() or sha256_file(path) != entry.get("source_review_sha256"):
-        return [f"{entry.get('inspection_id')}: saved transcript is missing or changed"]
+        return [f"{iid}: saved transcript is missing or changed"]
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"{iid}: transcript unreadable ({exc})"]
+    adapter, mode, pages = entry.get("adapter"), entry.get("visual_mode"), entry.get("images_sha256")
+    can = sees_images(adapter, mode, pages)
+    if entry.get("can_satisfy_visual_inspection") is not can:
+        return [f"{iid}: can_satisfy_visual_inspection does not match the adapter and images"]
+    if not can:
+        if entry.get("verdict") != TEXT_ONLY or entry.get("resolves") or entry.get("images_sha256"):
+            return [f"{iid}: a text-only or image-less inspection must be NOT_APPLICABLE_TEXT_ONLY"]
+        return []
+    open_ids = list(entry.get("open_failures_at_review") or [])
+    earlier_fails = {e["inspection_id"] for e in prior
+                     if sees_images(e.get("adapter"), e.get("visual_mode"), e.get("images_sha256"))
+                     and e.get("verdict") == FAIL and e.get("images_sha256") == pages}
+    if not set(open_ids) <= earlier_fails:
+        return [f"{iid}: open_failures_at_review names failures that are not earlier FAILs on these pages"]
+    if adapter == HUMAN:
+        if not rel.startswith(f"{TRANSCRIPTS_ROOT}/human_attestation_"):
+            return [f"{iid}: a human inspection needs a human attestation record"]
+        verdict, findings, resolves, errors, seen = parse_attestation(raw, bindings, open_ids)
+        if seen and seen != pages:
+            errors = errors + ["attestation pages differ from the receipt entry"]
+    else:
+        if not rel.startswith(f"{TRANSCRIPTS_ROOT}/raw_visual_"):
+            return [f"{iid}: an adapter inspection needs an adapter transcript"]
+        verdict, findings, resolves, errors = parse_visual_review(raw, pages, open_ids)
+    if adapter == HUMAN and errors:
+        return [f"{iid}: human attestation record does not verify: {errors}"]
+    if (verdict, findings, resolves) != (entry.get("reported_verdict"), entry.get("findings"),
+                                         entry.get("resolves")) or entry.get("verdict") != verdict:
+        return [f"{iid}: receipt entry does not match its re-parsed transcript (verdict {verdict}, "
+                f"receipt {entry.get('verdict')}/{entry.get('reported_verdict')})"]
     return []
+
+
+def history_errors(run: Path, entries: list[dict], bindings: dict, created) -> list[str]:
+    errors, used = [], set()
+    for i, entry in enumerate(entries):
+        errors += entry_errors(run, entry, entries[:i], bindings, used)
+        stamp = parse_utc(entry.get("inspected_at_utc"))
+        if stamp is None or stamp < created:
+            errors.append(f"{entry.get('inspection_id')}: inspection predates the package (stale)")
+    return errors
 
 
 def unresolved_failures(entries: list[dict], pages: dict) -> tuple[list[dict], list[dict]]:
@@ -418,56 +863,88 @@ def unresolved_failures(entries: list[dict], pages: dict) -> tuple[list[dict], l
     return qualifying, open_fails
 
 
-def add_inspections(run: Path, new: list[dict]) -> dict:
-    """Append inspections to the receipt for the current package generation. Never deletes an earlier entry;
-    a receipt for an earlier generation is kept aside; a tampered receipt is refused, not overwritten."""
+def add_inspections(run: Path, new: list[dict], *, expected_package_sha256: str | None = None) -> dict:
+    """Append inspections to the current generation's history under the receipts lock. The whole existing chain
+    and every earlier entry is re-verified against the current package first: broken, unreadable or drifted
+    history is never extended (drift marks the generation failed for good). Nothing is ever overwritten."""
     run = run.resolve()
-    handoff, package = load_package(run)
-    problems = package_errors(run, package)
-    if problems:
-        raise ValueError(f"Package record is invalid: {problems}")
-    if current_pages(run, package) != recorded_pages(package):
-        raise ValueError("Rendered pages differ from the packaged page hashes; re-package before inspecting")
-    path = safe_path(run, RECEIPT_REL, under="05_review")
-    old = read_json(path) if path.exists() else None
-    entries, previous, created = [], None, now_utc()
-    if old is not None:
-        if not receipt_intact(old):
-            raise ValueError("The existing visual receipt fails its hash check; refusing to overwrite its history")
-        if old.get("package_generation_id") == package["package_generation_id"]:
-            entries, previous, created = list(old["inspections"]), old["receipt_sha256"], old["created_utc"]
-        else:
-            path.rename(path.with_name(f"visual_inspection_receipt.superseded_{old.get('package_generation_id')}.json"))
-    for item in new:
-        entry = dict(item)
-        if entry.get("adapter") != HUMAN and (not entry.get("source_review") or transcript_errors(run, entry)):
-            raise ValueError(f"{entry.get('inspector')}: adapter inspections need a saved transcript (save_review)")
-        entry["seq"] = len(entries) + 1
-        entry["inspection_id"] = f"{package['package_generation_id'][:12]}-{entry['seq']}"
-        entries.append(entry)
-    body = {"schema": RECEIPT_SCHEMA, "run_id": package["run_id"],
-            "package_generation_id": package["package_generation_id"],
-            "package_sha256": canonical_sha256(package), "bundle_sha256": package["bundle_sha256"],
-            "figure_manifest_sha256": package["figure_manifest_sha256"],
-            "report_sha256": {r["report_id"]: r["sha256"] for r in package["reports"]},
-            "rendered_pages_sha256": recorded_pages(package),
-            "created_utc": created, "updated_utc": now_utc(), "previous_receipt_sha256": previous,
-            "inspections": entries}
-    body["receipt_sha256"] = canonical_sha256(body)
-    write_json(path, body)
-    return body
+    with receipts_lock(run):
+        _, package = load_package(run)
+        problems = package_errors(run, package)
+        if problems:
+            raise ValueError(f"Package record is invalid: {problems}")
+        if expected_package_sha256 is not None and canonical_sha256(package) != expected_package_sha256:
+            raise ValueError("The package record changed while the pages were being inspected; inspect again")
+        if current_pages(run, package) != recorded_pages(package):
+            raise ValueError("Rendered pages differ from the packaged page hashes; re-package before inspecting")
+        entries, errors, drift = load_chain(run, package)
+        if drift:
+            mark_drift(run, package, errors)
+        if errors:
+            raise ValueError(f"Visual receipt history cannot be extended: {errors}")
+        bindings, created = package_bindings(package), parse_utc(package["created_utc"])
+        errors = history_errors(run, entries, bindings, created)
+        if errors:
+            raise ValueError(f"Visual receipt history does not verify: {errors}")
+        folder = safe_path(run, receipt_dir_rel(package), under="05_review")
+        head = load_json_strict(folder / f"rev_{len(entries):04d}.json")["revision_sha256"]
+        used = {e["source_review"] for e in entries}
+        for item in new:
+            entry = dict(item)
+            seq = len(entries) + 1
+            entry["seq"], entry["inspection_id"] = seq, f"{package['package_generation_id'][:12]}-{seq}"
+            problems = entry_errors(run, entry, entries, bindings, used)
+            if problems:
+                raise ValueError(f"{entry.get('inspector')}: inspection does not match its saved transcript: "
+                                 f"{problems}")
+            body = {"schema": REVISION_SCHEMA, "kind": "inspection", "seq": seq, "previous_revision_sha256": head,
+                    "binding": bindings, "inspection": entry, "written_utc": now_utc()}
+            body["revision_sha256"] = canonical_sha256(body)
+            write_new_json(folder / f"rev_{seq:04d}.json", body)
+            entries.append(entry)
+            head = body["revision_sha256"]
+        handoff_path = safe_path(run, HANDOFF_REL, under="final_handoff")
+        handoff = read_json(handoff_path)
+        receipt = dict(handoff.get("visual_receipt") or {})
+        receipt.update(revisions=len(entries) + 1, head_revision_sha256=head)
+        handoff["visual_receipt"] = receipt
+        write_json(handoff_path, handoff)
+        return {"package_generation_id": package["package_generation_id"], "head_revision_sha256": head,
+                "inspections": entries}
 
 
 # ----------------------------------------------------------------------------------------------- evaluation
-def evaluate(run: Path) -> dict:
-    """Derive the release state from the files on disk. Never trusts a status stored in HANDOFF.json."""
+def project_root_of(run: Path) -> Path:
     run = run.resolve()
+    return run.parent.parent if run.parent.name == "runs" else Path(__file__).resolve().parents[1]
+
+
+def scientific_errors(run: Path, package: dict) -> list[str]:
+    """Re-run the complete scientific gate verification (gate_verify.verify_gate) at release time: canonical latest
+    round, both reviewers, explicit fixture flags, reviewed evidence bytes, Tier A reports and Stage 3 parents."""
+    import gate_verify
+    record = package["scientific_gate_record"]
+    try:
+        gate = gate_verify.verify_gate(run, record.get("stage"), fixture=package.get("fixture") is True,
+                                       project_root=project_root_of(run))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return [f"scientific gate no longer verifies: {exc}"]
+    errors = []
+    canonical = f"05_review/critic_gate_{record.get('stage')}_r{gate['round']}.json"
+    if record.get("path") != canonical or record.get("round") != gate["round"]:
+        errors.append(f"the package was sealed against {record.get('path')}, not the latest gate record {canonical}")
+    if gate.get("bundle_sha256") != package.get("bundle_sha256"):
+        errors.append("bundle_sha256 differs from the verified scientific gate")
+    return errors
+
+
+def _evaluate(run: Path) -> dict:
     handoff, package = load_package(run)
     reasons, stored = [], {k: handoff.get(k) for k in ("release_status", "visual_inspection", "status")}
     problems = package_errors(run, package)
     gate_status = gate_errors(run, package)[1] if not problems else None
-    visual, receipt_status, receipt_sha = PENDING, "ABSENT", None
-    render, drift = "FAILED", []
+    visual, receipt_status, receipt_sha, drift_found = PENDING, "ABSENT", None, False
+    render, drift, science, revisions = "FAILED", [], [], None
     if problems:
         reasons += problems
     else:
@@ -480,32 +957,32 @@ def evaluate(run: Path) -> dict:
             reasons.append(f"rendered pages changed since packaging: {changed}")
         drift = artifact_drift(run, package)
         if drift:
-            reasons.append(f"packaged artifacts changed since packaging: {drift}")
-        receipt_path = safe_path(run, RECEIPT_REL, under="05_review")
-        receipt = read_json(receipt_path) if receipt_path.exists() else None
-        if receipt_path.exists():
-            receipt_sha = receipt.get("receipt_sha256") if isinstance(receipt, dict) else None
-            created = parse_utc(receipt.get("created_utc")) if isinstance(receipt, dict) else None
-            bad_transcripts = [] if not receipt_intact(receipt) else \
-                [e for item in receipt["inspections"] for e in transcript_errors(run, item)]
-            if not receipt_intact(receipt) or bad_transcripts:
+            reasons.append(f"packaged artifacts changed or appeared since packaging: {drift}")
+        science = scientific_errors(run, package)
+        reasons += science
+        entries, chain_errors, drift_found = load_chain(run, package)
+        known = (handoff.get("visual_receipt") or {}).get("revisions")
+        revisions = known if chain_errors else len(entries) + 1
+        if not chain_errors and type(known) is int and revisions < known:
+            chain_errors = [f"receipt history was shortened: {known} revisions were recorded, {revisions} remain"]
+            revisions = known
+        if chain_errors:
+            receipt_status = "INVALIDATED" if drift_found else "TAMPERED"
+            reasons += chain_errors
+        else:
+            folder = safe_path(run, receipt_dir_rel(package), under="05_review")
+            receipt_sha = load_json_strict(folder / f"rev_{len(entries):04d}.json")["revision_sha256"]
+            bad = history_errors(run, entries, package_bindings(package), parse_utc(package["created_utc"]))
+            if bad:
                 receipt_status = "TAMPERED"
-                reasons += bad_transcripts or ["visual receipt hash does not match its contents"]
-            elif (receipt.get("package_generation_id") != package["package_generation_id"]
-                  or receipt.get("run_id") != package["run_id"]
-                  or receipt.get("package_sha256") != canonical_sha256(package)):
-                receipt_status = "INVALIDATED"
-                reasons.append("visual receipt belongs to a different package generation or package record")
-            elif created is None or created < parse_utc(package["created_utc"]) or any(
-                    (parse_utc(e.get("inspected_at_utc")) or created) < parse_utc(package["created_utc"])
-                    for e in receipt["inspections"]):
-                receipt_status = "INVALIDATED"
-                reasons.append("visual receipt predates the package (stale)")
-            elif changed or receipt.get("rendered_pages_sha256") != current:
+                reasons += bad
+            elif changed:
                 receipt_status = "INVALIDATED"
                 reasons.append("visual receipt is bound to different page hashes than the rendered pages")
+            elif not entries:
+                reasons.append("no visual inspection is recorded yet")
             else:
-                qualifying, open_fails = unresolved_failures(receipt["inspections"], current)
+                qualifying, open_fails = unresolved_failures(entries, current)
                 if open_fails:
                     visual, receipt_status = FAIL, "FAILED"
                     reasons.append("unresolved visual FAIL from " + ", ".join(
@@ -523,6 +1000,8 @@ def evaluate(run: Path) -> dict:
         release = "BLOCKED_RENDER_FAILED"
     elif drift:
         release = "BLOCKED_ARTIFACT_CHANGED"
+    elif science:
+        release = "BLOCKED_SCIENTIFIC_GATE"
     elif visual != PASS:
         release = BLOCKED
     elif fixture:
@@ -533,40 +1012,65 @@ def evaluate(run: Path) -> dict:
         release = APPROVED
     state = {"scientific_gate": gate_status, "render_status": render, "visual_inspection": visual,
              "release_status": release, "fixture": fixture,
-             "visual_receipt": {"status": receipt_status, "receipt_sha256": receipt_sha, "path": RECEIPT_REL,
-                                "reasons": reasons}}
+             "visual_receipt": {"status": receipt_status, "head_revision_sha256": receipt_sha,
+                                "path": receipt_dir_rel(package) if not problems else RECEIPTS_ROOT,
+                                "revisions": None if problems else revisions, "reasons": reasons}}
     state["status"] = FIXTURE_ONLY if fixture else release
     state["stale_handoff"] = any(stored[k] is not None and stored[k] != state[k] for k in stored)
+    state["_drift"] = drift_found and not problems
+    return state
+
+
+def evaluate(run: Path) -> dict:
+    """Derive the release state from the files on disk. Never trusts a status stored in HANDOFF.json."""
+    run = run.resolve()
+    with receipts_lock(run, exclusive=False):
+        state = _evaluate(run)
+    state.pop("_drift", None)
     return state
 
 
 def apply(run: Path) -> dict:
     """Write the derived state into the mutable HANDOFF.json keys. Never touches the package record or any
-    packaged artifact, so a drifted artifact can never be re-baselined here."""
+    packaged artifact, so a drifted artifact can never be re-baselined here. Same-generation package drift
+    marks the generation failed for good."""
     run = run.resolve()
-    state = evaluate(run)
-    path = safe_path(run, HANDOFF_REL, under="final_handoff")
-    handoff = read_json(path)
-    handoff.update({k: state[k] for k in STATE_KEYS if k in state})
-    handoff["release_checked_at_utc"] = now_utc()
-    write_json(path, handoff)
+    with receipts_lock(run):
+        state = _evaluate(run)
+        if state.pop("_drift", False):
+            mark_drift(run, load_package(run)[1], state["visual_receipt"]["reasons"])
+        path = safe_path(run, HANDOFF_REL, under="final_handoff")
+        handoff = read_json(path)
+        handoff.update({k: state[k] for k in STATE_KEYS if k in state})
+        handoff["release_checked_at_utc"] = now_utc()
+        write_json(path, handoff)
     state["stale_handoff"] = False
     return state
 
 
+def _tty_name() -> str | None:
+    try:
+        return os.ttyname(sys.stdin.fileno())
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def attest(run: Path, inspector: str, verdict: str, notes: str, ask=input, interactive: bool | None = None) -> dict:
-    """Record a human visual inspection. Requires an interactive terminal: agents cannot attest."""
+    """Record a human visual inspection as a structured attestation record (re-verified at every check).
+    Requires an interactive terminal: agents cannot attest."""
     if interactive is None:
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if not interactive:
         raise PermissionError("Human attestation needs an interactive terminal. Agents and scripts cannot attest; "
                               "the orchestrator uses run_critic.py --visual-pages for an adapter inspection.")
+    if verdict not in (PASS, FAIL):
+        raise ValueError("verdict must be PASS or FAIL")
     run = run.resolve()
     _, package = load_package(run)
+    entries, errors = receipt_entries(run)
+    if errors:
+        raise ValueError(f"Visual receipt history cannot be extended: {errors}")
     pages = recorded_pages(package)
-    receipt = read_json(run / RECEIPT_REL)
-    entries = receipt["inspections"] if receipt_intact(receipt) and \
-        receipt.get("package_generation_id") == package["package_generation_id"] else []
     open_fails = unresolved_failures(entries, pages)[1]
     digest = canonical_sha256(pages)
     print(f"Package {package['package_generation_id']} ({package['run_id']}), rendered pages:")
@@ -575,13 +1079,25 @@ def attest(run: Path, inspector: str, verdict: str, notes: str, ask=input, inter
     for fail in open_fails:
         print(f"  UNRESOLVED FAIL {fail['inspection_id']} by {fail['inspector']}: {'; '.join(fail['findings'])}")
     typed = ask(f"Inspect every page above{' and each failure' if open_fails else ''}. To confirm, type the first "
-                f"8 characters of {digest}: ")
-    if typed.strip() != digest[:8]:
+                f"8 characters of {digest}: ").strip()
+    if typed != digest[:8]:
         raise PermissionError("Confirmation did not match; nothing recorded")
-    resolves = [f["inspection_id"] for f in open_fails] if verdict == PASS else []
+    bindings = package_bindings(package)
+    open_ids = [f["inspection_id"] for f in open_fails]
+    resolves = open_ids if verdict == PASS else []
+    import getpass
+    record = {"schema": ATTESTATION_SCHEMA, "inspector": inspector, "user": getpass.getuser(),
+              "tty": {"interactive": True, "stdin_isatty": sys.stdin.isatty(), "stdout_isatty": sys.stdout.isatty(),
+                      "tty_name": _tty_name()},
+              "package_generation_id": bindings["package_generation_id"], "package_sha256": bindings["package_sha256"],
+              "report_sha256": bindings["report_sha256"], "reviewed_pages": pages, "verdict": verdict,
+              "resolves": resolves, "open_failures_at_review": open_ids, "confirmation": typed, "notes": notes or "",
+              "attested_utc": now_utc()}
+    handle = re.sub(r"[^A-Za-z0-9_.-]", "_", inspector)[:40] or "human"
+    saved = _save_transcript(run, "human_attestation", handle, json.dumps(record, indent=2) + "\n")
     item = inspection(inspector, HUMAN, "images", pages, verdict, [notes] if notes else [], resolves=resolves,
-                      inspector_kind="human")
-    return add_inspections(run, [item])
+                      open_failures=open_ids, inspector_kind="human", **saved)
+    return add_inspections(run, [item], expected_package_sha256=bindings["package_sha256"])
 
 
 # ------------------------------------------------------------------------------- shared reporter packaging
@@ -615,19 +1131,35 @@ def pdf_page_count(pdf: Path) -> int:
     return int(match.group(1))
 
 
+def check_pages(source: Path, out_dir: Path) -> list[Path]:
+    """Every rendered page must be a decodable PNG; raises otherwise."""
+    pages = sorted(out_dir.glob("*.png"))
+    bad = [e for page in pages for e in png_errors(page)]
+    if not pages or bad or any(p.is_symlink() for p in pages):
+        raise ValueError(f"{source.name}: the renderer produced no valid PNG pages {bad}")
+    return pages
+
+
 def render_pdf(pdf: Path, out_dir: Path, dpi: int = PDF_RENDER_DPI) -> dict:
-    """Rasterize every page with pdftoppm and check the page count against pdfinfo."""
+    """Rasterize every page with pdftoppm and check the page count against pdfinfo. The PDF is hashed before and
+    after rendering; a change in between fails. source_sha256 binds the pages to those exact bytes."""
     tool = shutil.which("pdftoppm")
     if tool is None:
         raise ValueError("pdftoppm (poppler) is required to render report pages")
+    source = sha256_file(pdf)
+    expected = pdf_page_count(pdf)
     out_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run([tool, "-png", "-r", str(dpi), str(pdf), str(out_dir / "page")], check=True,
                    capture_output=True)
-    pages = sorted(out_dir.glob("*.png"))
-    expected = pdf_page_count(pdf)
-    if len(pages) != expected or any(p.stat().st_size == 0 for p in pages):
+    pages = check_pages(pdf, out_dir)
+    if sha256_file(pdf) != source:
+        raise ValueError(f"{pdf.name} changed while it was rendered")
+    if len(pages) != expected:
         raise ValueError(f"{pdf.name}: rendered {len(pages)} of {expected} pages")
-    return {"tool": "pdftoppm", "version": _tool_version([tool, "-v"]), "dpi": dpi, "pages": expected}
+    version = _tool_version([tool, "-v"])
+    if not version or version == "unknown":
+        raise ValueError("pdftoppm did not report a version")
+    return {"tool": "pdftoppm", "version": version, "dpi": dpi, "pages": expected, "source_sha256": source}
 
 
 def chrome_binary() -> str | None:
@@ -675,26 +1207,31 @@ def _playwright_renderer():
     return render
 
 
-def html_renderer():
-    """The injected hook, else local headless Chrome/Chromium, else Playwright; None when nothing is installed."""
-    if HTML_RENDERER_HOOK is not None:
+def html_renderer(*, allow_hook: bool = False):
+    """Local headless Chrome/Chromium (VISUAL_GATE_CHROME, else PATH), else Playwright; None when neither is
+    installed. HTML_RENDERER_HOOK is honoured only with allow_hook, which seal_handoff grants to fixtures alone:
+    a live package is always rendered by a real browser."""
+    if allow_hook and HTML_RENDERER_HOOK is not None:
         return HTML_RENDERER_HOOK
     binary = chrome_binary()
     return _chrome_renderer(binary) if binary else _playwright_renderer()
 
 
 def render_html(html: Path, out_dir: Path, renderer=None, viewport=HTML_VIEWPORT) -> dict:
+    """Render an HTML report to PNG pages at a fixed viewport. Hashed before and after; pages must decode; the
+    renderer must name its tool and version. source_sha256 binds the pages to the exact HTML bytes."""
     renderer = renderer or html_renderer()
     if renderer is None:
         raise ValueError("No deterministic HTML renderer (headless Chrome/Chromium or Playwright) is installed")
     source = sha256_file(html)
     meta = dict(renderer(html, out_dir, tuple(viewport)) or {})
-    pages = sorted(out_dir.glob("*.png"))
-    if not pages or any(p.stat().st_size == 0 for p in pages) or not meta.get("tool"):
-        raise ValueError(f"{html.name}: the HTML renderer produced no pages or no metadata")
+    pages = sorted(out_dir.glob("*.png")) if out_dir.is_dir() else []
+    if not pages or not meta.get("tool") or not str(meta.get("version") or "").strip():
+        raise ValueError(f"{html.name}: the HTML renderer produced no pages or no tool/version metadata")
+    pages = check_pages(html, out_dir)
     if sha256_file(html) != source:
         raise ValueError(f"{html.name} changed while it was rendered")
-    return {**meta, "viewport": list(viewport), "pages": len(pages)}
+    return {**meta, "viewport": list(viewport), "pages": len(pages), "source_sha256": source}
 
 
 def figure_entry(run: Path, folder: Path, *, figure_id: str, sources, plot_script: str, outputs,
@@ -806,6 +1343,19 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
     fixture = gate.get("fixture") is True
     if fixture != (gate.get("gate_status") == "TEST_PASS"):
         raise ValueError("Gate record mixes fixture and live status")
+    plan_problems = plan_fixture_errors(run, fixture)
+    if plan_problems:
+        raise ValueError(plan_problems[0])
+    if html_renderer_fn is not None and not fixture:
+        raise ValueError("An injected HTML renderer is accepted for fixtures only; live packages use a real browser")
+    ids = [spec.get("report_id") for spec in reports]
+    for spec in reports:
+        if not isinstance(spec.get("report_id"), str) or not REPORT_ID.fullmatch(spec["report_id"]) or \
+                ids.count(spec["report_id"]) != 1:
+            raise ValueError(f"report_id {spec.get('report_id')!r} is not a unique canonical id ({REPORT_ID.pattern})")
+        if not isinstance(spec.get("file"), str) or PurePosixPath(spec["file"]).name != spec["file"] or \
+                spec["file"] in ("", ".", "..", "HANDOFF.json"):
+            raise ValueError(f"report file {spec.get('file')!r} must be a plain file name inside final_handoff/")
     if not figures:
         raise ValueError("A package needs at least one figure in figure_manifest.json")
     if not reports:
@@ -828,7 +1378,9 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
                 meta = render_pdf(path, out)
             elif spec["media_type"] == "html":
                 try:
-                    meta = render_html(path, out, html_renderer_fn)
+                    renderer = html_renderer_fn if fixture else None
+                    renderer = renderer or html_renderer(allow_hook=fixture)
+                    meta = render_html(path, out, renderer)
                 except ValueError as exc:
                     if not fixture:
                         raise ValueError(f"Live package blocked: HTML report {spec['file']} cannot be visually "
@@ -840,11 +1392,10 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
             else:
                 raise ValueError(f"Unsupported media_type {spec['media_type']!r}")
             renders[rid] = (out, meta)
-        receipt = run / RECEIPT_REL
-        if receipt.exists():
-            old = read_json(receipt) or {}
-            receipt.rename(receipt.with_name("visual_inspection_receipt.superseded_"
-                                             f"{old.get('package_generation_id', 'unknown')}.json"))
+        for spec in reports:                             # the bytes rendered are the bytes packaged
+            if spec["report_id"] in renders and \
+                    renders[spec["report_id"]][1]["source_sha256"] != sha256_file(folder / spec["file"]):
+                raise ValueError(f"{spec['file']} changed after it was rendered")
         pages_root = safe_path(run, PAGES_ROOT, under="05_review")
         if pages_root.exists():
             shutil.rmtree(pages_root)                    # derived renders of an earlier attempt
@@ -855,7 +1406,7 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
             target = pages_root / spec["report_id"]
             shutil.copytree(out, target)
             specs.append({**spec, "expected_pages": meta["pages"], "pages_dir": f"{PAGES_ROOT}/{spec['report_id']}",
-                          "render": {**meta, "source_sha256": sha256_file(folder / spec["file"])}})
+                          "render": dict(meta)})
     record = build_package(run, folder, gate_record_rel=f"05_review/critic_gate_{gate['stage']}_r{gate['round']}.json",
                            fixture=fixture, reports=specs, agent_instructions=agents, unrendered=unrendered)
     index = {**handoff_fields,
@@ -863,30 +1414,65 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
              "live_review_performed": not fixture,
              "scientific_gate": gate["gate_status"], "render_status": "COMPLETE", "visual_inspection": PENDING,
              "release_status": BLOCKED,
-             "visual_receipt": {"status": "ABSENT", "receipt_sha256": None, "path": RECEIPT_REL, "reasons": []},
+             "visual_receipt": {"status": "ABSENT", "head_revision_sha256": None, "path": receipt_dir_rel(record),
+                                "reasons": []},
              "bundle_sha256": gate["bundle_sha256"],
              "figure_ids": [f["figure_id"] for f in figures],
              "package": record, "package_sha256": canonical_sha256(record)}
     (folder / "HANDOFF.json").write_text(json.dumps(index, indent=2) + "\n")
+    with receipts_lock(run):
+        write_genesis(run, record)
     folder.rename(dest)
     return index
 
 
 # ---------------------------------------------------------------------------------------- test-only fixture
+def tier_a_report(run: Path, rel: str, kind: str, inputs: dict, **extra) -> None:
+    """A passing Tier A deterministic report binding the given run files by hash (tests only)."""
+    path = run / rel
+    write_json(path, {"tier": "A", "verified": True, "status": "PASS", "errors": [], "kind": kind,
+                      "inputs": {k: {"path": os.path.relpath(run / v, path.parent), "sha256": sha256_file(run / v)}
+                                 for k, v in inputs.items()}, **extra})
+
+
+def demo_gate(run: Path, *, fixture: bool = False, stage: str = "stage2") -> dict:
+    """A scientific gate that genuinely verifies (gate_verify.verify_gate): two reviewers, Tier A reports, an
+    evidence manifest over real file bytes and a frozen policy snapshot. For tests only."""
+    review = run / "05_review"
+    (run / "01_download").mkdir(parents=True, exist_ok=True)
+    (run / "02_qc_and_prep").mkdir(parents=True, exist_ok=True)
+    (run / "01_download/counts.csv").write_text("feature_id,s1,s2\nG1,10,12\n")
+    (run / "01_download/samples.csv").write_text("sample_id,condition,unit\ns1,a,u1\ns2,b,u2\n")
+    (run / "02_qc_and_prep/qc_thresholds.json").write_text('{"min_count": 10}\n')
+    tier_a_report(run, "01_download/design_gate.json", "design",
+                  {"counts": "01_download/counts.csv", "metadata": "01_download/samples.csv"}, contrast_estimable=True)
+    tier_a_report(run, "02_qc_and_prep/threshold_gate.json", "thresholds",
+                  {"thresholds": "02_qc_and_prep/qc_thresholds.json"})
+    review.mkdir(parents=True, exist_ok=True)
+    (review / f"{stage}_proposal.md").write_text("# Proposal\n")
+    files = [{"path": f"proposal/{stage}_proposal.md", "sha256": sha256_file(review / f"{stage}_proposal.md"),
+              "bytes": 11, "copied": True}]
+    for rel in ("01_download/counts.csv", "01_download/samples.csv", "01_download/design_gate.json",
+                "02_qc_and_prep/threshold_gate.json"):
+        files.append({"path": f"run/{rel}", "sha256": sha256_file(run / rel), "bytes": 1, "copied": True})
+    write_json(review / f"evidence_manifest_{stage}_r1.json", {"files": files})
+    status, adapter = ("TEST_PASS", "mock") if fixture else ("PASS", "codex")
+    gate = {"stage": stage, "round": 1, "fixture": fixture, "gate_status": status,
+            "bundle_sha256": canonical_sha256(files),
+            "reviewers": {name: {"adapter": adapter, "effective_status": "PASS"} for name in ("gemini", "codex")}}
+    write_json(review / f"critic_gate_{stage}_r1.json", gate)
+    return gate
+
+
 def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "pdf", 2),)) -> dict:
-    """Write a minimal but fully hashed package (gate record, evidence manifest, figure manifest, reports and
-    rendered pages) under run. For tests only: every value is synthetic."""
+    """Write a minimal but fully hashed package (verifiable gate, figure manifest, reports, valid rendered pages
+    and the receipt genesis) under run. For tests only: every value is synthetic."""
     run.mkdir(parents=True, exist_ok=True)
     review, out = run / "05_review", run / "final_handoff"
-    review.mkdir(exist_ok=True)
-    (out / "figures").mkdir(parents=True, exist_ok=True)
-    files = [{"path": "proposal/stage2_proposal.md", "sha256": "1" * 64, "bytes": 1, "copied": True}]
-    write_json(review / "evidence_manifest_stage2_r1.json", {"files": files})
+    demo_gate(run, fixture=fixture)
     status = "TEST_PASS" if fixture else "PASS"
-    write_json(review / "critic_gate_stage2_r1.json", {"stage": "stage2", "round": 1, "fixture": fixture,
-                                                      "gate_status": status, "bundle_sha256": canonical_sha256(files)})
+    (out / "figures").mkdir(parents=True, exist_ok=True)
     write_json(out / FIGURE_MANIFEST_REL, {"schema": "figure_manifest/1", "figures": [{"figure_id": "demo"}]})
-    png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sIIB", 9, b"pHYs", 11811, 11811, 1) + b"\0" * 4
     specs = []
     for rid, media, n in reports:
         name = f"{rid}.{media}"
@@ -894,8 +1480,8 @@ def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "
         pages = review / f"{rid}_pages"
         pages.mkdir(exist_ok=True)
         for i in range(1, n + 1):
-            (pages / f"page-{i}.png").write_bytes(png + rid.encode() + bytes([i]))
-        render = {"tool": "demo", "source_sha256": sha256_file(out / name)}
+            (pages / f"page-{i}.png").write_bytes(png_bytes(seed=rid.encode() + bytes([i]), dpi=300))
+        render = {"tool": "demo", "version": "1", "source_sha256": sha256_file(out / name)}
         if media == "html":
             render["viewport"] = list(HTML_VIEWPORT)
         specs.append({"report_id": rid, "file": name, "media_type": media, "expected_pages": n,
@@ -906,7 +1492,20 @@ def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "
                "visual_inspection": PENDING, "release_status": BLOCKED, "package": package,
                "package_sha256": canonical_sha256(package)}
     write_json(out / "HANDOFF.json", handoff)
+    with receipts_lock(run):
+        write_genesis(run, package)
     return handoff
+
+
+def vision_pass(run: Path, name: str = "codex", verdict: str = PASS, pages=None, issues=None) -> dict:
+    """A vision-adapter inspection of every rendered page (or the given pages), built from a structured
+    transcript exactly as run_critic.py --visual-pages records it. Tests only."""
+    package = load_package(run)[1]
+    pages = recorded_pages(package) if pages is None else pages
+    entries, _ = receipt_entries(run)
+    open_ids = [f["inspection_id"] for f in unresolved_failures(entries, pages)[1]]
+    raw = review_text(pages, verdict, open_ids, issues)
+    return adapter_inspection(run, name, "codex" if name == "codex" else "gemini-api", "images", pages, raw, open_ids)
 
 
 class _hook:
@@ -924,6 +1523,15 @@ class _hook:
         HTML_RENDERER_HOOK, chrome_binary, _playwright_renderer = self.saved
 
 
+def _raises(fn, needle: str, what: str) -> None:
+    try:
+        fn()
+    except (ValueError, PermissionError) as exc:
+        assert needle in str(exc), (what, exc)
+    else:
+        raise AssertionError(what)
+
+
 def self_test() -> int:
     """Stdlib-only checks; scripts/test_visual_gate.py exercises a packaged multiome report end to end."""
     with tempfile.TemporaryDirectory(prefix="visual_gate_") as tmp:
@@ -931,45 +1539,55 @@ def self_test() -> int:
         make_demo_package(run, reports=(("report", "pdf", 2), ("schematic", "html", 1)))
         _, package = load_package(run)
         assert png_dpi(run / "05_review/report_pages/page-1.png") == 300.0
+        assert not png_errors(run / "05_review/report_pages/page-1.png")
         assert len(recorded_pages(package)) == 3 and apply(run)["release_status"] == BLOCKED
         pages = current_pages(run, package)
-        text = save_review(run, "gemini", "{}")
-        add_inspections(run, [inspection("gemini", "agy", "metadata_only", pages, PASS, **text)])
+        # Text-only adapters are recorded but never count.
+        add_inspections(run, [adapter_inspection(run, "gemini", "agy", "metadata_only", pages, "{}")])
         assert evaluate(run)["visual_receipt"]["status"] == "NO_QUALIFYING_INSPECTION"
         partial = {k: v for k, v in pages.items() if not k.startswith("schematic/")}
-        add_inspections(run, [inspection("codex", "codex", "images", partial, PASS, **save_review(run, "codex", "{}"))])
+        add_inspections(run, [vision_pass(run, pages=partial)])
         assert evaluate(run)["release_status"] == BLOCKED, "a PDF-only inspection released a PDF+HTML package"
-        add_inspections(run, [inspection("codex", "codex", "images", pages, PASS, **save_review(run, "codex", "{}"))])
+        # A receipt entry must be re-derivable from its transcript: {} or a bare verdict never passes.
+        for text in ("{}", '{"verdict": "PASS"}'):
+            forged = inspection("codex", "codex", "images", pages, PASS, **save_review(run, "codex", text))
+            _raises(lambda: add_inspections(run, [forged]), "re-parsed transcript", f"forged transcript {text}")
+        add_inspections(run, [vision_pass(run)])
         assert apply(run)["release_status"] == APPROVED
-        receipt = read_json(run / RECEIPT_REL)
-        assert [e["seq"] for e in receipt["inspections"]] == [1, 2, 3], "history was not kept"
-        # Missing transcript, unsafe paths, legacy handoffs.
-        transcript = run / receipt["inspections"][2]["source_review"]
+        entries, errors = receipt_entries(run)
+        assert not errors and [e["seq"] for e in entries] == [1, 2, 3], "history was not kept"
+        # A changed transcript re-blocks release.
+        transcript = run / entries[2]["source_review"]
         saved = transcript.read_bytes()
         transcript.write_bytes(saved + b" ")
         assert evaluate(run)["visual_receipt"]["status"] == "TAMPERED"
         transcript.write_bytes(saved)
+        assert evaluate(run)["release_status"] == APPROVED
+        # Malformed history blocks and can never be extended.
+        head = run / receipt_dir_rel(package) / "rev_0003.json"
+        good = head.read_bytes()
+        head.write_bytes(good[: len(good) // 2])
+        assert evaluate(run)["release_status"] == BLOCKED and evaluate(run)["visual_receipt"]["status"] == "TAMPERED"
+        _raises(lambda: add_inspections(run, [vision_pass(run)]), "cannot be extended", "appended to broken history")
+        head.write_bytes(good)
+        # Scientific evidence is re-verified at release.
+        counts = run / "01_download/counts.csv"
+        original = counts.read_bytes()
+        counts.write_bytes(original + b"G2,1,1\n")
+        assert evaluate(run)["release_status"] == "BLOCKED_SCIENTIFIC_GATE"
+        counts.write_bytes(original)
+        assert evaluate(run)["release_status"] == APPROVED
+        # An unexpected file in final_handoff/ blocks release.
+        (run / "final_handoff/extra.csv").write_text("unreviewed\n")
+        assert evaluate(run)["release_status"] == "BLOCKED_ARTIFACT_CHANGED"
+        (run / "final_handoff/extra.csv").unlink()
         for bad in ("/etc/passwd", "05_review/../final_handoff/x", "..", "05_review\\x"):
-            try:
-                safe_path(run, bad)
-            except ValueError:
-                continue
-            raise AssertionError(f"unsafe path accepted: {bad}")
+            _raises(lambda: safe_path(run, bad), "", f"unsafe path accepted: {bad}")
         os.symlink(run / "final_handoff", run / "05_review/link")
-        try:
-            safe_path(run, "05_review/link/HANDOFF.json")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("symlinked path accepted")
-        (run / "05_review/report_pages/page-2.png").write_bytes(b"\x89PNG\r\n\x1a\nchanged")
+        _raises(lambda: safe_path(run, "05_review/link/HANDOFF.json"), "symlink", "symlinked path accepted")
+        (run / "05_review/report_pages/page-2.png").write_bytes(png_bytes(seed=b"changed", dpi=300))
         assert apply(run)["release_status"] == BLOCKED
-        try:
-            attest(run, "someone", PASS, "", interactive=False)
-        except PermissionError:
-            pass
-        else:
-            raise AssertionError("non-interactive attestation was accepted")
+        _raises(lambda: attest(run, "someone", PASS, "", interactive=False), "interactive", "non-interactive attest")
         legacy = Path(tmp) / "runs" / "2026-12-15_LEGACY"
         write_json(legacy / HANDOFF_REL, {"status": "LIVE_REVIEWED_ANALYSIS"})
         try:
@@ -978,30 +1596,37 @@ def self_test() -> int:
             pass
         else:
             raise AssertionError("legacy handoff evaluated as releasable")
-        # HTML rendering fails closed: no renderer, no pages, missing metadata, or HTML edited mid-render.
+        # HTML rendering fails closed: no renderer, no pages, missing metadata, undecodable PNG, mid-render edits.
         html = Path(tmp) / "schematic.html"
         html.write_text("<html><body><svg></svg></body></html>")
 
-        def page(meta=None, edit=False):
+        def page(meta=None, edit=False, valid=True):
             def render(src, out, viewport):
                 out.mkdir(parents=True, exist_ok=True)
-                (out / "page-1.png").write_bytes(b"\x89PNG" + sha256_file(src).encode())
+                body = png_bytes(seed=sha256_file(src).encode()) if valid else b"\x89PNG" + b"x" * 40
+                (out / "page-1.png").write_bytes(body)
                 if edit:
                     src.write_text(src.read_text() + "<!-- edited -->")
                 return meta
             return render
-        for n, (renderer, why) in enumerate([(None, "No deterministic HTML renderer"),
-                                             (lambda *_: {"tool": "x"}, "no pages"), (page(None), "no metadata"),
-                                             (page({"tool": "x"}, edit=True), "changed while")]):
-            try:
-                with _hook(None):
-                    render_html(html, Path(tmp) / f"html_{n}", renderer=renderer)
-            except ValueError as exc:
-                assert why in str(exc), (why, exc)
-            else:
-                raise AssertionError(f"render_html accepted: {why}")
+        cases = [(None, "No deterministic HTML renderer"), (lambda *_: {"tool": "x", "version": "1"}, "no pages"),
+                 (page(None), "tool/version"), (page({"tool": "x"}), "tool/version"),
+                 (page({"tool": "x", "version": "1"}, valid=False), "no valid PNG"),
+                 (page({"tool": "x", "version": "1"}, edit=True), "changed while")]
+        for n, (renderer, why) in enumerate(cases):
+            with _hook(None):
+                _raises(lambda: render_html(html, Path(tmp) / f"html_{n}", renderer=renderer), why,
+                        f"render_html accepted: {why}")
         meta = render_html(html, Path(tmp) / "html_ok", renderer=page({"tool": "stub", "version": "1"}))
         assert meta["viewport"] == list(HTML_VIEWPORT) and meta["pages"] == 1 and meta["tool"] == "stub"
+        assert meta["source_sha256"] == sha256_file(html)
+        with _hook(page({"tool": "hook", "version": "1"})):
+            assert html_renderer() is None and html_renderer(allow_hook=True) is not None, "live used the hook"
+        # A fixture-marked execution plan can never be live.
+        plan = Path(tmp) / "runs" / "2026-12-15_PLAN"
+        plan.mkdir(parents=True)
+        write_json(plan / "execution_plan.json", {"fixture": True})
+        assert plan_fixture_errors(plan, False) and not plan_fixture_errors(plan, True)
     print("Visual gate self-test passed.")
     return 0
 

@@ -35,7 +35,8 @@ STAGE_DIRS = ("01_download", "02_qc_and_prep", "03_confounders", "04_results", "
 PROTECTED = ("01_download/design_gate.json", "02_qc_and_prep/threshold_gate.json", "04_results/integration_gate.json",
              "05_review/critic_gate_*", "05_review/raw_*", "05_review/evidence_manifest_*", "05_review/tier_a_block_*",
              "05_review/release_decision.json", "05_review/reviewer_substitution.json", "05_review/policy_snapshot/*",
-             "05_review/visual_inspection_receipt*", "upstream/*", "agent_events.jsonl")
+             "05_review/visual_inspection_receipt*", "05_review/visual_receipts*", "05_review/visual_receipts/*",
+             "05_review/visual_transcripts/*", "05_review/visual_pages/*", "upstream/*", "agent_events.jsonl")
 # Release fields only scripts/visual_gate.py may set to their passing values. HANDOFF.json also carries the legacy
 # top-level "status"; claims tables elsewhere in final_handoff/ may legitimately say "status": "APPROVED".
 RELEASE_CLAIM = re.compile(r'"release_status"\s*:\s*"APPROVED"|"visual_inspection"\s*:\s*"PASS"')

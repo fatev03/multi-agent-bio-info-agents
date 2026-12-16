@@ -501,7 +501,7 @@ def model(run):
     scripts.mkdir(parents=True, exist_ok=True)
     rev.mkdir(exist_ok=True)
     for name in ("run_epigenomics.py", "epigenomics_report.py", "validate_design.py",
-                 "stage_preflight.py", "stats_diagnostics.py", "run_critic.py", "visual_gate.py"):
+                 "stage_preflight.py", "stats_diagnostics.py", "run_critic.py", "visual_gate.py", "gate_verify.py"):
         shutil.copyfile(ROOT / "scripts" / name, scripts / name)
     script = scripts / "model.R"
     script.write_text(ENGINE + DRIVER)

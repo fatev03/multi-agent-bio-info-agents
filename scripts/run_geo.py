@@ -654,7 +654,7 @@ def fit_model(run):
     scripts = results / "scripts"
     scripts.mkdir(exist_ok=True)  # a Round 2 rerun in the same run directory refreshes the copies
     for name in ("run_geo.py", "geo_report.py", "airway_audit.py", "validate_design.py", "run_critic.py",
-                 "visual_gate.py", "geo_scout.py", "stage_preflight.py"):
+                 "visual_gate.py", "gate_verify.py", "geo_scout.py", "stage_preflight.py"):
         shutil.copy2(ROOT / "scripts" / name, scripts)
     if config.get("deep_qc"):
         for name in ("geo_deep_qc.py", "geo_edger.R", "install_geo_qc.py"):

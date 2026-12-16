@@ -122,6 +122,10 @@ def test_guard(h: Harness) -> None:
             ("multiome-analyst", r / "01_download/source.h5mu"),
             ("multiome-analyst", r / "final_handoff/HANDOFF.json"),
             ("handoff-compiler", r / "05_review/visual_inspection_receipt.json"),
+            ("handoff-compiler", r / "05_review/visual_receipts/abc/rev_0002.json"),
+            ("handoff-compiler", r / "05_review/visual_receipts.lock"),
+            ("bio-interpreter", r / "05_review/visual_transcripts/raw_visual_x_codex.json"),
+            ("handoff-compiler", r / "05_review/visual_pages/qc_report/page-1.png"),
             ("general-purpose", r / "04_results/anything.csv"),
             ("stat-modeler", h.root / "scripts/run_geo.py"),
             ("qc-analyst", h.root / "CLAUDE.md"),
@@ -265,6 +269,11 @@ def test_contract(h: Harness) -> None:
            "plan_hash": ("a" * 64, "plan_hash"), "unresolved_blockers": ("claims C2 unverified", "unresolved_blockers"),
            "artifact_path": ("../outside.csv sha256:" + "a" * 64, "unsafe path"),
            "next_permitted_action": ("```\npasted log\n```", "paste logs")}
+    bad_pointers = {"artifact_path": [(";", "names no"), (" ; ;; ", "names no")]}
+    for field, cases in bad_pointers.items():
+        for value, reason in cases:
+            blocked, out = stop(h, "bio-interpreter", compact(h, "bio-interpreter", "stage4", *interp, **{field: value}))
+            assert blocked and reason in out["reason"], (field, value, out)
     for field, (value, reason) in bad.items():
         blocked, out = stop(h, "bio-interpreter", compact(h, "bio-interpreter", "stage4", *interp, **{field: value}))
         assert blocked and reason in out["reason"], (field, out)
@@ -317,7 +326,7 @@ def test_contract(h: Harness) -> None:
 def test_handoff_release(h: Harness, done) -> None:
     """Legacy packages cannot claim release; a migrated package (real hashes, real visual_gate.evaluate) may stop
     while release waits for visual sign-off, but never claim an unverified release. Report names come from the
-    package inventory, so Multiome_Report.pdf (no QC_Report.pdf, no trace.md) is accepted."""
+    package inventory, so multiome_report.pdf (no QC_Report.pdf, no trace.md) is accepted."""
     out = h.run / "final_handoff"
     out.mkdir(exist_ok=True)
     # Legacy reporter: no package record. Its declared report is checked; a release claim is refused cleanly.
@@ -334,7 +343,7 @@ def test_handoff_release(h: Harness, done) -> None:
     assert stop(h, "handoff-compiler", done)[0]
     shutil.rmtree(out)
     # Migrated package with real hashes, named like the Multiome reporter.
-    visual_gate.make_demo_package(h.run, reports=(("Multiome_Report", "pdf", 2),))
+    visual_gate.make_demo_package(h.run, reports=(("multiome_report", "pdf", 2),))
     path = out / "HANDOFF.json"
     handoff = json.loads(path.read_text())
     figure = {"figure_id": "volcano", "source_table": ["04_results/de.csv"], "source_sha256": {}, "plot_script_sha256":
@@ -369,12 +378,11 @@ def test_handoff_release(h: Harness, done) -> None:
         assert blocked and "visual_gate.py verify" in out_msg["reason"], (claim, out_msg)
     path.write_text(json.dumps(handoff))
     pages = visual_gate.recorded_pages(record)
-    review = visual_gate.save_review(h.run, "codex", "{}")
-    visual_gate.add_inspections(h.run, [visual_gate.inspection("codex", "codex", "images", pages, "PASS", **review)])
+    visual_gate.add_inspections(h.run, [visual_gate.vision_pass(h.run, pages=pages)])
     assert visual_gate.apply(h.run)["release_status"] == visual_gate.APPROVED
     blocked, out_msg = stop(h, "handoff-compiler", done)
     assert not blocked and out_msg is None, out_msg
-    page = h.run / "05_review/Multiome_Report_pages/page-2.png"
+    page = h.run / "05_review/multiome_report_pages/page-2.png"
     page.write_bytes(page.read_bytes() + b"\0")                                   # one byte after sign-off
     blocked, out_msg = stop(h, "handoff-compiler", done)
     assert blocked and "BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["reason"], out_msg
@@ -389,7 +397,7 @@ def demo_with_manifest(run: Path, figure: dict) -> None:
         return original(run_, folder, **kw)
     visual_gate.build_package = build
     try:
-        visual_gate.make_demo_package(run, reports=(("Multiome_Report", "pdf", 2),))
+        visual_gate.make_demo_package(run, reports=(("multiome_report", "pdf", 2),))
     finally:
         visual_gate.build_package = original
 

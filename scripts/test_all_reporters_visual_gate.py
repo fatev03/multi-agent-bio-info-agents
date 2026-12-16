@@ -12,11 +12,19 @@ reviewer transcripts and real matplotlib figures), calls the reporter's real pac
   d) one changed byte in any rendered PDF or HTML page, or in figure_manifest.json, invalidates approval and stays
      blocked across repeated verify runs;
   e) .claude/hooks/subagent_contract.py accepts a compact DONE handoff for each sealed package (all seven
-     modalities, Multiome via test_visual_gate.build_run) and rejects stale pointers and unverified release claims.
+     modalities, Multiome via test_visual_gate.build_run) and rejects stale pointers and unverified release claims;
+  f) donor counts come from run files and never double-count paired donors: GEO counts distinct samples.csv units
+     (cross-checked with the feasibility report and design gate), epigenomics counts distinct intake donors for QC
+     figures and the filtered design gate for modeled figures, and Stage 3 counts verified parent unit sets
+     (an unpaired GEO parent with biological_n_donors null works; overlapping parents are counted once).
+
+Every gate record genuinely verifies (gate_verify.verify_gate): two reviewers, Tier A reports and an evidence
+manifest over the run's real bytes, because visual_gate re-verifies the scientific gate at every release check.
 
 No local environment has reportlab, so each reporter's PDF-drawing function is replaced by a stand-in that writes
 a real multi-page PDF from the run's figures; packaging, rendering (pdftoppm), hashing and the gate are the real
-code paths. HTML is rendered by a deterministic injected renderer (visual_gate.HTML_RENDERER_HOOK).
+code paths. HTML is rendered by the real headless-Chrome code path pointed at a stub browser binary
+(test_visual_gate.install_stub_chrome); the in-process HTML_RENDERER_HOOK is fixture-only and never used live.
 
 Run with an interpreter that has jsonschema, numpy, pandas and matplotlib (the stv env), plus poppler:
     python3 scripts/test_all_reporters_visual_gate.py
@@ -107,15 +115,50 @@ def png_bytes(payload: bytes, width: int = 64) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
-def html_renderer(html: Path, out_dir: Path, viewport) -> dict:
-    """Deterministic injected HTML renderer: one page whose pixels derive from the HTML bytes."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "page-1.png").write_bytes(png_bytes(vg.sha256_file(html).encode()))
-    return {"tool": "test-stub-renderer", "version": "1"}
+def first_file(run: Path, candidates, fallback: str) -> str:
+    for rel in candidates:
+        if (run / rel).is_file():
+            return rel
+    write(run, fallback, "id,value\nx,1\n")
+    return fallback
+
+
+def tier_a(run: Path, stage: str) -> None:
+    """Passing Tier A reports bound to real run files, as validate_design.py, airway_audit.py and
+    validate_integration.py write them. Fields a builder already put in a report (donor counts) are kept."""
+    import gate_verify
+
+    def keep(rel):
+        path = run / rel
+        old = json.loads(path.read_text()) if path.is_file() else {}
+        return {k: v for k, v in old.items() if k not in {"tier", "verified", "status", "errors", "kind", "inputs"}}
+    if stage == "stage3":
+        vg.tier_a_report(run, "04_results/integration_gate.json", "integration",
+                         {"harmonization": first_file(run, ["02_harmonization/model_inputs/effects.csv"],
+                                                      "02_harmonization/harmonized.csv")}, **keep(
+                             "04_results/integration_gate.json"))
+        return
+    counts = first_file(run, ["01_download/counts.csv", "02_qc_and_prep/counts_qced.csv",
+                              "01_download/raw_intensities.csv", "02_qc_and_prep/counts_pseudobulk.csv"],
+                        "01_download/counts.csv")
+    metadata = first_file(run, ["01_download/samples.csv", "02_qc_and_prep/obs.csv"], "01_download/samples.csv")
+    write(run, "02_qc_and_prep/qc_thresholds.json", {"min_count": 10})
+    vg.tier_a_report(run, "01_download/design_gate.json", "design", {"counts": counts, "metadata": metadata},
+                     **{"contrast_estimable": True, **keep("01_download/design_gate.json")})
+    vg.tier_a_report(run, "02_qc_and_prep/threshold_gate.json", "thresholds",
+                     {"thresholds": "02_qc_and_prep/qc_thresholds.json"})
+    if (run / "04_results/airway_audit.json").exists():
+        vg.tier_a_report(run, "04_results/airway_audit.json", "airway_audit",
+                         {k: counts for k in gate_verify.AIRWAY_AUDIT_INPUTS})
+    if (run / "01_download/study_config.json").exists():
+        vg.tier_a_report(run, "04_results/geo_audit.json", "geo_audit", {k: counts for k in (
+            "source", "configuration", "manifest", "source_headers", "qc_decision", "qc_empirical", "feature_qc",
+            "metadata", "selected", "counts", "thresholds", "results", "claims", "fdr_audit", "summary")})
 
 
 def freeze_review(run: Path, stage: str, fixture: bool, reviewers=("gemini", "codex")) -> dict:
-    """Policy snapshot, evidence manifest over every run file, gate record and reviewer transcripts."""
+    """Tier A reports, policy snapshot, evidence manifest over every run file, gate record and transcripts."""
+    tier_a(run, stage)
     snap = run / f"05_review/policy_snapshot/{stage}_r1"
     files = []
     for src, name in [(ROOT / "CLAUDE.md", "CLAUDE.md")] + [
@@ -138,7 +181,7 @@ def freeze_review(run: Path, stage: str, fixture: bool, reviewers=("gemini", "co
         write(run, raw, {"reviewer": name, "bundle_sha256": bundle, "verdict": "PASS", "blocking_findings": [],
                          "non_blocking_caveats": [{"caveat": "Small sample.", "file_path": "run/04_results/x"}]})
         gate["reviewers"][name] = {"raw_file": raw, "adapter": "mock" if fixture else "codex",
-                                   "effective_status": status}
+                                   "effective_status": "PASS"}
     for path in sorted((run / "04_results/scripts").glob("*")) + [run / "01_download/download_subset.sh"]:
         if path.is_file():
             gate["script_hashes"][f"run/{path.relative_to(run).as_posix()}"] = vg.sha256_file(path)
@@ -153,8 +196,11 @@ def archive(run: Path, *names: str) -> None:
         shutil.copyfile(ROOT / "scripts" / name, target)
 
 
-def common(run: Path, accession: str) -> None:
-    write(run, "execution_plan.json", {"assay_id": accession, "runner": "test"})
+def common(run: Path, accession: str, fixture: bool | None = None) -> None:
+    plan = {"assay_id": accession, "runner": "test"}
+    if fixture is not None:
+        plan["fixture"] = fixture
+    write(run, "execution_plan.json", plan)
     write(run, "04_results/differential_expression.csv",
           pd.DataFrame({"feature_id": [f"G{i}" for i in range(30)], "baseMean": RNG.uniform(5, 500, 30),
                         "log2FoldChange": RNG.normal(size=30), "lfcSE": RNG.uniform(.1, .5, 30),
@@ -166,7 +212,7 @@ def common(run: Path, accession: str) -> None:
 # --------------------------------------------------------------------------------------------- reporters
 def build_sc(run: Path, fixture: bool):
     import sc_report
-    common(run, "SC_TEST")
+    common(run, "SC_TEST", fixture)
     donors = [f"d{i}" for i in range(6)]
     cells = pd.DataFrame({"cell_id": [f"c{i}" for i in range(240)], "donor": RNG.choice(donors, 240),
                           "total_counts": RNG.integers(500, 5000, 240), "n_genes_by_counts": RNG.integers(200, 2000, 240),
@@ -192,7 +238,7 @@ def build_sc(run: Path, fixture: bool):
 
 def build_proteomics(run: Path, fixture: bool):
     import proteomics_report
-    common(run, "PXD_TEST")
+    common(run, "PXD_TEST", fixture)
     write(run, "01_download/raw_intensities.csv", "protein,s1\nP1,10\n")
     write(run, "01_download/samples.csv", "sample_id,unit,condition\ns1,u1,a\n")
     for name in ("zero_audit.csv", "sample_pearson.csv", "pca_scores.csv"):
@@ -215,8 +261,14 @@ def build_proteomics(run: Path, fixture: bool):
 
 def build_geo(run: Path, fixture: bool):
     import geo_report
-    common(run, "GSE_TEST")
+    common(run, "GSE_TEST", fixture)
     write(run, "01_download/study_config.json", {"accession": "GSE_TEST", "question": "Does treatment shift genes?"})
+    # Paired design: 3 donors, each sampled under both conditions. 6 samples, 3 independent units (not 6).
+    write(run, "01_download/samples.csv", pd.DataFrame({
+        "geo_id": [f"GSM{i}" for i in range(6)], "source_column": [f"s{i}" for i in range(6)],
+        "condition": ["treated", "control"] * 3, "unit": ["u1", "u1", "u2", "u2", "u3", "u3"]}))
+    write(run, "01_download/feasibility_report.json", {"verdict": "PASS", "biological_units": 3})
+    write(run, "01_download/design_gate.json", {"biological_n_donors": 3})
     for name in ("dist_stats.csv", "zero_audit.csv", "pca_scores.csv"):
         write(run, f"02_qc_and_prep/{name}", "id,value\nx,1\n")
     for name in ("count_qc", "model_qc"):
@@ -228,7 +280,7 @@ def build_geo(run: Path, fixture: bool):
     stub = lambda path, run_, cfg_, summary_, notes_: stand_in_pdf(path, sorted((run_ / "02_qc_and_prep/plots").glob("*.png")))  # noqa: E731
     with mock.patch.object(geo_report, "report", stub):
         geo_report.package(run, ROOT, gate)
-    return {"donors": 6, "figures": {"count_qc", "model_qc"}}
+    return {"donors": 3, "figures": {"count_qc", "model_qc"}}
 
 
 AIRWAY_FILES = ("01_download/samples.csv", "01_download/R_session.txt", "01_download/source_gse.rda",
@@ -242,7 +294,7 @@ AIRWAY_FILES = ("01_download/samples.csv", "01_download/R_session.txt", "01_down
 def build_airway(run: Path, fixture: bool):
     import airway_report
     import run_critic
-    common(run, "GSE52778")
+    common(run, "GSE52778", fixture)
     for rel in AIRWAY_FILES:
         write(run, rel, "id,value\nx,1\n")
     write(run, "01_download/manifest.json", {"geo_preflight": None})
@@ -256,17 +308,25 @@ def build_airway(run: Path, fixture: bool):
     archive(run, "airway_report.py", "run_airway.py")
     gate = freeze_review(run, "stage2", fixture)
     stub = lambda dest, figures, *rest: stand_in_pdf(dest, sorted(Path(figures).glob("*.png")), pages=3)  # noqa: E731
-    with mock.patch.object(airway_report, "make_pdf", stub), mock.patch.object(run_critic, "verify_gate",
-                                                                               lambda *a, **k: gate):
+    # verify_gate runs for real; only the project root is pinned so frozen policy files are compared with this repo.
+    real = run_critic.verify_gate
+    with mock.patch.object(airway_report, "make_pdf", stub), mock.patch.object(
+            run_critic, "verify_gate", lambda r, s, **k: real(r, s, **dict(k, project_root=None))):
         airway_report.package(run, ROOT, fixture=fixture)
+    assert gate["gate_status"] == ("TEST_PASS" if fixture else "PASS")
     return {"donors": 4, "figures": {"qc_overview", "donor_pca", "differential_expression"}}
 
 
 def build_epigenomics(run: Path, fixture: bool):
     import epigenomics_report
-    common(run, "ATAC_TEST")
+    common(run, "ATAC_TEST", fixture)
     write(run, "01_download/counts.csv", "peak_id,s1\np1,3\n")
-    write(run, "01_download/design_gate.json", {"status": "PASS", "biological_units": 6})
+    # 5 paired donors at intake (10 libraries); one donor excluded by QC, so 4 donors are modeled (8 libraries).
+    write(run, "01_download/intake_samples.csv", pd.DataFrame({
+        "sample_id": [f"s{i}" for i in range(10)], "donor": [f"D{i // 2}" for i in range(10)],
+        "condition": ["treated", "control"] * 5}))
+    write(run, "01_download/samples.csv", pd.read_csv(run / "01_download/intake_samples.csv").head(8))
+    write(run, "01_download/design_gate.json", {"status": "PASS", "biological_units": 4})
     write(run, "02_qc_and_prep/pca_scores.csv", "sample_id,PC1,PC2\ns1,0,0\n")
     for name in ("qc_decision.json", "qc_empirical.json", "matrix_registry.json"):
         write(run, f"02_qc_and_prep/{name}", {"name": name})
@@ -277,7 +337,7 @@ def build_epigenomics(run: Path, fixture: bool):
         write(run, f"04_results/{name}", "id,value\nx,1\n")
     for name in ("runtime.json", "sensitivity_summary.json", "model_attrition.json"):
         write(run, f"04_results/{name}", {"name": name})
-    write(run, "04_results/analysis_summary.json", {"biological_units_per_condition": {"a": 2, "b": 3}})
+    write(run, "04_results/analysis_summary.json", {"biological_units_per_condition": {"treated": 4, "control": 4}})
     write(run, "05_review/stage2_proposal.md", "# proposal\n")
     archive(run, "epigenomics_report.py")
     gate = freeze_review(run, "stage2", fixture)
@@ -292,13 +352,29 @@ def build_epigenomics(run: Path, fixture: bool):
         folder = Path(tmp) / "handoff"
         folder.mkdir()
         epigenomics_report.package(run, folder, cfg, gate)
-    return {"donors": 6, "figures": {"tss_enrichment", "frip", "fragments", "pca", "effect_sizes"},
-            "per_figure": {"effect_sizes": 5}}
+    return {"donors": 5, "figures": {"tss_enrichment", "frip", "fragments", "pca", "effect_sizes"},
+            "per_figure": {"effect_sizes": 4}}
 
 
-def build_integration(run: Path, fixture: bool, renderer=html_renderer):
+def hook_renderer(html: Path, out_dir: Path, viewport) -> dict:
+    """In-process HTML_RENDERER_HOOK stand-in: valid for fixtures, refused for live packages."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "page-1.png").write_bytes(png_bytes(vg.sha256_file(html).encode()))
+    return {"tool": "test-hook", "version": "1", "source_sha256": vg.sha256_file(html)}
+
+
+def tampering_hook(html: Path, out_dir: Path, viewport) -> dict:
+    """Renders the HTML, but edits the already-rendered PDF report on the way: seal_handoff must refuse."""
+    with open(html.parent / "Integration_Report.pdf", "ab") as fh:
+        fh.write(b"\n% edited after rendering\n")
+    return hook_renderer(html, out_dir, viewport)
+
+
+def build_integration(run: Path, fixture: bool, renderer=True):
+    """renderer=True renders the HTML schematic through the stub Chrome binary; False removes every renderer;
+    "hook" removes the installed renderers and offers only the in-process test hook."""
     import integration_report
-    write(run, "execution_plan.json", {"assay_id": "INT_TEST", "runner": "test"})
+    write(run, "execution_plan.json", {"assay_id": "INT_TEST", "runner": "test", "fixture": fixture})
     views = {"rna": {"input": 100, "retained": 80}, "prot": {"input": 60, "retained": 50}}
     write(run, "04_results/integration_audit.json", {"views": {}, "findings": []})
     write(run, "04_results/model_attrition.json", {"regime": "A", "views": views, "common": 40,
@@ -325,10 +401,16 @@ def build_integration(run: Path, fixture: bool, renderer=html_renderer):
         (dest / "integration_schematic.html").write_text(integration_report.schematic(lock_, counts))
         stand_in_pdf(dest / "Integration_Report.pdf", sorted((run_ / "04_results").glob("*.png")))
     reviewed = {f"run/04_results/{p.name}" for p in (run / "04_results").iterdir()}
-    units = {"rna": (6, "runs/p1/01_download/design_gate.json"), "prot": (5, "runs/p2/01_download/design_gate.json")}
-    with mock.patch.object(integration_report, "report", stub), mock.patch.object(vg, "HTML_RENDERER_HOOK", renderer), \
-            mock.patch.object(vg, "chrome_binary", lambda: None), \
-            mock.patch.object(vg, "_playwright_renderer", lambda: None), tempfile.TemporaryDirectory(dir=run) as tmp:
+    units = {"rna": ({f"r{i}" for i in range(6)}, "runs/p1/01_download/samples.csv: distinct unit"),
+             "prot": ({f"p{i}" for i in range(5)}, "runs/p2/01_download/samples.csv: distinct unit")}
+    no_renderer = contextlib.ExitStack()
+    if renderer is not True:
+        for name in ("chrome_binary", "_playwright_renderer"):
+            no_renderer.enter_context(mock.patch.object(vg, name, lambda: None))
+        hooks = {"hook": hook_renderer, "tamper": tampering_hook}
+        no_renderer.enter_context(mock.patch.object(vg, "HTML_RENDERER_HOOK", hooks.get(renderer)))
+    with mock.patch.object(integration_report, "report", stub), no_renderer, \
+            tempfile.TemporaryDirectory(dir=run) as tmp:
         dest = Path(tmp) / "handoff"
         dest.mkdir()
         integration_report.package(run, dest, lock, gate, reviewed, units)
@@ -341,9 +423,8 @@ BUILDERS = {"sc": build_sc, "proteomics": build_proteomics, "geo": build_geo, "a
 
 # ------------------------------------------------------------------------------------------------- checks
 def approve(run: Path) -> dict:
-    pages = vg.recorded_pages(vg.load_package(run)[1])
-    review = vg.save_review(run, "codex", json.dumps({"verdict": "PASS"}))
-    vg.add_inspections(run, [vg.inspection("codex", "codex", "images", pages, "PASS", **review)])
+    """A structured vision PASS over every page (resolving any open failure), re-parsed by verify."""
+    vg.add_inspections(run, [vg.vision_pass(run)])
     return vg.apply(run)
 
 
@@ -438,7 +519,8 @@ def check_integration_html(tmp: Path) -> None:
     assert set(media) == {"integration_report", "integration_schematic"}, media
     html = media["integration_schematic"]
     assert html["media_type"] == "html" and html["render"]["viewport"] == list(vg.HTML_VIEWPORT)
-    assert html["render"]["tool"] == "test-stub-renderer" and not record["unrendered_reports"]
+    assert html["render"]["tool"] == "chrome-headless-print-to-pdf" and not record["unrendered_reports"]
+    assert "StubChromium" in html["render"]["version"] and html["render"]["source_sha256"] == html["sha256"]
     assert "APPROVED" not in (run / "final_handoff/integration_schematic.html").read_text()
     assert approve(run)["release_status"] == vg.APPROVED
     source = run / "final_handoff/integration_schematic.html"
@@ -447,23 +529,109 @@ def check_integration_html(tmp: Path) -> None:
     assert vg.apply(run)["release_status"] == "BLOCKED_ARTIFACT_CHANGED"
     source.write_bytes(original)
     assert vg.apply(run)["release_status"] == vg.APPROVED
-    # A live run with no HTML renderer fails closed: nothing is packaged.
-    bare = new_run(tmp, "INTEGRATION_NO_RENDERER")
+    # A live run with no HTML renderer fails closed, and the in-process test hook never counts as one.
+    for mode in (False, "hook"):
+        bare = new_run(tmp, f"INTEGRATION_NO_RENDERER_{mode}")
+        try:
+            build_integration(bare, False, renderer=mode)
+        except ValueError as exc:
+            assert "cannot be visually inspected" in str(exc), exc
+        else:
+            raise AssertionError(f"a live HTML report was packaged with renderer={mode}")
+        assert not (bare / "final_handoff").exists()
+    hooked = new_run(tmp, "INTEGRATION_FIXTURE_HOOK")
+    build_integration(hooked, True, renderer="hook")
+    tools = {r["report_id"]: r["render"]["tool"] for r in vg.load_package(hooked)[1]["reports"]}
+    assert tools["integration_schematic"] == "test-hook", tools
+    # The bytes rendered are the bytes packaged: a report edited after its pages were rendered never seals.
+    edited = new_run(tmp, "INTEGRATION_EDITED_AFTER_RENDER")
     try:
-        build_integration(bare, False, renderer=None)
+        build_integration(edited, True, renderer="tamper")
     except ValueError as exc:
-        assert "cannot be visually inspected" in str(exc), exc
+        assert "changed after it was rendered" in str(exc), exc
     else:
-        raise AssertionError("a live HTML report without a renderer was packaged")
-    assert not (bare / "final_handoff").exists()
+        raise AssertionError("a report edited after rendering was sealed")
+    assert not (edited / "final_handoff").exists()
     # A fixture without a renderer records the HTML as unrendered (it can never be released anyway).
     fixture = new_run(tmp, "INTEGRATION_FIXTURE_NO_RENDERER")
-    build_integration(fixture, True, renderer=None)
+    build_integration(fixture, True, renderer=False)
     record = vg.load_package(fixture)[1]
     assert [r["report_id"] for r in record["unrendered_reports"]] == ["integration_schematic"]
     # A live package record cannot smuggle an unrendered report.
     live = json.loads((run / vg.HANDOFF_REL).read_text())["package"]
     assert vg.package_errors(run, dict(live, unrendered_reports=[{"report_id": "x"}]))
+
+
+def check_donor_counts(tmp: Path) -> None:
+    """f) counts come from run files; disagreements block; parents are never assumed disjoint."""
+    import geo_report
+    import integration_report
+    run = new_run(tmp, "GEO_COUNTS")
+    common(run, "GSE_COUNTS")
+    write(run, "01_download/samples.csv", "geo_id,condition,unit\nA,t,u1\nB,c,u1\nC,t,u2\nD,c,u2\n")
+    assert geo_report.independent_units(run)[0] == 2
+    for rel, body in (("01_download/feasibility_report.json", {"biological_units": 4}),
+                      ("01_download/design_gate.json", {"biological_n_donors": 4})):
+        write(run, rel, body)
+        try:
+            geo_report.independent_units(run)
+        except ValueError as exc:
+            assert "disagrees" in str(exc), exc
+        else:
+            raise AssertionError(f"GEO donor count ignored a disagreeing {rel}")
+        write(run, rel, {key: None for key in body})      # null (unpaired GEO) is not a disagreement
+    assert geo_report.independent_units(run)[0] == 2
+    # Stage 3: an unpaired bulk GEO parent (biological_n_donors null, no biological_units) is counted from units.
+    parents = {}
+    for aid, units in (("geo", ["g1", "g2", "g3", "g4"]), ("prot", ["g3", "g4", "p5"])):
+        parent = new_run(tmp, f"PARENT_{aid.upper()}")
+        write(parent, "01_download/samples.csv", pd.DataFrame({"sample_id": [f"{aid}{i}" for i in range(len(units))],
+                                                                "condition": ["a", "b"] * (len(units) // 2) +
+                                                                ["a"] * (len(units) % 2), "unit": units}))
+        write(parent, "01_download/design_gate.json", {"biological_n_donors": None, "contrast_estimable": True})
+        parents[aid] = parent
+    entries = [{"assay_id": aid, "run_dir": f"runs/{p.name}"} for aid, p in parents.items()]
+    sets = integration_report.parent_unit_sets(entries, lambda e: parents[e["assay_id"]])
+    assert {k: len(v[0]) for k, v in sets.items()} == {"geo": 4, "prot": 3}
+    views = {"geo": {}, "prot": {}}
+    n, source = integration_report.donor_count("C", {"views": views}, sets)
+    assert n == 5 and "2 shared" in source, (n, source)          # union, not 4 + 3
+    assert integration_report.donor_count("A", {"views": views}, sets)[0] == 7
+    assert integration_report.donor_count("B1", {"views": views, "common": 2, "common_unit": "donors"}, sets)[0] == 2
+    for bad in ({"views": views, "common": 2, "common_unit": "features"}, ):
+        try:
+            integration_report.donor_count("B2", bad, sets)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("B2 accepted a feature-level attrition count as donors")
+    empty = new_run(tmp, "PARENT_EMPTY")
+    write(empty, "01_download/samples.csv", "")
+    try:
+        integration_report.parent_unit_sets([{"assay_id": "x", "run_dir": "runs/x"}], lambda e: empty)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a parent without units was counted")
+
+
+def check_plan_policy(tmp: Path) -> None:
+    """execution_plan.json fixture: true can never be packaged live, whatever the reporter is told."""
+    run = new_run(tmp, "PLAN_FIXTURE")
+    try:
+        build_sc_plan(run)
+    except ValueError as exc:
+        assert "marks this run as a fixture" in str(exc), exc
+    else:
+        raise AssertionError("a fixture-marked run was packaged live")
+    assert not (run / "final_handoff").exists()
+
+
+def build_sc_plan(run: Path) -> None:
+    """A live sc package whose execution plan says fixture: true."""
+    original = common
+    with mock.patch.dict(globals(), common=lambda r, a, f=None: original(r, a, True)):
+        build_sc(run, False)
 
 
 def contract(root: Path, run: Path, message) -> tuple[bool, dict | None]:
@@ -520,6 +688,8 @@ def self_test() -> int:
         return 2
     with tempfile.TemporaryDirectory(prefix="all_reporters_") as tmp, contextlib.redirect_stdout(sys.stderr):
         tmp = Path(tmp).resolve()
+        import test_visual_gate
+        test_visual_gate.install_stub_chrome(tmp)
         live = {}
         for name, build in BUILDERS.items():
             run = new_run(tmp, f"{name.upper()}_LIVE")
@@ -529,11 +699,9 @@ def self_test() -> int:
             fixture = new_run(tmp, f"{name.upper()}_FIXTURE")
             build(fixture, True)
             check_fixture(name, fixture)
-        # Multiome (Wave 3A) through its own builder, with the same injected HTML renderer.
-        import test_visual_gate
-        with mock.patch.object(vg, "HTML_RENDERER_HOOK", html_renderer):
-            multiome = new_run(tmp, "MULTIOME_LIVE")
-            test_visual_gate.package(multiome)
+        # Multiome (Wave 3A) through its own builder, with the same stub browser.
+        multiome = new_run(tmp, "MULTIOME_LIVE")
+        test_visual_gate.package(multiome)
         assert {r["media_type"] for r in vg.load_package(multiome)[1]["reports"]} == {"pdf", "html"}
         live["multiome"] = multiome
         check_contract(tmp, live)
@@ -541,7 +709,9 @@ def self_test() -> int:
             check_tamper(name, run)
         check_integration_html(tmp)
         check_mixed_gate(tmp)
-    print(f"All-reporter visual gate checks passed: a-e across {', '.join(BUILDERS)} and multiome.")
+        check_donor_counts(tmp)
+        check_plan_policy(tmp)
+    print(f"All-reporter visual gate checks passed: a-f across {', '.join(BUILDERS)} and multiome.")
     return 0
 
 

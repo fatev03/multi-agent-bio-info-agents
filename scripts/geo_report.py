@@ -261,6 +261,26 @@ def deep_report(path, run, cfg, summary, review_notes):
                       title=f'{cfg["accession"]} deeper RNA-seq QC').build(flow, onFirstPage=footer, onLaterPages=footer)
 
 
+def independent_units(run):
+    """Distinct biological units in 01_download/samples.csv (paired donors are counted once, never per condition),
+    cross-checked against feasibility_report.json biological_units and design_gate.json biological_n_donors when
+    those are recorded. Any disagreement blocks packaging."""
+    import csv
+    with open(run / "01_download/samples.csv", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows or "unit" not in rows[0] or any(not r["unit"].strip() for r in rows):
+        raise ValueError("01_download/samples.csv needs a non-empty unit column")
+    n = len({r["unit"] for r in rows})
+    checks = {"01_download/feasibility_report.json": "biological_units", "01_download/design_gate.json":
+              "biological_n_donors"}
+    for rel, key in checks.items():
+        path = run / rel
+        recorded = json.loads(path.read_text()).get(key) if path.is_file() else None
+        if recorded is not None and recorded != n:
+            raise ValueError(f"{rel} {key}={recorded} disagrees with {n} distinct units in samples.csv")
+    return n, "01_download/samples.csv: distinct unit (cross-checked with feasibility and design gates)"
+
+
 def package(run, project, gate):
     review = run / "05_review"
     number = gate["round"]
@@ -299,10 +319,9 @@ def package(run, project, gate):
         (output / "analyst_vs_critic_log.md").write_text("\n".join(notes))
         report(output / "QC_Report.pdf", run, cfg, summary, review_notes)
         shutil.copytree(run / "02_qc_and_prep/plots", output / "figures")
+        donors, donor_source = independent_units(run)
         figures = visual_gate.figures_from_specs(
-            run, output, FIGURES, n_independent_donors=int(sum(summary["biological_units_per_condition"].values())),
-            donor_count_source="04_results/analysis_summary.json: biological_units_per_condition",
-            synthetic=False)
+            run, output, FIGURES, n_independent_donors=donors, donor_count_source=donor_source, synthetic=False)
         fields = {
             "schema_version": "1.0", "study_id": cfg["accession"], "run_id": run.name,
             "scientific_question": cfg["question"], "gate_a": gate["gate_status"],

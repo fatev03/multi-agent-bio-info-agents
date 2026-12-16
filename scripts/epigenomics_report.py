@@ -22,10 +22,26 @@ PLOT_SCRIPT = "04_results/scripts/epigenomics_report.py"
 LIBRARY = "library (one sequenced sample per biological unit) before exclusions"
 
 
-def figure_specs(run, summary):
+def donor_counts(run):
+    """(intake donors, modeled donors). Intake QC figures show every library before exclusions, so they count the
+    distinct donors in 01_download/intake_samples.csv. Modeled figures count the filtered design gate's
+    biological_units. Paired donors are counted once in both (never summed per condition)."""
+    import csv
+    with open(run / "01_download/intake_samples.csv", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows or "donor" not in rows[0] or any(not r["donor"].strip() for r in rows):
+        raise ValueError("01_download/intake_samples.csv needs a non-empty donor column")
+    intake = len({r["donor"] for r in rows})
+    modeled = json.loads((run / "01_download/design_gate.json").read_text()).get("biological_units")
+    if type(modeled) is not int or not 1 <= modeled <= intake:
+        raise ValueError(f"design_gate.json biological_units {modeled!r} must be between 1 and the {intake} intake donors")
+    return intake, modeled
+
+
+def figure_specs(run, intake, modeled):
     fragments = sorted(p.relative_to(run).as_posix() for p in (run / "01_download").glob("original_fragments*"))
-    retained = int(sum(summary["biological_units_per_condition"].values()))
-    return {
+    intake_source = "01_download/intake_samples.csv: distinct donors before exclusions"
+    specs = {
         "tss_enrichment": {"sources": [f"{Q}/qc_empirical.json"], "plot_script": PLOT_SCRIPT,
                            "biological_unit": f"{LIBRARY}, TSS enrichment",
                            "uncertainty": "None drawn. Point values; dashed lines mark review guides."},
@@ -42,9 +58,12 @@ def figure_specs(run, summary):
                          "biological_unit": "consensus region, edgeR fold change across retained biological units",
                          "uncertainty": "None drawn. Point log2 fold changes; standard errors and BH adjusted P values "
                                         "are in differential_expression.csv.",
-                         "n_independent_donors": retained,
-                         "donor_count_source": f"{OUT}/analysis_summary.json: biological_units_per_condition"},
+                         "n_independent_donors": modeled,
+                         "donor_count_source": "01_download/design_gate.json: biological_units after exclusions"},
     }
+    for name in ("tss_enrichment", "frip", "fragments", "pca"):
+        specs[name].update(n_independent_donors=intake, donor_count_source=intake_source)
+    return specs
 
 
 def plots(q, x, meta, records, hist):
@@ -294,12 +313,11 @@ def package(run, folder, cfg, record):
     shutil.copyfile(run / "05_review/stage2_proposal.md", folder / "stage2_proposal.md")
     for name in ("tss_enrichment", "frip", "fragments", "pca"):
         shutil.copyfile(q / f"{name}.png", folder / f"figures/{name}.png")
-    summary = json.loads((out / "analysis_summary.json").read_text())
-    design = json.loads((run / "01_download/design_gate.json").read_text())
+    intake, modeled = donor_counts(run)
     fixture = record["gate_status"] == "TEST_PASS"
     figures = visual_gate.figures_from_specs(
-        run, folder, figure_specs(run, summary), n_independent_donors=design.get("biological_units"),
-        donor_count_source="01_download/design_gate.json: biological_units at intake", synthetic=fixture)
+        run, folder, figure_specs(run, intake, modeled), n_independent_donors=modeled,
+        donor_count_source="01_download/design_gate.json: biological_units after exclusions", synthetic=fixture)
     fields = {"schema_version": "1.0", "study_id": cfg["accession"], "run_id": Path(run).name,
               "assay": cfg["assay"], "gate_a": record["gate_status"], "gate_b": "NOT_APPLICABLE",
               "approved_scientific_claims": [], "scientific_question": cfg["study_question"],

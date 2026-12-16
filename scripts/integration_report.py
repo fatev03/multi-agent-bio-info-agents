@@ -23,15 +23,42 @@ MODEL_SOURCES = {"A": ["04_results/meta_results.csv", "02_harmonization/model_in
                  "C": ["04_results/shared_effects.csv"]}
 
 
-def donor_count(attrition, parent_units):
-    """Independent donors behind the Stage 3 figures. Matched regimes: the common donors in model_attrition.json.
-    Independent-study regimes: the sum of each parent's biological units, read from the parent design gates."""
-    if attrition["common_unit"] == "donors":
+MATCHED_DONORS = ("B1", "B2")
+
+
+def parent_unit_sets(upstream_runs, resolve):
+    """{assay_id: (distinct biological unit ids, source)} for each parent, through validate_integration.unit_ids
+    (the same verified mechanism the integration gate uses). Works for unpaired bulk GEO parents, whose design gate
+    has biological_n_donors null and no biological_units field."""
+    import validate_integration as vi
+    out = {}
+    for entry in upstream_runs:
+        ids, column = vi.unit_ids(resolve(entry), entry)
+        if not ids or not column:
+            raise ValueError(f"{entry.get('assay_id')}: parent 01_download/samples.csv has no unit column")
+        out[entry["assay_id"]] = (set(ids), f"{entry['run_dir']}/01_download/samples.csv: distinct {column}")
+    return out
+
+
+def donor_count(regime, attrition, parent_units):
+    """Independent donors behind the Stage 3 figures, never assuming parents are disjoint without checking.
+    B1/B2 (matched donors): the common donors in model_attrition.json. A (independent studies): the sum of each
+    parent's distinct units. B3, B3_unpaired and C: the size of the union of the parents' unit sets, with the
+    overlap recorded, so shared donors are counted once."""
+    if regime in MATCHED_DONORS:
+        if attrition.get("common_unit") != "donors":
+            raise ValueError(f"Regime {regime} needs common donors in model_attrition.json")
         return int(attrition["common"]), "04_results/model_attrition.json: common donors across parents"
     if not parent_units or set(parent_units) != set(attrition["views"]):
-        raise ValueError("Parent biological unit counts are required for independent-study figures")
-    total = sum(int(n) for n, _ in parent_units.values())
-    return total, "parent design gates: " + ", ".join(f"{k}={n} ({src})" for k, (n, src) in sorted(parent_units.items()))
+        raise ValueError("Distinct unit sets are required for every parent view")
+    sizes = ", ".join(f"{k}={len(ids)} ({src})" for k, (ids, src) in sorted(parent_units.items()))
+    if regime == "A":
+        return sum(len(ids) for ids, _ in parent_units.values()), f"independent studies, summed: {sizes}"
+    seen, shared = set(), set()
+    for ids, _ in parent_units.values():
+        shared |= seen & ids
+        seen |= ids
+    return len(seen), f"union of parent unit sets ({len(shared)} shared across parents, counted once): {sizes}"
 
 
 def figure_specs(regime):
@@ -302,7 +329,7 @@ def report(run, dest, lock, record):
 
 def package(run, dest, lock, record, reviewed, parent_units=None):
     """Draw both reports, copy the reviewed tables and figures, and seal final_handoff/ through visual_gate.
-    parent_units: {assay_id: (biological units, source)} from each parent's design gate (independent regimes)."""
+    parent_units: {assay_id: (distinct unit ids, source)} from parent_unit_sets()."""
     out = run/"04_results"
     report(run, dest, lock, record)
     (dest/"figures").mkdir(exist_ok=True)
@@ -313,7 +340,7 @@ def package(run, dest, lock, record, reviewed, parent_units=None):
     shutil.copyfile(run/"05_review/stage3_proposal.md",dest/"stage3_proposal.md")
     doc = lock["manifest"]
     attrition = json.loads((out/"model_attrition.json").read_text())
-    donors, source = donor_count(attrition, parent_units)
+    donors, source = donor_count(doc["regime"], attrition, parent_units)
     figures = visual_gate.figures_from_specs(run, dest, figure_specs(doc["regime"]), n_independent_donors=donors,
                                              donor_count_source=source, synthetic=lock["fixture"])
     fields = {"schema_version": "1.0", "study_id": doc["integration_id"], "run_id": Path(run).name,

@@ -281,4 +281,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
     args = parser.parse_args()
-    package(args.run_dir.resolve(), Path(__file__).resolve().parents[1], fixture=False)
+    run_dir = args.run_dir.resolve()
+    # The run's own execution plan decides fixture versus live; visual_gate.py enforces it again centrally.
+    plan = load(run_dir / "execution_plan.json")
+    if not isinstance(plan.get("fixture"), bool):
+        parser.error("execution_plan.json must set fixture to true or false")
+    package(run_dir, Path(__file__).resolve().parents[1], fixture=plan["fixture"])

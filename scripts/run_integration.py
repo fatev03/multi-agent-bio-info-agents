@@ -586,7 +586,7 @@ def model(run, fixture):
     scripts = out/"scripts"
     scripts.mkdir(exist_ok=True)
     for name in ("run_integration.py", "integration_report.py", "validate_integration.py", "stats_diagnostics.py",
-                 "run_critic.py", "visual_gate.py"):
+                 "run_critic.py", "visual_gate.py", "gate_verify.py"):
         shutil.copyfile(ROOT/"scripts"/name, scripts/name)
     shutil.copyfile(folder/"03_integration.R", scripts/"03_integration.R")
     if regime != "C":
@@ -633,12 +633,8 @@ def handoff(run, fixture):
         dest.mkdir()
         manifest = read(run/V/f"evidence_manifest_stage3_r{record['round']}.json")
         reviewed = {f["path"] for f in manifest["files"]}
-        units = {}
-        for e in lock["manifest"]["upstream_runs"]:
-            design = read(parent(e)/"01_download/design_gate.json")
-            n = design.get("biological_units") or design.get("biological_n_donors")
-            require(isinstance(n, int) and n > 0, f"{e['assay_id']}: parent design gate lacks a biological unit count")
-            units[e["assay_id"]] = (n, f"{e['run_dir']}/01_download/design_gate.json")
+        from integration_report import parent_unit_sets
+        units = parent_unit_sets(lock["manifest"]["upstream_runs"], parent)
         package(run, dest, lock, record, reviewed, units)        # seals final_handoff/ (visual_gate.seal_handoff)
         shutil.copyfile(run/"final_handoff/integration_schematic.html", run/V/"integration_schematic.html")
 

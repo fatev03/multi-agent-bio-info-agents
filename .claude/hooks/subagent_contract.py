@@ -131,7 +131,10 @@ def check_compact_handoff(agent, run, text, problems):
         problems.append("plan_hash does not match the current execution_plan.json (stale or missing plan)")
     if fields["unresolved_blockers"].strip().lower() not in ("none", "[]", "0"):
         problems.append("a DONE handoff cannot carry unresolved_blockers; return STATUS: BLOCKED instead")
-    for pointer in (p.strip() for p in fields["artifact_path"].split(";") if p.strip()):
+    pointers = [p.strip() for p in fields["artifact_path"].split(";") if p.strip()]
+    if not pointers:
+        problems.append("artifact_path names no '<run-relative path> sha256:<hex>' pointer")
+    for pointer in pointers:
         m = POINTER.match(pointer)
         if not m:
             problems.append(f"artifact_path entry {pointer[:80]!r} must be '<run-relative path> sha256:<hex>'")

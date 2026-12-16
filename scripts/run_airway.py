@@ -41,7 +41,7 @@ def python(script, *args):
                    cwd=ROOT, check=True)
 
 
-def intake(run, archive, geo):
+def intake(run, archive, geo, fixture):
     dest = run / "01_download"
     with tarfile.open(archive, "r:gz") as package:
         member = package.extractfile("airway/data/gse.rda")
@@ -80,7 +80,7 @@ def intake(run, archive, geo):
                     "Quantified Salmon estimates, with no FASTQ-level QC."],
     })
     write_json(run / "execution_plan.json", {"accession": ACCESSION, "ncbi_taxon_id": 9606,
-               "skill": "geo-bulk-rnaseq", "design": "~ donor + condition", "fixture": True})
+               "skill": "geo-bulk-rnaseq", "design": "~ donor + condition", "fixture": fixture})
     (dest / "download_subset.sh").write_text(
         '#!/bin/sh\nset -eu\narchive="${1:-airway_1.22.0.tar.gz}"\n'
         'test ! -e "$archive"\ntmp=$(mktemp "${archive}.XXXXXX")\ntrap \'rm -f "$tmp"\' EXIT\n'
@@ -294,7 +294,9 @@ def main():
         (run / name).mkdir()
     with tempfile.TemporaryDirectory(prefix="airway-matplotlib-") as cache:
         os.environ.setdefault("MPLCONFIGDIR", cache)
-        intake(run, archive, args.geo_preflight)
+        # A --prepare-only run is evidence for a live review ("fixture": false); the replay uses mock reviewers
+        # and stays a fixture. visual_gate.py refuses to package a fixture-marked run as live.
+        intake(run, archive, args.geo_preflight, fixture=not args.prepare_only)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             analyze(run)
@@ -306,7 +308,7 @@ def main():
     write_json(run / "04_results/runtime.json", version_record)
     write_proposal(run, version_record["model_warnings"])
     for filename in ("run_airway.py", "extract_airway.R", "validate_design.py", "run_critic.py", "visual_gate.py",
-                     "airway_audit.py", "airway_report.py", "stage_preflight.py"):
+                     "gate_verify.py", "airway_audit.py", "airway_report.py", "stage_preflight.py"):
         target = run / "04_results/scripts"
         target.mkdir(exist_ok=True)
         shutil.copy2(ROOT / "scripts" / filename, target)
@@ -317,7 +319,7 @@ def main():
            "--gemini-adapter", "mock", "--codex-adapter", "mock")
     verify_gate(run, "stage2", fixture=True, project_root=ROOT)
     from airway_report import package
-    package(run, ROOT)
+    package(run, ROOT, fixture=True)                  # matches execution_plan.json "fixture": true
     print(f"Fixture complete: {run / 'final_handoff'}")
 
 
