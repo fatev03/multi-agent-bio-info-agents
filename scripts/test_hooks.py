@@ -372,6 +372,18 @@ def test_handoff_release(h: Harness, done) -> None:
     path.write_text(json.dumps(dict(handoff, package=dict(record, reports=[dict(
         record["reports"][0], path="final_handoff/../../../etc/passwd")]))))
     assert stop(h, "handoff-compiler", done)[0]
+    # Editing the package record under the same generation is drift: the generation stays closed even with the
+    # original HANDOFF.json back, so a fresh package is needed before inspection.
+    path.write_text(json.dumps(handoff))
+    assert (h.run / visual_gate.receipt_dir_rel(record) / visual_gate.DRIFT_MARKER).is_file()
+    assert "drift" in str(visual_gate.evaluate(h.run)["visual_receipt"]["reasons"])
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and "release deferred" in out_msg["systemMessage"], out_msg
+    shutil.rmtree(out)
+    shutil.rmtree(h.run / "05_review")
+    demo_with_manifest(h.run, figure)
+    handoff = json.loads(path.read_text())
+    record = handoff["package"]
     for claim in ({"release_status": "APPROVED", "visual_inspection": "PASS"}, {"status": "APPROVED"}):
         path.write_text(json.dumps(dict(handoff, **claim)))
         blocked, out_msg = stop(h, "handoff-compiler", done)
@@ -383,7 +395,11 @@ def test_handoff_release(h: Harness, done) -> None:
     blocked, out_msg = stop(h, "handoff-compiler", done)
     assert not blocked and out_msg is None, out_msg
     page = h.run / "05_review/multiome_report_pages/page-2.png"
-    page.write_bytes(page.read_bytes() + b"\0")                                   # one byte after sign-off
+    original = page.read_bytes()
+    page.write_bytes(original + b"\0")                    # one byte after sign-off: also no longer decodes
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "BLOCKED_RENDER_FAILED" in out_msg["reason"], out_msg
+    page.write_bytes(visual_gate.png_bytes(seed=original[:64], dpi=300))          # decodes, different bytes
     blocked, out_msg = stop(h, "handoff-compiler", done)
     assert blocked and "BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["reason"], out_msg
 

@@ -803,11 +803,16 @@ def run_visual_inspection(run_dir: Path, args) -> tuple[int, dict]:
     """Inspect every rendered page of every packaged report and append to the visual receipt history.
 
     Pages are frozen and hashed before any adapter sees them. Vision adapters receive the images; text-only
-    adapters are not invoked and are recorded as unable to satisfy inspection. Every transcript is saved once,
-    bound by hash and parsed by visual_gate.parse_visual_review, the parse verify repeats. The append happens under
-    the receipts lock and only if the package record is unchanged since the pages were frozen. Exit 0 only when
-    the recomputed release_status is APPROVED or FIXTURE_ONLY; 3 when release remains blocked."""
+    adapters are not invoked and are recorded as unable to satisfy inspection. Every adapter call is saved once as
+    an invocation record bound to run_id, package_generation_id, the canonical package digest and the exact page
+    hashes shown (visual_gate.transcript_record), and parsed by visual_gate.parse_visual_review, the parse verify
+    repeats. The generation guard (drift / history checkpoint) runs first and persists its markers. The append
+    happens under the receipts lock and only if the package record is unchanged since the pages were frozen. Exit
+    0 only when the recomputed release_status is APPROVED or FIXTURE_ONLY; 3 when release remains blocked."""
     run_dir = run_dir.resolve()
+    guard = visual_gate.check_generation(run_dir)        # drift / tampering, persisted before any other check
+    if guard:
+        raise ValueError(f"Visual receipt history cannot be extended: {guard}")
     _, package = visual_gate.load_package(run_dir)
     problems = visual_gate.package_errors(run_dir, package)
     if problems:
@@ -841,12 +846,14 @@ def run_visual_inspection(run_dir: Path, args) -> tuple[int, dict]:
                                              ("codex", args.codex_adapter, args.codex_model, args.codex_effort)):
             mode = visual_mode(adapter, images)
             if mode != "images":
-                inspections.append(visual_gate.adapter_inspection(run_dir, name, adapter, mode, {}, "", model=model))
+                inspections.append(visual_gate.adapter_inspection(run_dir, name, adapter, mode, {}, "", model=model,
+                                                                  package=package))
                 continue
             rc, raw, stderr = invoke_adapter(name, adapter, model, effort, prompt, snapshot, schema_path,
                                              args.reviewer_timeout, images=images)
             inspections.append(visual_gate.adapter_inspection(run_dir, name, adapter, mode, frozen, raw, open_ids,
-                                                              rc=rc, stderr=stderr, model=model, effort=effort))
+                                                              rc=rc, stderr=stderr, model=model, effort=effort,
+                                                              package=package))
     visual_gate.add_inspections(run_dir, inspections, expected_package_sha256=package_sha)
     state = visual_gate.apply(run_dir)
     return (0 if state["release_status"] in visual_gate.RELEASED else 3), state
@@ -1482,7 +1489,14 @@ def run_self_test(schema_path: Path) -> int:
         assert [e["seq"] for e in history] == list(range(1, len(history) + 1)) and len(history) == 14
         page = pkg / "05_review/report_pages/page-1.png"
         page.write_bytes(page.read_bytes() + b"\x09")
-        assert visual_gate.apply(pkg)["release_status"] == visual_gate.BLOCKED
+        assert visual_gate.apply(pkg)["release_status"] == "BLOCKED_RENDER_FAILED"   # bytes after IEND
+        # Every saved adapter transcript is an invocation record bound to the sealed package and page hashes.
+        sealed = visual_gate.package_bindings(visual_gate.load_package(pkg)[1])
+        for entry in history:
+            record = json.loads((pkg / entry["source_review"]).read_text())
+            assert record["schema"] == visual_gate.TRANSCRIPT_SCHEMA and record["package_sha256"] == \
+                sealed["package_sha256"] and record["package_generation_id"] == sealed["package_generation_id"]
+            assert all(sealed["rendered_pages_sha256"][k] == v for k, v in record["reviewed_pages_sha256"].items())
     print("Critic gate regression checks passed.")
     return 0
 

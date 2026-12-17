@@ -464,7 +464,10 @@ def check_tamper(name: str, run: Path) -> None:
     for report in record["reports"]:
         page = run / report["rendered_pages"]["dir"] / sorted(report["rendered_pages"]["sha256"])[-1]
         original = page.read_bytes()
-        page.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        page.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))   # IEND CRC broken: undecodable too
+        for _ in range(2):
+            assert vg.apply(run)["release_status"] == "BLOCKED_RENDER_FAILED", (name, report["report_id"])
+        page.write_bytes(vg.png_bytes(seed=original[:64]))              # decodes, but not the inspected bytes
         for _ in range(2):
             assert vg.apply(run)["release_status"] == vg.BLOCKED, (name, report["report_id"])
         page.write_bytes(original)

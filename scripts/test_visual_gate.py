@@ -10,15 +10,22 @@ them with scripts/multiome_report.py (real figures and a real pdftoppm render) a
   e) Codex exploit 1: after approval, editing n_independent_donors in figure_manifest.json stays
      BLOCKED_ARTIFACT_CHANGED on two consecutive verify runs (no re-baselining);
   f) Codex exploit 2: human PASS + Gemini vision FAIL, then agy + mock, stays BLOCKED_PENDING_VISUAL_REVIEW;
+     human attestations run on a real pseudo-terminal, and a record with stdin_isatty/stdout_isatty False or no
+     tty_name (or the in-process test override) never authorises a live package;
   g) packaging copies the agent instructions frozen at review and refuses a tampered frozen copy;
-  h) Codex P0-1: approve, then change the figure manifest AND the package record while keeping
-     package_generation_id: agy, mock, vision and human inspections all stay blocked, permanently;
-  i) Codex P0-2: truncated or malformed history blocks and can never be extended, a shortened history is
-     detected, and concurrent PASS + FAIL writers never lose the FAIL, in every ordering;
-  j) Codex P0-3: receipt entries are re-derived from their transcripts or attestation records; {} or a bare
-     {"verdict": "PASS"} transcript, a forged revision or an attestation without its terminal record never counts;
+  h) Codex P0-1: same-generation drift (valid rewrite, mutated run_id, mutated package digest, malformed record)
+     is persisted as DRIFT_DETECTED.json by whichever entry point sees it first (verify, attest,
+     run_visual_inspection, receipt_entries) and stays blocked after the original bytes are restored;
+  i) Codex P0-2: the HISTORY_HEAD.json checkpoint is checked on every read and before every append: corrupt,
+     shortened (the deleted-FAIL exploit, with agy, mock, vision and human, with and without verify), rolled-back,
+     reordered or spliced history writes HISTORY_TAMPERED.json and stays blocked; concurrent PASS + FAIL writers
+     never lose the FAIL, in every ordering;
+  j) Codex P0-3: entries are re-derived from invocation records bound to run_id, generation, package digest and
+     exact page hashes; {} / bare-verdict transcripts, reuse, and a generation 1 transcript replayed against
+     generation 2 (same page names, different bytes) never count;
   k) Codex P0-4: deleting or editing reviewed scientific evidence after visual approval blocks release;
-  l) Codex P1-1: a PDF edited while it is rasterized, or a page that does not decode, fails rendering.
+  l) Codex P1-1: a PDF edited while it is rasterized, a page that does not decode, or a structurally valid PNG
+     with scanline filter byte 5 fails rendering and verification, with and without Pillow.
 
 Needs numpy, pandas, matplotlib and poppler's pdftoppm. reportlab draws the PDF when installed; otherwise a
 matplotlib stand-in writes the same number of pages, so the render and hashing path stays real. The HTML schematic
@@ -30,6 +37,7 @@ is a second inspected report, rendered through the real headless-Chrome path aga
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -245,20 +253,75 @@ def entries_of(run: Path) -> list[dict]:
     return entries
 
 
-def forge_revision(run: Path, entry: dict) -> Path:
-    """Append a revision with correct hashes and bindings, as an attacker with file access could: verify must
-    still refuse it by re-deriving the entry from its transcript."""
+def forge_revision(run: Path, entry: dict, mutate=None):
+    """Append a revision with correct hashes and bindings and advance the checkpoint, as an attacker with file
+    access could: verify must still refuse it by re-deriving the entry from its transcript. mutate(body) edits the
+    revision before it is hashed. Returns undo(), which removes the revision and restores the checkpoint."""
     package = vg.load_package(run)[1]
     folder = run / vg.receipt_dir_rel(package)
+    checkpoint = (folder / vg.HEAD_NAME).read_bytes()
     seq = len(sorted(folder.glob("rev_*.json")))
     head = json.loads((folder / f"rev_{seq - 1:04d}.json").read_text())["revision_sha256"]
     entry = dict(entry, seq=seq, inspection_id=f"{package['package_generation_id'][:12]}-{seq}")
     body = {"schema": vg.REVISION_SCHEMA, "kind": "inspection", "seq": seq, "previous_revision_sha256": head,
             "binding": vg.package_bindings(package), "inspection": entry, "written_utc": vg.now_utc()}
+    if mutate:
+        mutate(body)
     body["revision_sha256"] = vg.canonical_sha256(body)
     path = folder / f"rev_{seq:04d}.json"
     path.write_text(json.dumps(body))
-    return path
+    vg.write_checkpoint(folder, package["package_generation_id"], seq + 1, body["revision_sha256"])
+
+    def undo() -> None:
+        path.unlink()
+        (folder / vg.HEAD_NAME).write_bytes(checkpoint)
+    return undo
+
+
+def clone(run: Path, tmp: Path, tag: str) -> Path:
+    """A byte copy of a run under the same folder name (run_id), for checks that close a generation for good."""
+    return vg.clone_run(run, tmp, f"{tag}_{time.time_ns()}")
+
+
+def attest_in_pty(run: Path, inspector: str, verdict: str, notes: str = "") -> tuple[int, str]:
+    """Run `visual_gate.py attest` on a real pseudo-terminal (stdin and stdout on a named tty) and type the
+    confirmation it asks for. This is the only way a test produces a live human attestation."""
+    import pty
+    import re
+    import select
+    master, slave = pty.openpty()
+    proc = subprocess.Popen([sys.executable, "-W", "error", str(ROOT / "scripts/visual_gate.py"), "attest",
+                             "--run-dir", str(run), "--inspector", inspector, "--verdict", verdict, "--notes", notes],
+                            stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    out, sent, deadline = b"", False, time.time() + 120
+    while time.time() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.2)
+        if ready:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:                              # EIO once the child closes the terminal (Linux)
+                break
+            if not chunk:
+                break
+            out += chunk
+            match = re.search(rb"first 8 characters of ([0-9a-f]{64})", out)
+            if match and not sent:
+                os.write(master, match.group(1)[:8] + b"\n")
+                sent = True
+        elif proc.poll() is not None:
+            break
+    rc = proc.wait(timeout=60)
+    os.close(master)
+    return rc, out.decode(errors="replace")
+
+
+def raw_attempt(run: Path, kind: str) -> dict:
+    """An inspection built without reading the receipt history (which a tampered generation refuses)."""
+    if kind in ("agy", "mock"):
+        return vg.adapter_inspection(run, "gemini" if kind == "agy" else "codex", kind, "metadata_only", {}, "{}")
+    pages = pages_of(run)
+    return vg.adapter_inspection(run, "codex", "codex", "images", pages, vg.review_text(pages), [])
 
 
 def test_default_blocked(run: Path, handoff: dict) -> None:
@@ -308,11 +371,11 @@ def test_text_only(run: Path) -> None:
                    can_satisfy_visual_inspection=True, **vg.save_review(run, "gemini", vg.review_text(pages)))
     backdated = dict(critic(run, "codex", "codex", "PASS"), inspected_at_utc="2000-01-01T00:00:00+00:00")
     for forged, why in ((claimed, "can_satisfy"), (backdated, "stale")):
-        path = forge_revision(run, forged)
+        undo = forge_revision(run, forged)
         state = vg.evaluate(run)
         assert state["release_status"] == vg.BLOCKED and state["visual_receipt"]["status"] == "TAMPERED", state
         assert why in str(state["visual_receipt"]["reasons"]), (why, state["visual_receipt"]["reasons"])
-        path.unlink()
+        undo()
     try:
         vg.attest(run, "agent", "PASS", "", interactive=False)
     except PermissionError:
@@ -350,7 +413,11 @@ def test_one_byte(run: Path) -> None:
     """d) One changed byte in a rendered page invalidates the receipt and re-blocks release."""
     page = sorted((run / multiome_report.PAGES_REL).glob("*.png"))[0]
     original = page.read_bytes()
-    page.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    page.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))   # breaks the IEND CRC: also undecodable
+    state = vg.apply(run)
+    assert state["release_status"] == "BLOCKED_RENDER_FAILED" and state["visual_receipt"]["status"] == \
+        "INVALIDATED", state
+    page.write_bytes(vg.png_bytes(width=64, height=8, seed=b"other page"))    # decodes, different bytes
     state = vg.apply(run)
     assert state["release_status"] == vg.BLOCKED and state["visual_receipt"]["status"] == "INVALIDATED", state
     assert json.loads((run / vg.HANDOFF_REL).read_text())["status"] == vg.BLOCKED
@@ -383,32 +450,65 @@ def test_manifest_rebaseline(run: Path) -> None:
 
 
 def test_fail_not_masked(run: Path) -> None:
-    """f) Codex exploit 2: human PASS + Gemini vision FAIL, then a text-only agy + mock run."""
+    """f) Codex exploit 2: human PASS + Gemini vision FAIL, then a text-only agy + mock run. Human attestations
+    come from a real pseudo-terminal; contradictory terminal evidence never authorises a live package."""
     pages = pages_of(run)
-    digest = vg.canonical_sha256(pages)
-    vg.attest(run, "Dr Reviewer", "PASS", "all pages legible", ask=lambda _: digest[:8], interactive=True)
+    rc, out = attest_in_pty(run, "Dr Reviewer", "PASS", "all pages legible")
+    assert rc == 0 and vg.evaluate(run)["release_status"] == vg.APPROVED, (rc, out)
     vg.add_inspections(run, [critic(run, "gemini", "gemini-api", "FAIL", findings=["page 3 axis label clipped"])])
     vg.add_inspections(run, [critic(run, "gemini", "agy", "PASS"), critic(run, "codex", "mock", "PASS")])
     state = vg.apply(run)
     assert state["release_status"] == vg.BLOCKED and state["visual_inspection"] == vg.FAIL, state
     assert cli(run, "verify").returncode == 3
     # A later interactive human attestation sees the failure and resolves it explicitly.
-    vg.attest(run, "Dr Reviewer", "PASS", "label fits after recheck", ask=lambda _: digest[:8], interactive=True)
+    rc, out = attest_in_pty(run, "Dr Reviewer", "PASS", "label fits after recheck")
+    assert rc == 0 and "UNRESOLVED FAIL" in out, (rc, out)
     assert vg.apply(run)["release_status"] == vg.APPROVED
     assert len(entries_of(run)) == 5
     # The attestation is a structured record re-verified at every check; a forged one never counts.
     human = next(e for e in entries_of(run) if e["adapter"] == vg.HUMAN)
     record = json.loads((run / human["source_review"]).read_text())
     assert record["schema"] == vg.ATTESTATION_SCHEMA and record["reviewed_pages"] == pages
-    assert record["tty"]["interactive"] is True and record["package_sha256"] == vg.canonical_sha256(
-        vg.load_package(run)[1])
-    forged = dict(record, tty={"stdin_isatty": False})
-    saved = vg._save_transcript(run, "human_attestation", "mallory", json.dumps(forged))
-    path = forge_revision(run, dict(human, inspector="mallory", resolves=[], open_failures_at_review=[], **saved))
-    state = vg.evaluate(run)
-    assert state["visual_receipt"]["status"] == "TAMPERED" and "terminal record" in str(
-        state["visual_receipt"]["reasons"]), state
-    path.unlink()
+    assert record["run_id"] == run.name and record["attested_utc"] == human["inspected_at_utc"]
+    assert record["tty"]["interactive"] is True and record["tty"]["stdin_isatty"] is True and \
+        record["tty"]["stdout_isatty"] is True and str(record["tty"]["tty_name"]).startswith("/dev/"), record["tty"]
+    assert record["package_sha256"] == vg.canonical_sha256(vg.load_package(run)[1])
+    real_tty = record["tty"]
+    forgeries = [({"stdin_isatty": False}, "terminal record"),
+                 (dict(real_tty, stdin_isatty=False, stdout_isatty=False, tty_name=None), "contradictory"),
+                 (dict(real_tty, stdin_isatty=False), "contradictory"),
+                 (dict(real_tty, stdout_isatty=False), "contradictory"),
+                 (dict(real_tty, tty_name=None), "contradictory"),
+                 (dict(real_tty, tty_name=""), "contradictory")]
+    for tty, why in forgeries:
+        forged = dict(record, tty=tty)
+        saved = vg._save_transcript(run, "human_attestation", "Dr_Reviewer", json.dumps(forged))
+        entry = dict(human, resolves=[], open_failures_at_review=[], **saved)
+        for key in ("seq", "inspection_id"):
+            entry.pop(key)
+        try:
+            vg.add_inspections(run, [entry])
+        except ValueError as exc:
+            assert why in str(exc), (tty, exc)
+        else:
+            raise AssertionError(f"a live attestation with terminal record {tty} was appended")
+        undo = forge_revision(run, entry)
+        state = vg.evaluate(run)
+        assert state["visual_receipt"]["status"] == "TAMPERED" and why in str(
+            state["visual_receipt"]["reasons"]), (tty, state)
+        undo()
+    # The record must also name the inspector and time of its receipt entry.
+    saved = vg._save_transcript(run, "human_attestation", "mallory", json.dumps(record))
+    undo = forge_revision(run, dict(human, inspector="mallory", resolves=[], open_failures_at_review=[], **saved))
+    assert "inspector or attested_utc" in str(vg.evaluate(run)["visual_receipt"]["reasons"])
+    undo()
+    # In-process, the interactive=True test override cannot authorise this live package.
+    try:
+        vg.attest(run, "agent", "PASS", "", ask=lambda _: vg.canonical_sha256(pages)[:8], interactive=True)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("the test TTY override attested a live package")
     assert vg.apply(run)["release_status"] == vg.APPROVED
 
 
@@ -435,10 +535,9 @@ def approved_run(tmp: Path, name: str) -> Path:
     return run
 
 
-def test_same_generation_drift(tmp: Path) -> None:
-    """h) Codex P0-1 exploit: after approval, edit the figure manifest and rewrite the package record to match it,
-    keeping package_generation_id. Every later inspection is refused and release stays blocked, permanently."""
-    run = approved_run(tmp, "DRIFT")
+def valid_drift(run: Path) -> tuple[bytes, bytes]:
+    """Codex P0-1 exploit: edit the figure manifest and rewrite the package record to match it, keeping
+    package_generation_id, so package_errors() and artifact_drift() both pass. Returns the original bytes."""
     handoff_path, manifest_path = run / vg.HANDOFF_REL, run / "final_handoff" / vg.FIGURE_MANIFEST_REL
     originals = handoff_path.read_bytes(), manifest_path.read_bytes()
     manifest = json.loads(originals[1])
@@ -452,6 +551,46 @@ def test_same_generation_drift(tmp: Path) -> None:
     handoff["package_sha256"] = vg.canonical_sha256(record)
     handoff_path.write_text(json.dumps(handoff, indent=2) + "\n")
     assert not vg.package_errors(run, record) and not vg.artifact_drift(run, record), "exploit setup is inconsistent"
+    return originals
+
+
+def restore(run: Path, originals: tuple[bytes, bytes]) -> None:
+    (run / vg.HANDOFF_REL).write_bytes(originals[0])
+    (run / "final_handoff" / vg.FIGURE_MANIFEST_REL).write_bytes(originals[1])
+
+
+def edit_handoff(run: Path, change) -> bytes:
+    path = run / vg.HANDOFF_REL
+    original = path.read_bytes()
+    handoff = json.loads(original)
+    change(handoff)
+    path.write_text(json.dumps(handoff, indent=2) + "\n")
+    return original
+
+
+def assert_closed_by_drift(run: Path, what: str) -> None:
+    package = vg.load_package(run)[1]
+    assert (run / vg.receipt_dir_rel(package) / vg.DRIFT_MARKER).is_file(), f"{what}: drift was not persisted"
+    state = vg.apply(run)
+    assert state["release_status"] != vg.APPROVED and "drift" in str(state["visual_receipt"]["reasons"]), (what,
+                                                                                                         state)
+    assert cli(run, "verify").returncode == 3, what
+    try:
+        vg.add_inspections(run, [raw_attempt(run, "vision")])
+    except ValueError as exc:
+        assert "drift" in str(exc), exc
+    else:
+        raise AssertionError(f"{what}: a vision PASS was appended after drift")
+
+
+def test_same_generation_drift(tmp: Path) -> None:
+    """h) Codex P0-1: same-generation drift is persisted the first time ANY entry point sees it, before
+    package_errors() and before inspection prechecks, and survives restoring the original bytes."""
+    import argparse as _argparse
+    import run_critic
+    base = approved_run(tmp, "DRIFT")
+    run = clone(base, tmp, "drift_all")
+    originals = valid_drift(run)
     assert vg.evaluate(run)["release_status"] == vg.BLOCKED
     pages = pages_of(run)
     for attempt in ("agy", "mock", "codex", "gemini-api"):
@@ -462,7 +601,7 @@ def test_same_generation_drift(tmp: Path) -> None:
         try:
             vg.add_inspections(run, [entry])
         except ValueError as exc:
-            assert "drift" in str(exc) or "cannot be extended" in str(exc), exc
+            assert "drift" in str(exc), exc
         else:
             raise AssertionError(f"{attempt} inspection was appended to a drifted package")
         assert vg.apply(run)["release_status"] != vg.APPROVED
@@ -473,18 +612,77 @@ def test_same_generation_drift(tmp: Path) -> None:
         pass
     else:
         raise AssertionError("a human attestation was appended to a drifted package")
-    assert (run / vg.receipt_dir_rel(record) / vg.DRIFT_MARKER).is_file()
-    # Putting the original bytes back does not reopen the generation: re-package and inspect again.
-    handoff_path.write_bytes(originals[0])
-    manifest_path.write_bytes(originals[1])
-    state = vg.apply(run)
-    assert state["release_status"] == vg.BLOCKED and "drift" in str(state["visual_receipt"]["reasons"]), state
+    restore(run, originals)
+    assert_closed_by_drift(run, "after restoring the bytes")
+    # Isolated first calls, each on a fresh copy, without any earlier verify():
+    # (a) run_id mutated (package_errors fails too) -> verify -> restore -> still blocked.
+    run = clone(base, tmp, "drift_run_id")
+    original = edit_handoff(run, lambda h: h["package"].__setitem__("run_id", "2026-12-15_SOMEONE_ELSE"))
+    result = cli(run, "verify")
+    assert result.returncode == 3 and "BLOCKED_PACKAGE_INVALID" in result.stdout, result.stdout
+    (run / vg.HANDOFF_REL).write_bytes(original)
+    assert_closed_by_drift(run, "(a) mutated run_id")
+    # (b) valid drift hit first by attest() (refused before any terminal check) -> restore -> still blocked.
+    run = clone(base, tmp, "drift_attest")
+    originals = valid_drift(run)
+    try:
+        vg.attest(run, "Dr Reviewer", "PASS", "", ask=lambda _: "x", interactive=False)
+    except ValueError as exc:
+        assert "drift" in str(exc), exc
+    else:
+        raise AssertionError("(b) attest did not refuse a drifted package")
+    restore(run, originals)
+    assert_closed_by_drift(run, "(b) attest first")
+    # (c) valid drift hit first by run_critic.py --visual-pages -> restore -> still blocked.
+    run = clone(base, tmp, "drift_critic")
+    originals = valid_drift(run)
+    args = _argparse.Namespace(gemini_adapter="agy", gemini_model="m", gemini_effort="high", codex_adapter="mock",
+                               codex_model="m", codex_effort="high", reviewer_timeout=30)
+    try:
+        run_critic.run_visual_inspection(run, args)
+    except ValueError as exc:
+        assert "drift" in str(exc), exc
+    else:
+        raise AssertionError("(c) run_visual_inspection did not refuse a drifted package")
+    restore(run, originals)
+    assert_closed_by_drift(run, "(c) run_visual_inspection first")
+    # (c2, e) a mutated run_id hit first by run_visual_inspection or by add_inspections, whose package checks
+    # would otherwise refuse before any receipt read: the drift is still persisted.
+    for tag in ("critic", "add"):
+        run = clone(base, tmp, f"drift_run_id_{tag}")
+        prepared = raw_attempt(run, "agy")
+        original = edit_handoff(run, lambda h: h["package"].__setitem__("run_id", "2026-12-15_SOMEONE_ELSE"))
+        try:
+            if tag == "critic":
+                run_critic.run_visual_inspection(run, args)
+            else:
+                vg.add_inspections(run, [prepared])
+        except ValueError as exc:
+            assert "drift" in str(exc), (tag, exc)
+        else:
+            raise AssertionError(f"{tag}: accepted a package whose run_id was mutated")
+        (run / vg.HANDOFF_REL).write_bytes(original)
+        assert_closed_by_drift(run, f"mutated run_id hit first by {tag}")
+    # (d) HANDOFF.json package digest mutated, hit first by receipt_entries() -> restore -> still blocked.
+    run = clone(base, tmp, "drift_digest")
+    original = edit_handoff(run, lambda h: h.__setitem__("package_sha256", "f" * 64))
+    entries, errors = vg.receipt_entries(run)
+    assert not entries and "drift" in str(errors), errors
+    (run / vg.HANDOFF_REL).write_bytes(original)
+    assert_closed_by_drift(run, "(d) mutated package digest")
+    # A malformed package record (no reports) under the same generation is drift as well, not just invalid.
+    run = clone(base, tmp, "drift_malformed")
+    original = edit_handoff(run, lambda h: h["package"].pop("reports"))
+    assert vg.evaluate(run)["release_status"] == "BLOCKED_PACKAGE_INVALID"
+    (run / vg.HANDOFF_REL).write_bytes(original)
+    assert_closed_by_drift(run, "malformed package record")
+    assert vg.evaluate(base)["release_status"] == vg.APPROVED, "the untouched original was affected"
 
 
 def concurrent_add(run: Path, entries: list[dict], start_at: float) -> list[subprocess.Popen]:
     """Start one process per entry; each waits for start_at, then appends its entry under the receipts lock."""
     code = ("import json, sys, time; sys.path.insert(0, %r); import visual_gate as vg; "
-            "run, entry, start = sys.argv[1], json.load(open(sys.argv[2])), float(sys.argv[3]); "
+            "run, entry, start = sys.argv[1], json.loads(vg.Path(sys.argv[2]).read_text()), float(sys.argv[3]); "
             "time.sleep(max(0.0, start - time.time())); vg.add_inspections(vg.Path(run), [entry])"
             % str(ROOT / "scripts"))
     procs = []
@@ -496,14 +694,30 @@ def concurrent_add(run: Path, entries: list[dict], start_at: float) -> list[subp
     return procs
 
 
+def assert_closed_by_tampering(run: Path, what: str) -> None:
+    package = vg.load_package(run)[1]
+    assert (run / vg.receipt_dir_rel(package) / vg.TAMPER_MARKER).is_file(), f"{what}: tampering not persisted"
+    state = vg.apply(run)
+    assert state["release_status"] != vg.APPROVED and state["visual_inspection"] != vg.PASS, (what, state)
+    assert state["visual_receipt"]["status"] == "TAMPERED", (what, state)
+    assert cli(run, "verify").returncode == 3, what
+
+
 def test_history_integrity(tmp: Path) -> None:
-    """i) Codex P0-2: corrupt or shortened history blocks; concurrent writers never lose an open FAIL."""
-    run = approved_run(tmp, "MALFORMED")
-    package_record = vg.load_package(run)[1]
-    head = run / vg.receipt_dir_rel(package_record) / "rev_0001.json"
-    good = head.read_bytes()
-    late_pass = critic(run, "codex", "codex", "PASS")
-    for broken in (good[: len(good) // 2], b"{not json", good.replace(b'"seq": 1', b'"seq": 1, "seq": 1', 1)):
+    """i) Codex P0-2: the checkpoint (HISTORY_HEAD.json) is checked on every read and before every append; a
+    corrupt, shortened, reordered, spliced or rolled-back history closes the generation for good."""
+    base = approved_run(tmp, "MALFORMED")
+    package_record = vg.load_package(base)[1]
+    rel = vg.receipt_dir_rel(package_record)
+    checkpoint = json.loads((base / rel / vg.HEAD_NAME).read_text())
+    assert checkpoint["revision_count"] == 2 and checkpoint["head_sha256"] == json.loads(
+        (base / rel / "rev_0001.json").read_text())["revision_sha256"], checkpoint
+    good = (base / rel / "rev_0001.json").read_bytes()
+    for n, broken in enumerate((good[: len(good) // 2], b"{not json",
+                                good.replace(b'"seq": 1', b'"seq": 1, "seq": 1', 1))):
+        run = clone(base, tmp, f"malformed_{n}")
+        head = run / rel / "rev_0001.json"
+        late_pass = critic(run, "codex", "codex", "PASS")
         head.write_bytes(broken)
         state = vg.evaluate(run)
         assert state["release_status"] == vg.BLOCKED and state["visual_receipt"]["status"] == "TAMPERED", state
@@ -513,38 +727,73 @@ def test_history_integrity(tmp: Path) -> None:
             assert "cannot be extended" in str(exc), exc
         else:
             raise AssertionError("a new PASS was appended after malformed history")
-        assert vg.evaluate(run)["release_status"] == vg.BLOCKED
-    head.write_bytes(good)
-    assert vg.apply(run)["release_status"] == vg.APPROVED
-    # A FAIL recorded after approval cannot be hidden by deleting the newest revision.
-    vg.add_inspections(run, [critic(run, "gemini", "gemini-api", "FAIL", findings=["legend clipped"])])
-    assert vg.apply(run)["visual_inspection"] == vg.FAIL
-    newest = run / vg.receipt_dir_rel(package_record) / "rev_0002.json"
-    saved = newest.read_bytes()
-    newest.unlink()
-    state = vg.evaluate(run)
-    assert state["release_status"] == vg.BLOCKED and "shortened" in str(state["visual_receipt"]["reasons"]), state
-    newest.write_bytes(saved)
+        head.write_bytes(good)                       # restoring the bytes does not reopen the generation
+        assert_closed_by_tampering(run, f"malformed variant {n}")
+    # Codex exploit: vision PASS -> vision FAIL -> delete the FAIL revision -> agy, mock, a fresh vision PASS or a
+    # human attestation, with and without an intervening verify(): all refused, permanently.
+    failed = clone(base, tmp, "failed")
+    vg.add_inspections(failed, [critic(failed, "gemini", "gemini-api", "FAIL", findings=["legend clipped"])])
+    assert vg.apply(failed)["visual_inspection"] == vg.FAIL
+    fail_rev = failed / rel / "rev_0002.json"
+    fail_bytes = fail_rev.read_bytes()
+    for attempt in ("agy", "mock", "vision", "human"):
+        for verify_first in (False, True):
+            run = clone(failed, tmp, f"rollback_{attempt}_{verify_first}")
+            (run / rel / "rev_0002.json").unlink()
+            if verify_first:
+                result = cli(run, "verify")
+                assert result.returncode == 3 and "shortened" in result.stdout, result.stdout
+            if attempt == "human":
+                rc, out = attest_in_pty(run, "Dr Reviewer", "PASS", "looks fine")
+                assert rc == 2 and "cannot be extended" in out, (rc, out)
+            else:
+                entry = raw_attempt(run, attempt)
+                try:
+                    vg.add_inspections(run, [entry])
+                except ValueError as exc:
+                    assert "cannot be extended" in str(exc), exc
+                else:
+                    raise AssertionError(f"{attempt} was appended after the FAIL revision was deleted")
+            assert_closed_by_tampering(run, f"{attempt} verify_first={verify_first}")
+            (run / rel / "rev_0002.json").write_bytes(fail_bytes)
+            assert_closed_by_tampering(run, f"{attempt} verify_first={verify_first} after restoring the FAIL")
+            try:
+                vg.add_inspections(run, [raw_attempt(run, "vision")])
+            except ValueError as exc:
+                assert "tampering" in str(exc), exc
+            else:
+                raise AssertionError("a vision PASS was appended to a generation closed for tampering")
+    # Deleting the FAIL AND rolling the checkpoint back: HANDOFF.json still records the longer history.
+    run = clone(failed, tmp, "rollback_checkpoint")
+    (run / rel / "rev_0002.json").unlink()
+    vg.write_checkpoint(run / rel, package_record["package_generation_id"], 2, json.loads(good)["revision_sha256"])
+    entries, errors = vg.receipt_entries(run)
+    assert not entries and "rolled back" in str(errors), errors
+    assert_closed_by_tampering(run, "checkpoint rolled back")
+    # The checkpoint itself deleted, or a revision appended without advancing it.
+    run = clone(failed, tmp, "no_checkpoint")
+    (run / rel / vg.HEAD_NAME).unlink()
+    assert "checkpoint" in str(vg.evaluate(run)["visual_receipt"]["reasons"])
+    assert_closed_by_tampering(run, "checkpoint deleted")
+    run = clone(failed, tmp, "unrecorded_append")
+    shutil.copyfile(run / rel / "rev_0002.json", run / rel / "rev_0003.json")
+    assert "checkpoint records" in str(vg.evaluate(run)["visual_receipt"]["reasons"])
+    assert_closed_by_tampering(run, "revision appended without the checkpoint")
     # Reordered revisions (each individually well-formed) break the chain.
-    first = run / vg.receipt_dir_rel(package_record) / "rev_0001.json"
+    run = clone(failed, tmp, "reordered")
+    first, newest = run / rel / "rev_0001.json", run / rel / "rev_0002.json"
     one, two = first.read_bytes(), newest.read_bytes()
     first.write_bytes(two)
     newest.write_bytes(one)
     state = vg.evaluate(run)
     assert state["release_status"] == vg.BLOCKED and state["visual_receipt"]["status"] == "TAMPERED", state
-    first.write_bytes(one)
-    newest.write_bytes(two)
-    assert vg.apply(run)["visual_inspection"] == vg.FAIL
-    # A well-formed, correctly bound revision whose previous_revision_sha256 does not link to the head.
-    spliced = forge_revision(run, critic(run, "codex", "codex", "PASS"))
-    body = json.loads(spliced.read_text())
-    body["previous_revision_sha256"] = "0" * 64
-    body["revision_sha256"] = vg.canonical_sha256({k: v for k, v in body.items() if k != "revision_sha256"})
-    spliced.write_text(json.dumps(body))
+    # A well-formed, correctly bound revision (checkpoint advanced too) whose previous_revision_sha256 does not link.
+    run = clone(failed, tmp, "spliced")
+    forge_revision(run, critic(run, "codex", "codex", "PASS"),
+                   mutate=lambda body: body.__setitem__("previous_revision_sha256", "0" * 64))
     state = vg.evaluate(run)
     assert state["release_status"] == vg.BLOCKED and "hash chain" in str(state["visual_receipt"]["reasons"]), state
-    spliced.unlink()
-    assert vg.apply(run)["visual_inspection"] == vg.FAIL
+    assert vg.apply(failed)["visual_inspection"] == vg.FAIL, "the untouched original was affected"
     # Concurrent writers: a PASS prepared before a concurrent FAIL never clears it, whatever the ordering.
     for ordering in ("race", "race", "race", "pass_first", "fail_first"):
         race = approved_run(tmp, f"RACE_{ordering.upper()}_{time.time_ns()}")
@@ -575,34 +824,49 @@ def test_history_integrity(tmp: Path) -> None:
     assert second_id in str(state["visual_receipt"]["reasons"]) and len(history) == 4, state
 
 
+def repackage(run: Path) -> None:
+    """A second package generation of the same run with the same report and page file names but different page
+    bytes (the plotted effect sizes shift), as a re-package after a fix would produce."""
+    gate = json.loads((run / "05_review/critic_gate_stage2_r1.json").read_text())
+    shutil.rmtree(run / "final_handoff")
+    table = run / "04_results/differential_accessibility.csv"
+    frame = pd.read_csv(table)
+    frame["log2FoldChange"] = frame["log2FoldChange"] * 1.5 + 0.5
+    frame.to_csv(table, index=False)
+    multiome_report.package(run, {"modality": "multiome", "fixture": False}, gate)
+
+
 def test_transcripts_reparsed(tmp: Path) -> None:
-    """j) Entries must be re-derivable from their transcripts: bare or empty transcripts never count."""
+    """j) Entries must be re-derivable from transcripts bound to the sealed package and its exact page bytes."""
     run = new_run(tmp, "TRANSCRIPTS")
     package(run)
     pages = pages_of(run)
     for text in ("{}", json.dumps({"verdict": "PASS"})):
-        forged = vg.inspection("codex", "codex", "images", pages, "PASS", **vg.save_review(run, "codex", text))
-        try:
-            vg.add_inspections(run, [forged])
-        except ValueError as exc:
-            assert "re-parsed transcript" in str(exc), exc
-        else:
-            raise AssertionError(f"transcript {text} was accepted")
-        path = forge_revision(run, forged)
-        state = vg.evaluate(run)
-        assert state["release_status"] == vg.BLOCKED and state["visual_receipt"]["status"] == "TAMPERED", state
-        path.unlink()
+        unbound = vg.inspection("codex", "codex", "images", pages, "PASS", **vg.save_review(run, "codex", text))
+        enveloped = vg.bound_transcript(run, pages, text)
+        for forged, why in ((unbound, "binding does not verify"), (enveloped, "re-parsed transcript")):
+            try:
+                vg.add_inspections(run, [forged])
+            except ValueError as exc:
+                assert why in str(exc), exc
+            else:
+                raise AssertionError(f"transcript {text} was accepted")
+            undo = forge_revision(run, forged)
+            state = vg.evaluate(run)
+            assert state["release_status"] == vg.BLOCKED and state["visual_receipt"]["status"] == "TAMPERED", state
+            assert why in str(state["visual_receipt"]["reasons"]), state
+            undo()
     # A transcript reused by two entries, or stored outside the canonical folder, is refused.
     good = critic(run, "codex", "codex", "PASS")
     vg.add_inspections(run, [good])
     reused = dict(good)
-    path = forge_revision(run, reused)
+    undo = forge_revision(run, reused)
     assert "reused" in str(vg.evaluate(run)["visual_receipt"]["reasons"])
-    path.unlink()
+    undo()
     outside = dict(good, source_review="05_review/raw_visual_codex.json")
-    path = forge_revision(run, outside)
+    undo = forge_revision(run, outside)
     assert "canonical" in str(vg.evaluate(run)["visual_receipt"]["reasons"])
-    path.unlink()
+    undo()
     assert vg.apply(run)["release_status"] == vg.APPROVED
     # The verdict matches but resolves or findings were edited: a PASS that did not address a FAIL cannot be
     # rewritten to resolve it, and a FAIL's findings cannot be dropped.
@@ -617,12 +881,67 @@ def test_transcripts_reparsed(tmp: Path) -> None:
             assert "re-parsed transcript" in str(exc), exc
         else:
             raise AssertionError("an entry that differs from its transcript was appended")
-        path = forge_revision(run, forged)
+        undo = forge_revision(run, forged)
         state = vg.evaluate(run)
         assert state["visual_receipt"]["status"] == "TAMPERED" and "re-parsed transcript" in str(
             state["visual_receipt"]["reasons"]), state
-        path.unlink()
+        undo()
     assert vg.apply(run)["visual_inspection"] == vg.FAIL
+    # Codex P0-3 (a): a valid structured transcript from generation 1, reused against generation 2 (same report
+    # and page file names, different PNG bytes), is rejected however the entry is dressed up.
+    gen1_entry = entries_of(run)[0]
+    gen1_pages = pages_of(run)
+    gen1_record = json.loads((run / gen1_entry["source_review"]).read_text())
+    repackage(run)
+    gen2 = vg.load_package(run)[1]
+    gen2_pages = pages_of(run)
+    assert sorted(gen2_pages) == sorted(gen1_pages) and gen2_pages != gen1_pages, "generation 2 pages are not new"
+    assert gen1_record["package_generation_id"] != gen2["package_generation_id"]
+    reuse = dict(gen1_entry, images_sha256=gen2_pages)
+    for key in ("seq", "inspection_id"):
+        reuse.pop(key)
+    try:
+        vg.add_inspections(run, [reuse])
+    except ValueError as exc:
+        assert "binding does not verify" in str(exc) and "package_generation_id" in str(exc), exc
+    else:
+        raise AssertionError("a generation 1 transcript was accepted for generation 2")
+    undo = forge_revision(run, reuse)
+    state = vg.evaluate(run)
+    assert state["visual_receipt"]["status"] == "TAMPERED" and "package_sha256" in str(state), state
+    undo()
+    # Even re-bound to generation 2's run, generation and digest, generation 1's page hashes are refused: the
+    # binding is to page bytes, not page names.
+    rebound = dict(gen1_record, package_generation_id=gen2["package_generation_id"],
+                   package_sha256=vg.canonical_sha256(gen2), recorded_utc=vg.now_utc())
+    saved = vg._save_transcript(run, "raw_visual", "codex", json.dumps(rebound))
+    entry = vg.inspection("codex", "codex", "images", gen2_pages, "PASS", **saved,
+                          inspected_at_utc=rebound["recorded_utc"])
+    try:
+        vg.add_inspections(run, [entry])
+    except ValueError as exc:
+        assert "exact rendered page hashes" in str(exc), exc
+    else:
+        raise AssertionError("generation 1 page hashes were accepted for generation 2 pages")
+    stale_pages = vg.inspection("codex", "codex", "images", gen1_pages, "PASS", **saved,
+                                inspected_at_utc=rebound["recorded_utc"])
+    undo = forge_revision(run, stale_pages)
+    assert "exact rendered page hashes" in str(vg.evaluate(run)["visual_receipt"]["reasons"])
+    undo()
+    # A transcript of two pages behind an entry that claims every page, or an entry renamed to another inspector.
+    some = dict(sorted(gen2_pages.items())[:2])
+    partial = vg.adapter_inspection(run, "codex", "codex", "images", some, vg.review_text(some), [])
+    claims_all = dict(partial, images_sha256=gen2_pages)
+    renamed = dict(critic(run, "codex", "codex", "PASS"), inspector="mallory")
+    for forged, why in ((claims_all, "differ from the receipt entry"), (renamed, "inspector differs")):
+        try:
+            vg.add_inspections(run, [forged])
+        except ValueError as exc:
+            assert why in str(exc), (why, exc)
+        else:
+            raise AssertionError(f"accepted an entry whose transcript says otherwise ({why})")
+    vg.add_inspections(run, [critic(run, "codex", "codex", "PASS")])
+    assert vg.apply(run)["release_status"] == vg.APPROVED, "a fresh generation 2 inspection did not release"
 
 
 def test_scientific_reverified(tmp: Path) -> None:
@@ -675,18 +994,47 @@ def test_render_locks(tmp: Path) -> None:
             page = sorted(Path(cmd[-1]).parent.glob("*.png"))[0]
             page.write_bytes(page.read_bytes()[:-20])
         return result
-    for name, target, replacement, message in (("edit", "check_pages", edits_pdf, "changed while"),
-                                               ("png", "subprocess", None, "PNG")):
-        from unittest import mock
+
+    bad_filter = vg.png_bytes(width=64, height=8, seed=b"filter", filter_byte=5)
+
+    def filter_five(cmd, *args, **kwargs):
+        result = real_run(cmd, *args, **kwargs)
+        if "-png" in cmd:
+            sorted(Path(cmd[-1]).parent.glob("*.png"))[0].write_bytes(bad_filter)
+        return result
+    from unittest import mock
+    no_pillow = mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None})
+    for name, target, replacement, message, hide_pillow in (
+            ("edit", "check_pages", edits_pdf, "changed while", False),
+            ("png", "subprocess", corrupts_png, "PNG", False),
+            ("filter5", "subprocess", filter_five, "filter", False),
+            ("filter5_stdlib", "subprocess", filter_five, "filter", True)):
         patch = (mock.patch.object(vg, "check_pages", replacement) if target == "check_pages"
-                 else mock.patch.object(vg.subprocess, "run", corrupts_png))
-        with patch:
+                 else mock.patch.object(vg.subprocess, "run", replacement))
+        with patch, (no_pillow if hide_pillow else contextlib.nullcontext()):
             try:
                 vg.render_pdf(pdf, tmp / f"lock_{name}")
             except ValueError as exc:
                 assert message in str(exc), (name, exc)
             else:
                 raise AssertionError(f"render_pdf accepted a {name} during rendering")
+    # Codex P1-1: a structurally valid PNG (signature, chunk lengths, CRCs, zlib stream and decompressed length all
+    # correct) whose scanline filter byte is 5 never decodes, with or without Pillow.
+    path = tmp / "filter5.png"
+    path.write_bytes(bad_filter)
+    assert "filter" in str(vg.png_structure_errors(bad_filter)), "stdlib check accepted filter byte 5"
+    assert vg.png_errors(path), "png_errors accepted filter byte 5"
+    with no_pillow:
+        assert "filter" in str(vg.png_errors(path)), "the no-Pillow fallback accepted filter byte 5"
+    # ... and verification blocks on it: verify decodes every current page, independently of the hash check.
+    run = approved_run(tmp, "FILTER5")
+    page = sorted((run / multiome_report.PAGES_REL).glob("*.png"))[0]
+    page.write_bytes(bad_filter)
+    for mode in ("pillow", "stdlib"):
+        with (no_pillow if mode == "stdlib" else contextlib.nullcontext()):
+            state = vg.evaluate(run)
+        assert state["render_status"] == "FAILED" and state["release_status"] != vg.APPROVED, (mode, state)
+        assert "do not decode" in str(state["visual_receipt"]["reasons"]), (mode, state)
 
 
 def self_test() -> int:
