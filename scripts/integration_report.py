@@ -1,6 +1,12 @@
-"""Static Stage 3 plots and approved integration handoff."""
+"""Static Stage 3 plots and the reviewed integration handoff.
+
+Packaging writes final_handoff/ with HANDOFF.json through scripts/visual_gate.py (no standalone review.json).
+Integration_Report.pdf and integration_schematic.html are both inspected reports: each is rendered to pages and
+bound into HANDOFF.json["package"]["reports"]. Release starts BLOCKED_PENDING_VISUAL_REVIEW. Report wording
+states the Gate B result only, so sign-off never rewrites it."""
 from html import escape
 import json
+from pathlib import Path
 import shutil
 
 import matplotlib
@@ -9,7 +15,69 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+import visual_gate
+
 INK, TEAL, ACCENT, SKY = "#122F46", "#006E67", "#A63D25", "#E6F3F4"
+PLOT_SCRIPT = "04_results/scripts/integration_report.py"
+MODEL_SOURCES = {"A": ["04_results/meta_results.csv", "02_harmonization/model_inputs/effects.csv"],
+                 "C": ["04_results/shared_effects.csv"]}
+
+
+MATCHED_DONORS = ("B1", "B2")
+
+
+def parent_unit_sets(upstream_runs, resolve):
+    """{assay_id: (distinct biological unit ids, source)} for each parent, through validate_integration.unit_ids
+    (the same verified mechanism the integration gate uses). Works for unpaired bulk GEO parents, whose design gate
+    has biological_n_donors null and no biological_units field."""
+    import validate_integration as vi
+    out = {}
+    for entry in upstream_runs:
+        ids, column = vi.unit_ids(resolve(entry), entry)
+        if not ids or not column:
+            raise ValueError(f"{entry.get('assay_id')}: parent 01_download/samples.csv has no unit column")
+        out[entry["assay_id"]] = (set(ids), f"{entry['run_dir']}/01_download/samples.csv: distinct {column}")
+    return out
+
+
+def donor_count(regime, attrition, parent_units):
+    """Independent donors behind the Stage 3 figures, never assuming parents are disjoint without checking.
+    B1/B2 (matched donors): the common donors in model_attrition.json. A (independent studies): the sum of each
+    parent's distinct units. B3, B3_unpaired and C: the size of the union of the parents' unit sets, with the
+    overlap recorded, so shared donors are counted once."""
+    if regime in MATCHED_DONORS:
+        if attrition.get("common_unit") != "donors":
+            raise ValueError(f"Regime {regime} needs common donors in model_attrition.json")
+        return int(attrition["common"]), "04_results/model_attrition.json: common donors across parents"
+    if not parent_units or set(parent_units) != set(attrition["views"]):
+        raise ValueError("Distinct unit sets are required for every parent view")
+    sizes = ", ".join(f"{k}={len(ids)} ({src})" for k, (ids, src) in sorted(parent_units.items()))
+    if regime == "A":
+        return sum(len(ids) for ids, _ in parent_units.values()), f"independent studies, summed: {sizes}"
+    seen, shared = set(), set()
+    for ids, _ in parent_units.values():
+        shared |= seen & ids
+        seen |= ids
+    return len(seen), f"union of parent unit sets ({len(shared)} shared across parents, counted once): {sizes}"
+
+
+def figure_specs(regime):
+    model = {"A": ("feature, per-study log2 fold change with 95% intervals and the random-effects pooled estimate",
+                   "95% confidence intervals (1.96 x SE per study; pooled interval from metafor)."),
+             "C": ("feature, side-by-side per-study effects (no pooling, no cross-layer donor correlation)",
+                   "None drawn. Point effects from each parent's verified table.")}.get(
+        regime, ("view, fraction of variance explained per latent factor across matched donors",
+                 "None drawn. Point R2 values from the fitted model."))
+    return {
+        "variance": {"sources": ["04_results/integration_audit.json"], "plot_script": PLOT_SCRIPT,
+                     "biological_unit": "view (total variance on its input scale)",
+                     "uncertainty": "None drawn. Point totals."},
+        "leverage": {"sources": ["04_results/integration_audit.json"], "plot_script": PLOT_SCRIPT,
+                     "biological_unit": "donor (RMS distance of median-centered profiles within each view)",
+                     "uncertainty": "None drawn. Point distances; the vertical tick marks the review cutoff."},
+        "model": {"sources": MODEL_SOURCES.get(regime, ["04_results/variance_explained.csv"]),
+                  "plot_script": PLOT_SCRIPT, "biological_unit": model[0], "uncertainty": model[1]},
+    }
 
 
 def finish(fig, path):
@@ -19,7 +87,7 @@ def finish(fig, path):
         ax.tick_params(colors=INK, labelsize=10)
         ax.set_axisbelow(True)
         ax.grid(axis="x", alpha=.16)
-    fig.savefig(path, dpi=155)
+    fig.savefig(path, dpi=300)
     plt.close(fig)
 
 
@@ -174,7 +242,7 @@ def schematic(lock, attrition):
 <title>Integration flow</title><style>body{{margin:6vw auto;padding:0 4vw;max-width:870px;background:#fff;color:#122f46;
 font:18px/1.5 system-ui}}h1{{line-height:1.15}}text{{fill:#122f46;font-size:18px}}.name,b{{fill:#006e67;color:#006e67;
 font-weight:700}}svg{{width:100%}}footer{{border-top:3px solid #006e67;padding:1em 0}}</style>
-<body><b>{"SYNTHETIC / TEST_PASS" if lock["fixture"] else "GATE B / APPROVED"}</b>
+<body><b>{"SYNTHETIC / TEST_PASS" if lock["fixture"] else "GATE B / PASS"}</b>
 <h1>How the analysis set was formed</h1><p>Each row traces one approved parent. Boxes show steps at equal size.</p>
 <svg viewBox="0 0 820 {115*len(cards)+34}" role="img" aria-labelledby="label">
 <title id="label">Input features, exclusions and retained features per study</title>
@@ -184,7 +252,8 @@ font-weight:700}}svg{{width:100%}}footer{{border-top:3px solid #006e67;padding:1
 Regime {escape(attrition['regime'])}.</footer></body></html>'''
 
 
-def package(run, dest, lock, record, reviewed):
+def report(run, dest, lock, record):
+    """Draw integration_schematic.html and Integration_Report.pdf into dest (reportlab is imported here only)."""
     from reportlab.lib.colors import HexColor
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
@@ -209,7 +278,8 @@ def package(run, dest, lock, record, reviewed):
         canvas.rect(40,794,514,3,stroke=0,fill=1)
         canvas.setFont("Helvetica-Bold",9)
         canvas.drawString(40,807,"STAGE 3     /     REGIME "+doc["regime"])
-        canvas.drawRightString(554,807,"SYNTHETIC   /   TEST_PASS ONLY" if lock["fixture"] else "GATE B   /   PASS")
+        canvas.drawRightString(554,807,"SYNTHETIC   /   TEST_PASS ONLY" if lock["fixture"]
+                               else f"GATE B   /   {record['gate_status']}")
         canvas.setFillColor(HexColor(INK))
         canvas.drawString(40,29,doc["integration_id"][:55])
         canvas.drawRightString(554,29,f"INTEGRATION     /     {pdf.page:02d}")
@@ -255,10 +325,32 @@ def package(run, dest, lock, record, reviewed):
     pdf = SimpleDocTemplate(str(dest/"Integration_Report.pdf"),pagesize=A4,leftMargin=36,rightMargin=36,
                             topMargin=62,bottomMargin=48)
     pdf.build(story,onFirstPage=frame,onLaterPages=frame)
+
+
+def package(run, dest, lock, record, reviewed, parent_units=None):
+    """Draw both reports, copy the reviewed tables and figures, and seal final_handoff/ through visual_gate.
+    parent_units: {assay_id: (distinct unit ids, source)} from parent_unit_sets()."""
+    out = run/"04_results"
+    report(run, dest, lock, record)
+    (dest/"figures").mkdir(exist_ok=True)
     for path in out.iterdir():
         if (path.is_file() and "run/04_results/"+path.name in reviewed
                 and path.suffix in (".csv",".json",".png",".log",".txt")):
-            shutil.copyfile(path,dest/path.name)
+            shutil.copyfile(path, dest/("figures" if path.suffix == ".png" else "")/path.name)
     shutil.copyfile(run/"05_review/stage3_proposal.md",dest/"stage3_proposal.md")
-    (dest/"review.json").write_text(json.dumps({k: record[k] for k in ("gate_status","round","bundle_sha256")},
-                                               indent=2)+"\n")
+    doc = lock["manifest"]
+    attrition = json.loads((out/"model_attrition.json").read_text())
+    donors, source = donor_count(doc["regime"], attrition, parent_units)
+    figures = visual_gate.figures_from_specs(run, dest, figure_specs(doc["regime"]), n_independent_donors=donors,
+                                             donor_count_source=source, synthetic=lock["fixture"])
+    fields = {"schema_version": "1.0", "study_id": doc["integration_id"], "run_id": Path(run).name,
+              "regime": doc["regime"], "gate_a": "PER_PARENT", "gate_b": record["gate_status"],
+              "approved_scientific_claims": [], "scientific_question": doc["question"],
+              "qc_report": "Integration_Report.pdf", "schematic": "integration_schematic.html",
+              "upstream_runs": [{k: e.get(k) for k in ("assay_id", "modality", "run_dir", "stage2_bundle_sha256")}
+                                for e in doc["upstream_runs"]]}
+    return visual_gate.seal_handoff(
+        run, dest, gate=record, figures=figures, handoff_fields=fields,
+        reports=[{"report_id": "integration_report", "file": "Integration_Report.pdf", "media_type": "pdf"},
+                 {"report_id": "integration_schematic", "file": "integration_schematic.html", "media_type": "html"}],
+        required_instructions=("CLAUDE.md", "agents/handoff-compiler.md", "agents/integration-specialist.md"))

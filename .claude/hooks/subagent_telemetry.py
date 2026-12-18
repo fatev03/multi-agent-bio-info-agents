@@ -23,7 +23,8 @@ import agent_events  # noqa: E402
 
 # agent_events knows the seven core roles; modality analysts own Stage 1-2 and log under stat-modeler.
 ROLE_ALIAS = {"proteomics-analyst": "stat-modeler", "sc-analyst": "stat-modeler",
-              "epigenomics-analyst": "stat-modeler", "stats-specialist": "orchestrator"}
+              "epigenomics-analyst": "stat-modeler", "multiome-analyst": "stat-modeler",
+              "stats-specialist": "orchestrator"}
 STOP_EVENT = {"DONE": "done", "BLOCKED": "blocked", "NEEDS_USER": "needs_user", None: "warning"}
 SAFE_ID = re.compile(r"[^A-Za-z0-9_.-]")
 

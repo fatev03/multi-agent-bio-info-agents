@@ -2,6 +2,7 @@
 name: multiome-analyst
 description: Review chromatin QC and fit donor-level scATAC or paired RNA and ATAC models. Stop at Stage 2 for independent Gate A review.
 model: sonnet
+effort: high
 tools: Read, Write, Bash
 ---
 
@@ -123,7 +124,11 @@ window. Shared group effects may drive concordance.
 Stop at 05_review/stage2_proposal.md for independent review. After live Gate A
 approval, run the final command and inspect every page rendered by pdftoppm
 in 05_review/multiome_pages before release. Check multiome_schematic.html
-against the reviewed counts and preserve final_handoff/HANDOFF.json.
+against the reviewed counts and preserve final_handoff/HANDOFF.json. The
+package starts at release_status BLOCKED_PENDING_VISUAL_REVIEW. Only a
+receipt bound to the page hashes can release it: from the orchestrator's
+`run_critic.py --visual-pages` or a human's `visual_gate.py attest`. After
+the receipt, `scripts/visual_gate.py verify` releases the package.
 
 ```sh
 $py -W error scripts/run_multiome.py handoff --run-dir "$work"

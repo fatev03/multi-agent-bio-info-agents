@@ -585,7 +585,8 @@ def model(run, fixture):
     regime = doc["regime"]
     scripts = out/"scripts"
     scripts.mkdir(exist_ok=True)
-    for name in ("run_integration.py", "integration_report.py", "validate_integration.py", "stats_diagnostics.py"):
+    for name in ("run_integration.py", "integration_report.py", "validate_integration.py", "stats_diagnostics.py",
+                 "run_critic.py", "visual_gate.py", "gate_verify.py"):
         shutil.copyfile(ROOT/"scripts"/name, scripts/name)
     shutil.copyfile(folder/"03_integration.R", scripts/"03_integration.R")
     if regime != "C":
@@ -632,9 +633,10 @@ def handoff(run, fixture):
         dest.mkdir()
         manifest = read(run/V/f"evidence_manifest_stage3_r{record['round']}.json")
         reviewed = {f["path"] for f in manifest["files"]}
-        package(run, dest, lock, record, reviewed)
-        shutil.copyfile(dest/"integration_schematic.html", run/V/"integration_schematic.html")
-        dest.rename(run/"final_handoff")
+        from integration_report import parent_unit_sets
+        units = parent_unit_sets(lock["manifest"]["upstream_runs"], parent)
+        package(run, dest, lock, record, reviewed, units)        # seals final_handoff/ (visual_gate.seal_handoff)
+        shutil.copyfile(run/"final_handoff/integration_schematic.html", run/V/"integration_schematic.html")
 
 
 def scout(summary, candidates):

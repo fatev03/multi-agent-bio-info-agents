@@ -123,7 +123,8 @@ def approve(run):
 
 def sources():
     return [ROOT / "scripts" / name for name in ("run_multiome.py", "multiome_report.py", "run_sc.py",
-            "validate_design.py", "stage_preflight.py", "run_critic.py", "agent_events.py")] + [
+            "validate_design.py", "stage_preflight.py", "run_critic.py", "visual_gate.py", "gate_verify.py",
+            "agent_events.py")] + [
             STUDY / name for name in ("chromatin.py", "multiome_models.py", "model.R")] + [
             ROOT / "studies/single_cell/sc_qc.py"]
 

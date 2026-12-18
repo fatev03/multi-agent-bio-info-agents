@@ -675,7 +675,7 @@ def model(run):
     scripts = out / "scripts"
     scripts.mkdir(exist_ok=True)
     for name in ("run_proteomics.py", "proteomics_report.py", "stats_diagnostics.py", "validate_design.py", "stage_preflight.py",
-                 "run_critic.py", "agent_events.py"):
+                 "run_critic.py", "visual_gate.py", "gate_verify.py", "agent_events.py"):
         shutil.copy2(ROOT / "scripts" / name, scripts)
     (scripts / "02_proteomics_limma.R").write_text(R_SCRIPT)
     warnings = execute_r(run, "model")

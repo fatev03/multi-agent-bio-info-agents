@@ -501,7 +501,7 @@ def model(run):
     scripts.mkdir(parents=True, exist_ok=True)
     rev.mkdir(exist_ok=True)
     for name in ("run_epigenomics.py", "epigenomics_report.py", "validate_design.py",
-                 "stage_preflight.py", "stats_diagnostics.py"):
+                 "stage_preflight.py", "stats_diagnostics.py", "run_critic.py", "visual_gate.py", "gate_verify.py"):
         shutil.copyfile(ROOT / "scripts" / name, scripts / name)
     script = scripts / "model.R"
     script.write_text(ENGINE + DRIVER)
@@ -562,8 +562,7 @@ def handoff(run, fixture=False):
     with tempfile.TemporaryDirectory(dir=run) as temp:
         folder = Path(temp) / "handoff"
         folder.mkdir()
-        package(run, folder, cfg, record)
-        folder.rename(run / "final_handoff")
+        package(run, folder, cfg, record)          # seals final_handoff/ (visual_gate.seal_handoff)
 
 
 def phase(args):

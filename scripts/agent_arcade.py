@@ -51,6 +51,19 @@ NODES = [
 ROLE_OF = {k: role for k, _, role, *_ in NODES}
 
 
+def handoff_state(handoff: dict) -> str:
+    """Room status for a written HANDOFF.json. Complete only once scripts/visual_gate.py has released it
+    (release_status APPROVED); a legacy handoff without release_status keeps its completed status. Fixtures
+    are "test"; a package awaiting visual sign-off is still "active"; every other BLOCKED_* is "blocked"."""
+    release, status = handoff.get("release_status"), str(handoff.get("status") or "")
+    if handoff.get("fixture") is True or "FIXTURE_ONLY" in (release, status):
+        return "test"
+    if release is None:
+        return "blocked" if status.startswith("BLOCKED") or not status else "done"
+    if release == "APPROVED":
+        return "done"
+    return "active" if release == "BLOCKED_PENDING_VISUAL_REVIEW" else "blocked"
+
 def jload(path: Path):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -237,8 +250,8 @@ def run_state(run: Path, roster: dict) -> dict:
             if handoff_blocked:
                 status = "blocked"
             elif handoff:
-                status = "test" if handoff.get("status") == "FIXTURE_ONLY" else "done"
-                facts.append(f"Status {handoff.get('status')}")
+                status = handoff_state(handoff)
+                facts.append(f"Status {handoff.get('release_status') or handoff.get('status')}")
                 facts.append(f"Approved claims: {len(handoff.get('approved_scientific_claims') or [])}")
             elif present:
                 status = "active"
@@ -291,7 +304,8 @@ def run_state(run: Path, roster: dict) -> dict:
         "date": run.name[:10],
         "question": feas.get("question") or handoff.get("scientific_question") or "",
         "fixture": fixture,
-        "handoff_status": handoff.get("status"),
+        "handoff_status": handoff.get("release_status") or handoff.get("status"),
+        "released": bool(handoff) and handoff_state(handoff) == "done",
         "cleared": cleared, "playable": playable,
         "weak_total": sum(len(n["weak"]["errors"]) for n in nodes),
         "stats": {
@@ -608,7 +622,7 @@ function renderSlots(){
   STATE.runs.forEach(r=>{
     const pct = r.playable ? Math.round(100*r.cleared/r.playable) : 0;
     const tag = r.fixture ? el("span",{class:"tag",style:"color:var(--mock)",text:"Mock"})
-      : (r.handoff_status ? el("span",{class:"tag",style:"color:var(--pass)",text:"Live"}) : null);
+      : (r.released ? el("span",{class:"tag",style:"color:var(--pass)",text:"Live"}) : null);
     const b = el("button",{class:"slot","aria-pressed":String(r.id===currentRun().id)},
       el("span",{class:"pixel",text:r.study}),
       el("div",{text:r.label.replace(/_/g," ")}),

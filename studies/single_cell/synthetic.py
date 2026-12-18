@@ -151,7 +151,8 @@ def exercise(root):
                 package = run / "final_handoff"
                 index = load(package / "HANDOFF.json")
                 require(index["status"] == "FIXTURE_ONLY" and index["gate_a"] == "TEST_PASS"
-                        and all(sha256(package / p) == s for p, s in index["artifact_sha256"].items())
+                        and index["release_status"] == "BLOCKED_PENDING_VISUAL_REVIEW"
+                        and all(sha256(package / p) == s for p, s in index["package"]["artifact_sha256"].items())
                         and (package / "QC_Report.pdf").read_bytes().startswith(b"%PDF-"), "Bad fixture handoff")
     print("PASS: scrna + citeseq, dsb and CLR, replicated donor effects, reproducible QC, DE and WNN. "
           "Stage1, stage2 and gate_a passed without warnings. Fixture handoffs only.")

@@ -146,7 +146,7 @@ def unit_ids(run: Path, entry: dict) -> tuple[set[str], str | None]:
 
 def verify_upstream(manifest: dict, project_root: Path, fixture: bool) -> tuple[list[str], list[dict]]:
     """Re-verify every declared parent. Shared by this validator, stage_preflight.py and run_critic.py."""
-    from run_critic import latest_round, verify_gate
+    from gate_verify import latest_round, verify_gate
 
     errors, records = [], []
     for entry in manifest.get("upstream_runs") or []:

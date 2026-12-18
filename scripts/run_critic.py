@@ -34,16 +34,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-MAX_ROUNDS = 2
+import visual_gate  # noqa: E402  (stdlib only; owns the vision-adapter list and the release receipts)
+from gate_verify import (  # noqa: E402,F401  (shared with visual_gate.py; re-exported for existing callers)
+    AIRWAY_AUDIT_INPUTS, HARMONIZATION_REL, MAX_ROUNDS, POLICY_FILES, UPSTREAM_FILES, check_upstream, latest_round,
+    load_tier_a_blockers, policy_snapshot_dir, sha256_file, upstream_dir, upstream_evidence, upstream_runs,
+    verify_gate)
+
 EVIDENCE_SUBDIRS = ("01_download", "02_qc_and_prep", "03_confounders", "04_results")
 ALLOWED_EXTENSIONS = {".md", ".json", ".csv", ".tsv", ".py", ".r", ".sh", ".yml", ".yaml", ".txt"}
 SCRIPT_EXTENSIONS = {".py", ".r", ".sh"}
 MAX_FILE_BYTES = 2_000_000
 MAX_AGY_CONTEXT_BYTES = 120_000
-AIRWAY_AUDIT_INPUTS = {
-    "source", "metadata", "manifest", "estimates", "tpm", "lengths", "unfiltered",
-    "counts", "thresholds", "results", "claims", "fdr_audit", "summary",
-}
 BULK_COUNT_FULL_EVIDENCE = {
     "run/01_download/source_gse.rda", "run/01_download/salmon_gene_estimates.csv",
     "run/01_download/salmon_gene_tpm.csv", "run/01_download/length_scaled_counts.csv",
@@ -51,192 +52,6 @@ BULK_COUNT_FULL_EVIDENCE = {
     "run/04_results/edger_results.csv", "run/04_results/method_comparison.csv",
     *(f"run/01_download/geo_count_source.{ext}" for ext in ("csv", "csv.gz", "tsv", "tsv.gz", "tar")),
 }
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def load_tier_a_blockers(run_dir: Path, stage: str, report_paths: list[str]) -> list[dict]:
-    run_dir = run_dir.resolve()
-    required = (
-        {"01_download/design_gate.json": "design", "02_qc_and_prep/threshold_gate.json": "thresholds"}
-        if stage == "stage2" else {"04_results/integration_gate.json": "integration"}
-    )
-    if stage == "stage2" and (run_dir / "04_results/airway_audit.json").exists():
-        required["04_results/airway_audit.json"] = "airway_audit"
-    if stage == "stage2" and (run_dir / "01_download/study_config.json").exists():
-        required["04_results/geo_audit.json"] = "geo_audit"
-    reports = {run_dir / path: kind for path, kind in required.items()}
-    for path in report_paths:
-        reports.setdefault(Path(path).resolve(), None)
-    blockers = []
-    for path, kind in reports.items():
-        try:
-            path.resolve().relative_to(run_dir)
-            report = json.loads(path.read_text())
-            if (not isinstance(report, dict) or report.get("tier") != "A" or
-                    report.get("verified") is not True or report.get("status") != "PASS" or
-                    report.get("errors") != [] or (kind and report.get("kind") != kind)):
-                raise ValueError("Missing or non-passing deterministic report")
-            inputs = report["inputs"]
-            required_inputs = {"design": {"counts", "metadata"}, "thresholds": {"thresholds"},
-                               "integration": {"harmonization"}, "airway_audit": AIRWAY_AUDIT_INPUTS,
-                               "geo_audit": {"source", "configuration", "manifest", "source_headers",
-                                             "qc_decision", "qc_empirical", "feature_qc", "metadata", "selected",
-                                             "counts", "thresholds", "results", "claims", "fdr_audit", "summary"}}
-            expected = required_inputs.get(kind or report.get("kind"))
-            if kind == "geo_audit":
-                config = json.loads((run_dir / "01_download/study_config.json").read_text())
-                if config.get("deep_qc"):
-                    expected = expected | {"deep_qc_summary.json", "sample_qc_scorecard.csv",
-                                           "sample_pearson.csv", "sample_spearman.csv", "umap_scores.csv",
-                                           "edger_results", "edger_environment", "sensitivity",
-                                           "method_comparison", "normalization_factors", "sample_influence"}
-            if not expected or not isinstance(inputs, dict) or not expected.issubset(inputs):
-                raise ValueError("Deterministic report does not bind all required inputs")
-            if report.get("kind") == "design" and report.get("contrast_estimable") is not True:
-                raise ValueError("Requested contrast was not shown estimable")
-            for item in inputs.values():
-                source = (path.parent / item["path"]).resolve()
-                source.relative_to(run_dir)
-                if sha256_file(source) != item["sha256"]:
-                    raise ValueError(f"Stale deterministic report for {source.name}")
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            blockers.append({"tier": "A", "verified": True, "source": str(path),
-                             "issue": f"Required deterministic check failed: {error}"})
-    return blockers
-
-
-POLICY_FILES = {"CLAUDE.md": "CLAUDE.md", "learnings.md": ".claude/learnings.md"}  # bundle name -> repo path
-
-
-def policy_snapshot_dir(run_dir: Path, stage: str, round_num: int) -> Path:
-    """Frozen copy of the policy files a review round was judged against."""
-    return run_dir / "05_review" / "policy_snapshot" / f"{stage}_r{round_num}"
-
-
-def latest_round(review_dir: Path, stage: str) -> int:
-    for round_num in range(MAX_ROUNDS, 0, -1):
-        if (review_dir / f"critic_gate_{stage}_r{round_num}.json").is_file():
-            return round_num
-    raise FileNotFoundError(f"No gate record for {stage}")
-
-
-HARMONIZATION_REL = "04_results/harmonization_manifest.json"
-UPSTREAM_FILES = ("01_download/samples.csv", "01_download/design_gate.json", "04_results/analysis_summary.json",
-                  "04_results/claims_table.csv")
-
-
-def upstream_runs(run_dir: Path) -> list[dict]:
-    """Parents declared by a multi-parent integration run (empty for an in-place Stage 3)."""
-    path = run_dir / HARMONIZATION_REL
-    if not path.is_file():
-        return []
-    try:
-        runs = json.loads(path.read_text(encoding="utf-8")).get("upstream_runs")
-    except (json.JSONDecodeError, AttributeError):
-        return []
-    return runs if isinstance(runs, list) else []
-
-
-def upstream_dir(entry: dict, project_root: Path) -> Path:
-    path = Path(str(entry.get("run_dir", "")))
-    return (path if path.is_absolute() else project_root / path).resolve()
-
-
-def upstream_evidence(entry: dict, project_root: Path) -> list[tuple[Path, str]]:
-    """(source, bundle path) pairs that Gate B reviewers see for one parent run."""
-    parent = upstream_dir(entry, project_root)
-    aid = entry.get("assay_id", "unknown")
-    rels = [str(entry.get("primary_table", "")), str(entry.get("stage2_gate_file", "")), *UPSTREAM_FILES]
-    gate_file = str(entry.get("stage2_gate_file", ""))
-    if gate_file.startswith("05_review/critic_gate_"):
-        rels.append(gate_file.replace("critic_gate_", "evidence_manifest_"))
-    return [(parent / rel, f"upstream/{aid}/{rel}") for rel in dict.fromkeys(rels) if rel]
-
-
-def check_upstream(run_dir: Path, project_root: Path, fixture: bool) -> list[str]:
-    from validate_integration import verify_upstream
-
-    manifest = json.loads((run_dir / HARMONIZATION_REL).read_text(encoding="utf-8"))
-    return verify_upstream(manifest, project_root, fixture)[0]
-
-
-def verify_gate(run_dir: Path, stage: str, *, fixture=False, project_root=None,
-                strict_current_policy=False, policy_warnings: list | None = None) -> dict:
-    """Verify the latest gate and its exact reviewed files before publishing.
-
-    Policy files (CLAUDE.md, learnings.md) are checked against the frozen copy in
-    05_review/policy_snapshot/<stage>_r<N>/, so later edits to the repository policy do not
-    invalidate a historical approval. A drift from the live repository copy is reported in
-    policy_warnings, or raised when strict_current_policy is set.
-    """
-    run_dir = run_dir.resolve()
-    review_dir = run_dir / "05_review"
-    round_num = latest_round(review_dir, stage)
-    path = review_dir / f"critic_gate_{stage}_r{round_num}.json"
-    gate = json.loads(path.read_text())
-    target = "TEST_PASS" if fixture else "PASS"
-    if (gate.get("gate_status") != target or gate.get("stage") != stage or
-            gate.get("round") != round_num or gate.get("fixture") is not fixture):
-        raise ValueError(f"No valid {target} record for {stage}")
-    reviewers = gate.get("reviewers", {})
-    if set(reviewers) != {"gemini", "codex"} or any(
-        item.get("effective_status") != "PASS" or (item.get("adapter") == "mock") != fixture
-        for item in reviewers.values()
-    ):
-        raise ValueError("Required reviewers did not pass")
-    manifest = json.loads((review_dir / f"evidence_manifest_{stage}_r{round_num}.json").read_text())
-    files = manifest["files"]
-    canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
-    if hashlib.sha256(canonical).hexdigest() != gate["bundle_sha256"]:
-        raise ValueError("Approved evidence manifest changed")
-    snapshot = policy_snapshot_dir(run_dir, stage, round_num)
-    drift = []
-    for item in files:
-        name = item["path"]
-        if name.startswith("run/"):
-            source = run_dir / name.removeprefix("run/")
-        elif name.startswith("proposal/"):
-            source = review_dir / name.removeprefix("proposal/")
-        elif name.startswith("upstream/"):
-            aid, _, rel = name.removeprefix("upstream/").partition("/")
-            parents = {e.get("assay_id"): e for e in upstream_runs(run_dir)}
-            if aid not in parents:
-                raise ValueError(f"Reviewed upstream run {aid} is no longer declared")
-            source = upstream_dir(parents[aid], project_root or ROOT) / rel
-        elif name in POLICY_FILES and (snapshot / name).is_file():
-            source = snapshot / name
-            live = project_root / POLICY_FILES[name] if project_root is not None else None
-            if live is not None and (not live.is_file() or sha256_file(live) != item["sha256"]):
-                drift.append(POLICY_FILES[name])
-        elif project_root is not None:
-            # Legacy approvals made before policy snapshots: compare against the live repository.
-            source = project_root / POLICY_FILES.get(name, name)
-        else:
-            continue
-        if not source.is_file() or sha256_file(source) != item["sha256"]:
-            raise ValueError(f"Reviewed evidence changed: {name}")
-    if drift:
-        message = (f"Repository policy changed since {stage} round {round_num} was approved: {', '.join(drift)}. "
-                   f"The approval was verified against {snapshot.relative_to(run_dir).as_posix()}/.")
-        if strict_current_policy:
-            raise ValueError(message + " Rerun the review under the current policy (--strict-current-policy).")
-        if policy_warnings is not None:
-            policy_warnings.append(message)
-    blockers = load_tier_a_blockers(run_dir, stage, [])
-    if blockers:
-        raise ValueError(f"Deterministic evidence no longer passes: {blockers}")
-    if stage == "stage3" and upstream_runs(run_dir):
-        errors = check_upstream(run_dir, project_root or ROOT, fixture)
-        if errors:
-            raise ValueError(f"Upstream Stage 2 approvals no longer verify: {errors}")
-    return gate
 
 
 def backfill_policy_snapshot(run_dir: Path, stage: str, project_root: Path,
@@ -265,7 +80,7 @@ def backfill_policy_snapshot(run_dir: Path, stage: str, project_root: Path,
             if match is None:
                 unmatched.append((round_num, name))
                 continue
-            snapshot.mkdir(parents=True, exist_ok=True)
+            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(match, snapshot / name)
             written.append(f"{(snapshot / name).relative_to(run_dir).as_posix()} <- {match}")
     for round_num, name in unmatched:
@@ -289,7 +104,7 @@ VISUAL_CATEGORIES = (
 )
 VISUAL_POLICY = {"max_images": 6, "max_image_bytes": 3_000_000, "max_total_bytes": 8_000_000}
 # Adapters that receive the image files. agy (inline excerpts) and mock are text-only: they get metadata.
-VISION_ADAPTERS = {"codex", "gemini-api", "gemini-cli"}
+VISION_ADAPTERS = visual_gate.VISION_ADAPTERS
 
 
 def plot_category(path: str) -> tuple[str, int]:
@@ -426,6 +241,7 @@ def build_frozen_bundle(
             continue
         live = project_root / repo_rel
         if live.is_file():
+            (policy_dir / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(live, policy_dir / name)
             include_file(policy_dir / name, name)
 
@@ -574,10 +390,11 @@ def call_subprocess_adapter(cmd: list[str], cwd: Path, out_file: Path | None = N
 AGY_FILE_CAP = 26_000
 # Files whose absence would blind the reviewer: exempt from the per-file cap (still bounded by the total).
 AGY_CAP_EXEMPT = {"run_geo.py", "run_proteomics.py", "run_sc.py", "stats_diagnostics.py", "run_epigenomics.py",
-                  "run_integration.py", "metadata_miner.py"}
+                  "run_multiome.py", "run_integration.py", "metadata_miner.py"}
 # The analysis runner and the Tier A validators are inlined before any other script.
 AGY_PRIORITY_SCRIPTS = {"run_geo.py", "run_proteomics.py", "proteomics_report.py", "run_sc.py", "sc_report.py",
-                        "run_epigenomics.py", "epigenomics_report.py", "stats_diagnostics.py",
+                        "run_epigenomics.py", "epigenomics_report.py", "run_multiome.py", "multiome_report.py",
+                        "stats_diagnostics.py",
                         "validate_design.py", "airway_audit.py", "validate_integration.py"}
 # The locked estimand, the structured source facts and the dated phase-1 QC review define what the analysis
 # may claim; reviewers must see them before results.
@@ -876,6 +693,7 @@ def run_single_reviewer(
         "effort": effort,
         "visual_mode": mode,
         "images_attached": [p.relative_to(snapshot_dir).as_posix() for p in images] if mode == "images" else [],
+        "images_sha256": {p.relative_to(snapshot_dir).as_posix(): sha256_file(p) for p in images},
         "returncode": rc,
         "raw_text": raw_text,
         "stderr": stderr[:800],
@@ -927,6 +745,111 @@ def run_single_reviewer(
         result["effective_status"] = "PASS"
 
     return result
+
+
+def gate_visual_receipt(name: str, res: dict, parsed, source_review: str | None = None,
+                        source_review_sha256: str | None = None) -> dict:
+    """What this reviewer actually saw of the gate's plots, bound to the frozen image hashes and its transcript.
+
+    A text-only adapter (agy, mock) is recorded with can_satisfy_visual_inspection false and verdict
+    NOT_APPLICABLE_TEXT_ONLY, whatever it reported. A malformed verdict (list, dict, ...) is INVALID."""
+    reported = parsed.get("verdict") if isinstance(parsed, dict) else None
+    if not isinstance(reported, str):
+        verdict = "INVALID"
+    elif reported == "PASS" and res.get("effective_status") == "PASS":
+        verdict = "PASS"
+    elif reported in {"BLOCK", "REVISE"}:
+        verdict = "FAIL"
+    else:
+        verdict = "INVALID"
+    images = res.get("images_sha256") or {}
+    item = visual_gate.inspection(name, res.get("adapter", "unknown"), res.get("visual_mode", "none"), images,
+                                  verdict, scope="gate_review_plots", source_review=source_review,
+                                  source_review_sha256=source_review_sha256)
+    item["offered_images_sha256"] = dict(sorted(images.items()))
+    if not isinstance(reported, str):
+        item["reported_verdict"] = repr(reported)[:80]
+    return item
+
+
+# The visual-review schema and parser live in visual_gate.py so verify re-parses every transcript the same way.
+visual_review_schema = visual_gate.visual_review_schema
+parse_visual_review = visual_gate.parse_visual_review
+
+
+def visual_review_prompt(pages: dict, open_fails: list[dict]) -> str:
+    listing = "\n".join(f"- pages/{key} (sha256 {digest})" for key, digest in pages.items())
+    prompt = (
+        "You are inspecting the rendered pages of a scientific report before release. The science was reviewed "
+        "separately; judge only what a reader sees. You were given these page images:\n" + listing + "\n\n"
+        "On every page check for clipped, overlapping or unreadable text; empty, missing or cut-off panels; axis "
+        "labels or legends that are absent or illegible; plots that hide outliers or drop uncertainty intervals; "
+        "missing independent donor n or source-table attribution; and rendering artifacts. Report each page by "
+        "its key exactly as listed without the pages/ prefix (for example report/page-1.png) with PASS or FAIL "
+        "and the issues you saw. The overall verdict is FAIL if any page fails.\n"
+    )
+    if open_fails:
+        prompt += "\nEarlier inspectors reported these failures on these exact pages. For each, set resolved to " \
+                  "true only if you checked the pages and the problem is absent; the verdict may be PASS only if " \
+                  "every one is resolved:\n" + "\n".join(
+                      f"- {f['inspection_id']} ({f['inspector']}): {'; '.join(f['findings']) or 'no detail'}"
+                      for f in open_fails) + "\n"
+    else:
+        prompt += "\nThere are no earlier failures: return prior_failures as an empty list.\n"
+    return prompt + "Output ONLY JSON matching the schema."
+
+
+def run_visual_inspection(run_dir: Path, args) -> tuple[int, dict]:
+    """Inspect every rendered page of every packaged report and append to the visual receipt history.
+
+    Pages are frozen and hashed before any adapter sees them. Vision adapters receive the images; text-only
+    adapters are not invoked and are recorded as unable to satisfy inspection. Every adapter call is saved once as
+    an invocation record bound to run_id, package_generation_id, the canonical package digest and the exact page
+    hashes shown (visual_gate.transcript_record), and parsed by visual_gate.parse_visual_review, the parse verify
+    repeats. Everything is read from one visual_gate.locked_snapshot() (the generation guard first, persisting its
+    markers, then package, pages, chain and entries, all in one hold of the exclusive lock); HANDOFF.json is never
+    re-read unlocked. The append happens under the lock and only if the record on disk still equals the snapshot;
+    a mismatch is persisted as DRIFT_DETECTED.json. Exit
+    0 only when the recomputed release_status is APPROVED or FIXTURE_ONLY; 3 when release remains blocked."""
+    run_dir = run_dir.resolve()
+    # One hold of the receipts lock: guard (markers persisted first), package, pages, chain and entries. Nothing
+    # below re-reads HANDOFF.json; add_inspections re-checks this snapshot against disk under the lock.
+    snapshot = visual_gate.locked_snapshot(run_dir)
+    package, prior = snapshot["package"], snapshot["entries"]
+    recorded = visual_gate.recorded_pages(package)
+    open_fails = visual_gate.unresolved_failures(prior, recorded)[1]
+    open_ids = [f["inspection_id"] for f in open_fails]
+    inspections = []
+    with tempfile.TemporaryDirectory(prefix="critic_visual_") as tmp:
+        snapshot = Path(tmp)
+        for report in package["reports"]:
+            src = visual_gate.safe_path(run_dir, report["rendered_pages"]["dir"], under="05_review")
+            (snapshot / "pages" / report["report_id"]).mkdir(parents=True)
+            for name in report["rendered_pages"]["sha256"]:
+                shutil.copyfile(src / name, snapshot / "pages" / report["report_id"] / name)
+        frozen = {f"{r['report_id']}/{n}": sha256_file(snapshot / "pages" / r["report_id"] / n)
+                  for r in package["reports"] for n in r["rendered_pages"]["sha256"]}
+        if frozen != recorded:
+            raise ValueError("Page copies changed while freezing")
+        images = [snapshot / "pages" / key for key in frozen]
+        schema_path = snapshot / "visual_review.schema.json"
+        schema_path.write_text(json.dumps(visual_review_schema(open_ids)))
+        prompt = visual_review_prompt(frozen, open_fails)
+        for name, adapter, model, effort in (("gemini", args.gemini_adapter, args.gemini_model, args.gemini_effort),
+                                             ("codex", args.codex_adapter, args.codex_model, args.codex_effort)):
+            mode = visual_mode(adapter, images)
+            if mode != "images":
+                inspections.append(visual_gate.adapter_inspection(run_dir, name, adapter, mode, {}, "", model=model,
+                                                                  package=package))
+                continue
+            rc, raw, stderr = invoke_adapter(name, adapter, model, effort, prompt, snapshot, schema_path,
+                                             args.reviewer_timeout, images=images)
+            inspections.append(visual_gate.adapter_inspection(run_dir, name, adapter, mode, frozen, raw, open_ids,
+                                                              rc=rc, stderr=stderr, model=model, effort=effort,
+                                                              package=package))
+    visual_gate.add_inspections(run_dir, inspections, expected_package=package)
+    state = visual_gate.apply(run_dir)
+    return (0 if state["release_status"] in visual_gate.RELEASED else 3), state
 
 
 def run_refutation_pass(
@@ -1101,6 +1024,8 @@ def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
             "effort": res["effort"],
             "visual_mode": res["visual_mode"],
             "images_attached": res["images_attached"],
+            "visual_receipt": gate_visual_receipt(name, res, parsed, raw_out.relative_to(run_dir).as_posix(),
+                                                  sha256_file(raw_out)),
             "returncode": res["returncode"],
             "reported_verdict": parsed.get("verdict", "INVALID"),
             "effective_status": res["effective_status"],
@@ -1351,6 +1276,21 @@ def run_self_test(schema_path: Path) -> int:
         assert "run/02_qc_and_prep/umap_scores.csv" not in visible and "inline budget exhausted" in context
         assert "run/03_confounders/notes/free_text.md (" in context and "not on the inline allow-list" in context
 
+        # Wave 3A: the multiome runner is cap-exempt and, with its report, inlined before generic helpers.
+        agy_mo = root / "agy_multiome"
+        for rel, body in {"proposal/stage2_proposal.md": "# proposal\n",
+                          "run/04_results/scripts/run_multiome.py": "# " + "m" * 30_000 + "\n",
+                          "run/04_results/scripts/multiome_report.py": "# report\n",
+                          "run/04_results/scripts/helper.py": "# " + "h" * 30_000 + "\n"}.items():
+            (agy_mo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (agy_mo / rel).write_text(body)
+        files = [{"path": p.relative_to(agy_mo).as_posix(), "sha256": sha256_file(p), "bytes": p.stat().st_size,
+                  "copied": True} for p in sorted(agy_mo.rglob("*")) if p.is_file()]
+        (agy_mo / "evidence_manifest.json").write_text(json.dumps({"files": files}))
+        _, visible = agy_context(agy_mo)
+        assert {"run/04_results/scripts/run_multiome.py", "run/04_results/scripts/multiome_report.py"} <= visible
+        assert "run/04_results/scripts/helper.py" not in visible
+
         # Priority-0 evidence larger than the whole budget: the proposal and the cap-exempt runner (which
         # sorts last by path) are still inlined; the overflow is listed as not inlined.
         agy_full = root / "agy_full"
@@ -1470,6 +1410,86 @@ def run_self_test(schema_path: Path) -> int:
         assert visual_prompt(empty, "images") == ""
         assert visual_mode("agy", images) == "metadata_only" and visual_mode("codex", images) == "images"
         assert visual_mode("codex", []) == "none"
+
+        # Gate records carry a per-adapter visual receipt bound to the saved transcript; text-only reviewers can
+        # never satisfy inspection.
+        for item in record["reviewers"].values():
+            receipt = item["visual_receipt"]
+            assert receipt["can_satisfy_visual_inspection"] is False and receipt["images_sha256"] == {}
+            assert receipt["verdict"] == visual_gate.TEXT_ONLY and receipt["reported_verdict"] == "PASS"
+            assert receipt["source_review"] == item["raw_file"]
+            assert receipt["source_review_sha256"] == sha256_file(run / item["raw_file"])
+        shown = {"adapter": "codex", "visual_mode": "images", "effective_status": "PASS",
+                 "images_sha256": {"run/04_results/plots/volcano_LP.png": hashlib.sha256(png).hexdigest()}}
+        receipt = gate_visual_receipt("codex", shown, {"verdict": "PASS"})
+        assert receipt["can_satisfy_visual_inspection"] and receipt["images_sha256"] == shown["images_sha256"]
+        # Malformed verdicts are a deterministic INVALID record, never a TypeError.
+        for odd in (["PASS"], {"verdict": "PASS"}, None, 7):
+            receipt = gate_visual_receipt("codex", shown, {"verdict": odd})
+            assert receipt["verdict"] == "INVALID" and receipt["resolves"] == [], (odd, receipt)
+        assert gate_visual_receipt("codex", shown, ["not", "a", "dict"])["verdict"] == "INVALID"
+
+        # Each review round freezes the agent instructions in force, alongside CLAUDE.md.
+        frozen_run, _ = make_case("frozen_agents")
+        bundle = build_frozen_bundle(ROOT, frozen_run, "stage2", 1, root / "frozen_agents_snapshot")
+        names = {item["path"] for item in bundle["files"]}
+        agents = {f"agents/{p.name}" for p in (ROOT / ".claude/agents").glob("*.md")}
+        assert agents and agents | {"CLAUDE.md"} <= names, agents - names
+        frozen = frozen_run / "05_review/policy_snapshot/stage2_r1/agents/handoff-compiler.md"
+        assert sha256_file(frozen) == next(i["sha256"] for i in bundle["files"]
+                                           if i["path"] == "agents/handoff-compiler.md")
+
+        # Rendered-page inspection (--visual-pages): append-only receipt bound to the exact page hashes.
+        pkg = root / "runs" / "2026-12-15_PKG"
+        visual_gate.make_demo_package(pkg)
+        pages = visual_gate.recorded_pages(visual_gate.load_package(pkg)[1])
+        text_only = argparse.Namespace(gemini_adapter="agy", gemini_model="m", gemini_effort="high",
+                                       codex_adapter="mock", codex_model="m", codex_effort="high", reviewer_timeout=30)
+        rc_, state = run_visual_inspection(pkg, text_only)
+        assert rc_ == 3 and state["release_status"] == visual_gate.BLOCKED, state
+        saved, errors = visual_gate.receipt_entries(pkg)
+        assert not errors and not any(item["can_satisfy_visual_inspection"] for item in saved)
+        assert all((pkg / item["source_review"]).is_file() for item in saved)
+
+        def reply(verdict="PASS", prior=(), keys=pages):
+            return json.dumps({"verdict": verdict, "prior_failures": list(prior),
+                               "pages": [{"page": k, "verdict": verdict, "issues": [] if verdict == "PASS" else
+                                          ["legend clipped"]} for k in keys]})
+        vision = argparse.Namespace(**{**vars(text_only), "codex_adapter": "codex"})
+        both = argparse.Namespace(**{**vars(vision), "gemini_adapter": "gemini-cli"})
+        for answer, expect in ((reply(keys=[k.replace("page-2", "page-9") for k in pages]), visual_gate.BLOCKED),
+                               ("looks fine", visual_gate.BLOCKED)):
+            with patch(f"{__name__}.invoke_adapter", return_value=(0, answer, "")) as call:
+                rc_, state = run_visual_inspection(pkg, vision)
+            assert call.call_args.kwargs["images"], "vision adapter was not shown the pages"
+            assert rc_ == 3 and state["release_status"] == expect, (answer, state)
+        # Gemini (vision) fails, Codex passes in the same round: the FAIL blocks.
+        with patch(f"{__name__}.invoke_adapter", side_effect=[(0, reply("FAIL"), ""), (0, reply(), "")]):
+            rc_, state = run_visual_inspection(pkg, both)
+        assert rc_ == 3 and state["visual_inspection"] == visual_gate.FAIL, state
+        fail_id = next(e for e in visual_gate.receipt_entries(pkg)[0] if e["verdict"] == "FAIL")["inspection_id"]
+        # Text-only reruns never clear it; a vision PASS that ignores it is INVALID; one that resolves it releases.
+        assert run_visual_inspection(pkg, text_only)[1]["visual_inspection"] == visual_gate.FAIL
+        with patch(f"{__name__}.invoke_adapter", return_value=(0, reply(), "")):
+            rc_, state = run_visual_inspection(pkg, vision)
+        assert rc_ == 3 and state["visual_inspection"] == visual_gate.FAIL, state
+        resolved = reply(prior=[{"inspection_id": fail_id, "resolved": True, "note": "legend fits on recheck"}])
+        with patch(f"{__name__}.invoke_adapter", return_value=(0, resolved, "")):
+            rc_, state = run_visual_inspection(pkg, vision)
+        assert rc_ == 0 and state["release_status"] == visual_gate.APPROVED, state
+        history, errors = visual_gate.receipt_entries(pkg)
+        assert not errors, errors
+        assert [e["seq"] for e in history] == list(range(1, len(history) + 1)) and len(history) == 14
+        page = pkg / "05_review/report_pages/page-1.png"
+        page.write_bytes(page.read_bytes() + b"\x09")
+        assert visual_gate.apply(pkg)["release_status"] == "BLOCKED_RENDER_FAILED"   # bytes after IEND
+        # Every saved adapter transcript is an invocation record bound to the sealed package and page hashes.
+        sealed = visual_gate.package_bindings(visual_gate.load_package(pkg)[1])
+        for entry in history:
+            record = json.loads((pkg / entry["source_review"]).read_text())
+            assert record["schema"] == visual_gate.TRANSCRIPT_SCHEMA and record["package_sha256"] == \
+                sealed["package_sha256"] and record["package_generation_id"] == sealed["package_generation_id"]
+            assert all(sealed["rendered_pages_sha256"][k] == v for k, v in record["reviewed_pages_sha256"].items())
     print("Critic gate regression checks passed.")
     return 0
 
@@ -1494,6 +1514,8 @@ def main() -> int:
     parser.add_argument("--mock-mode", choices=["clean_pass", "pass_with_blocker", "malformed", "bad_hash"], default="clean_pass")
     parser.add_argument("--fixture", action="store_true", help="Allow two mock reviewers, yielding TEST_PASS only.")
     parser.add_argument("--verify-approved", action="store_true", help="Recheck the approval and reviewed file hashes.")
+    parser.add_argument("--visual-pages", action="store_true",
+                        help="Inspect the packaged report's rendered pages and write the visual release receipt.")
     parser.add_argument("--strict-current-policy", action="store_true",
                         help="With --verify-approved: fail if the repository CLAUDE.md/learnings.md changed since approval.")
     parser.add_argument("--backfill-policy-snapshot", action="store_true",
@@ -1518,6 +1540,10 @@ def main() -> int:
             written = backfill_policy_snapshot(Path(args.run_dir), args.stage, Path.cwd(), args.policy_source)
             print("\n".join(written) if written else f"Policy snapshots already present for {args.stage}")
             return 0
+        if args.visual_pages:
+            rc, state = run_visual_inspection(Path(args.run_dir).resolve(), args)
+            print(json.dumps(state, indent=2))
+            return rc
         if args.verify_approved:
             warnings_out: list[str] = []
             record = verify_gate(Path(args.run_dir), args.stage, fixture=args.fixture, project_root=Path.cwd(),

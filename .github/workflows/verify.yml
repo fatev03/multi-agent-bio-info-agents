@@ -22,6 +22,11 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements-airway.txt
 
+      - name: Install poppler (pdftoppm, pdfinfo) for report page rendering
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+
       - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip
@@ -50,6 +55,7 @@ jobs:
             scripts/validate_integration.py \
             scripts/run_critic.py \
             scripts/test_hooks.py \
+            scripts/visual_gate.py \
             scripts/audit_claims.py \
             scripts/db_query.py \
             scripts/metadata_miner.py \
@@ -59,3 +65,10 @@ jobs:
               python -W error "$script" --self-test
             fi
           done
+
+      - name: Run visual release gate regressions (warnings as errors)
+        run: |
+          set -euo pipefail
+          python -W error scripts/visual_gate.py --self-test
+          python -W error scripts/test_visual_gate.py
+          python -W error scripts/test_all_reporters_visual_gate.py

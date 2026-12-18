@@ -1,4 +1,7 @@
-"""Empirical single-cell figures and verified Gate A handoff."""
+"""Empirical single-cell figures and the verified Gate A handoff.
+
+Packaging goes through scripts/visual_gate.py: the handoff starts visual_inspection PENDING and release_status
+BLOCKED_PENDING_VISUAL_REVIEW until a receipt binds a PASS to every rendered page."""
 import json
 from pathlib import Path
 import shutil
@@ -7,6 +10,20 @@ from xml.sax.saxutils import escape
 
 import pandas as pd
 from validate_design import sha256
+import visual_gate
+
+PLOT_SCRIPT = "04_results/scripts/sc_report.py"
+FIGURES = {
+    "rna_qc": {"sources": ["02_qc_and_prep/cell_qc.csv"], "plot_script": PLOT_SCRIPT,
+               "biological_unit": "cell (RNA counts, genes detected and mitochondrial % per cell at intake)",
+               "uncertainty": "None drawn. Per-cell point values; undefined percentages are omitted."},
+    "donor_qc": {"sources": ["02_qc_and_prep/cell_qc.csv"], "plot_script": PLOT_SCRIPT,
+                 "biological_unit": "Panel A: cell (Scrublet score). Panel B: donor (cells at intake).",
+                 "uncertainty": "None drawn. Histogram of scored cells and per-donor counts."},
+    "adt_qc": {"sources": ["02_qc_and_prep/cell_qc.csv"], "plot_script": PLOT_SCRIPT,
+               "biological_unit": "cell (ADT counts and zero-ADT fraction per cell at intake)",
+               "uncertainty": "None drawn. Per-cell point values."},
+}
 
 
 def plots(q, cells):
@@ -75,7 +92,8 @@ def report(out, cfg, gate):
         canvas.setFillColor(colors.HexColor(sea))
         canvas.setFont("Helvetica-Bold", 9)
         canvas.drawString(48, 804, "SINGLE-CELL ANALYSIS   /   " + cfg["modality"].upper())
-        canvas.drawRightString(547, 804, "SYNTHETIC   /   TEST_PASS" if gate["fixture"] else "GATE A   /   PASS")
+        canvas.drawRightString(547, 804, "SYNTHETIC   /   TEST_PASS" if gate["fixture"]
+                               else f"GATE A   /   {gate['gate_status']}")
         canvas.setFont("Helvetica", 9)
         canvas.drawString(48, 29, "Evidence SHA-256   /   " + gate["bundle_sha256"][:24])
         canvas.drawRightString(547, 29, str(doc.page))
@@ -197,12 +215,16 @@ def package(run, cfg, gate):
                   "stage2_gate_file": f"05_review/critic_gate_stage2_r{gate['round']}.json",
                   "stage2_bundle_sha256": gate["bundle_sha256"], "contrast_numerator": cfg["contrast"]["numerator"],
                   "contrast_denominator": cfg["contrast"]["denominator"]}
-        index = {"schema_version": "1.0", "study_id": cfg["accession"], "run_id": run.name,
-                 "fixture": gate["fixture"], "live_review_performed": not gate["fixture"],
-                 "status": "FIXTURE_ONLY" if gate["fixture"] else "LIVE_REVIEWED_ANALYSIS",
-                 "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE", "integration_parent": parent,
-                 "approved_scientific_claims": [], "scientific_question": cfg["question"],
-                 "qc_report": "QC_Report.pdf", "differential_expression": "04_results/differential_expression.csv",
-                 "artifact_sha256": {p.relative_to(out).as_posix(): sha256(p) for p in sorted(out.rglob("*")) if p.is_file()}}
-        (out / "HANDOFF.json").write_text(json.dumps(index, indent=2) + "\n")
-        out.rename(run / "final_handoff")
+        cells = pd.read_csv(run / "02_qc_and_prep/cell_qc.csv", dtype={"donor": str}, usecols=["donor"])
+        figures = visual_gate.figures_from_specs(
+            run, out, FIGURES, n_independent_donors=int(cells.donor.nunique()),
+            donor_count_source="02_qc_and_prep/cell_qc.csv: distinct donor IDs at intake",
+            synthetic=gate["fixture"])
+        fields = {"schema_version": "1.0", "study_id": cfg["accession"], "run_id": run.name,
+                  "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE", "integration_parent": parent,
+                  "approved_scientific_claims": [], "scientific_question": cfg["question"],
+                  "qc_report": "QC_Report.pdf", "differential_expression": "04_results/differential_expression.csv"}
+        return visual_gate.seal_handoff(
+            run, out, gate=gate, figures=figures, handoff_fields=fields,
+            reports=[{"report_id": "qc_report", "file": "QC_Report.pdf", "media_type": "pdf"}],
+            required_instructions=("CLAUDE.md", "agents/handoff-compiler.md", "agents/sc-analyst.md"))

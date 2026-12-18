@@ -1,5 +1,10 @@
-"""Empirical peak QC panels and reviewed handoff. No model fitting."""
+"""Empirical peak QC panels and the reviewed handoff. No model fitting.
+
+Packaging writes final_handoff/ with HANDOFF.json through scripts/visual_gate.py (no standalone review.json): the
+handoff starts visual_inspection PENDING and release_status BLOCKED_PENDING_VISUAL_REVIEW until a receipt binds a
+PASS to every rendered page. Report wording states the Gate A result only, so sign-off never rewrites it."""
 import json
+from pathlib import Path
 import shutil
 from xml.sax.saxutils import escape
 
@@ -9,8 +14,56 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+import visual_gate
+
 INK, TEAL, ALERT, BLUE = "#132E46", "#007D79", "#B74429", "#406AB3"
 Q, OUT = "02_qc_and_prep", "04_results"
+PLOT_SCRIPT = "04_results/scripts/epigenomics_report.py"
+LIBRARY = "library (one sequenced sample per biological unit) before exclusions"
+
+
+def donor_counts(run):
+    """(intake donors, modeled donors). Intake QC figures show every library before exclusions, so they count the
+    distinct donors in 01_download/intake_samples.csv. Modeled figures count the filtered design gate's
+    biological_units. Paired donors are counted once in both (never summed per condition)."""
+    import csv
+    with open(run / "01_download/intake_samples.csv", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows or "donor" not in rows[0] or any(not r["donor"].strip() for r in rows):
+        raise ValueError("01_download/intake_samples.csv needs a non-empty donor column")
+    intake = len({r["donor"] for r in rows})
+    modeled = json.loads((run / "01_download/design_gate.json").read_text()).get("biological_units")
+    if type(modeled) is not int or not 1 <= modeled <= intake:
+        raise ValueError(f"design_gate.json biological_units {modeled!r} must be between 1 and the {intake} intake donors")
+    return intake, modeled
+
+
+def figure_specs(run, intake, modeled):
+    fragments = sorted(p.relative_to(run).as_posix() for p in (run / "01_download").glob("original_fragments*"))
+    intake_source = "01_download/intake_samples.csv: distinct donors before exclusions"
+    specs = {
+        "tss_enrichment": {"sources": [f"{Q}/qc_empirical.json"], "plot_script": PLOT_SCRIPT,
+                           "biological_unit": f"{LIBRARY}, TSS enrichment",
+                           "uncertainty": "None drawn. Point values; dashed lines mark review guides."},
+        "frip": {"sources": [f"{Q}/qc_empirical.json"], "plot_script": PLOT_SCRIPT,
+                 "biological_unit": f"{LIBRARY}, fraction of reads in peaks",
+                 "uncertainty": "None drawn. Point values; dashed lines mark FRiP 0.15 and 0.30."},
+        "fragments": {"sources": [f"{Q}/qc_empirical.json", *fragments], "plot_script": PLOT_SCRIPT,
+                      "biological_unit": f"{LIBRARY}, fragment length distribution",
+                      "uncertainty": "None drawn. Per-library fractions."},
+        "pca": {"sources": ["01_download/counts.csv", f"{Q}/pca_scores.csv"], "plot_script": PLOT_SCRIPT,
+                "biological_unit": f"{LIBRARY}, exploratory PCA of log2(CPM + 1)",
+                "uncertainty": "None drawn. Exploratory embedding, not a test."},
+        "effect_sizes": {"sources": [f"{OUT}/differential_expression.csv"], "plot_script": PLOT_SCRIPT,
+                         "biological_unit": "consensus region, edgeR fold change across retained biological units",
+                         "uncertainty": "None drawn. Point log2 fold changes; standard errors and BH adjusted P values "
+                                        "are in differential_expression.csv.",
+                         "n_independent_donors": modeled,
+                         "donor_count_source": "01_download/design_gate.json: biological_units after exclusions"},
+    }
+    for name in ("tss_enrichment", "frip", "fragments", "pca"):
+        specs[name].update(n_independent_donors=intake, donor_count_source=intake_source)
+    return specs
 
 
 def plots(q, x, meta, records, hist):
@@ -29,7 +82,7 @@ def plots(q, x, meta, records, hist):
         return fig, ax
 
     def finish(fig, name):
-        fig.savefig(q / (name + ".png"), dpi=150)
+        fig.savefig(q / (name + ".png"), dpi=300)
         plt.close(fig)
 
     pos = np.arange(len(ids))
@@ -152,7 +205,8 @@ Peak coordinates alone do not assign target genes.
 """
 
 
-def package(run, folder, cfg, record):
+def report(run, folder, cfg, record):
+    """Draw QC_Report.pdf and figures/effect_sizes.png into folder (reportlab is imported here only)."""
     from reportlab.lib.colors import HexColor
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
@@ -163,7 +217,7 @@ def package(run, folder, cfg, record):
     summary = json.loads((out / "analysis_summary.json").read_text())
     de = pd.read_csv(out / "differential_expression.csv")
     fixture = record["gate_status"] == "TEST_PASS"
-    status = "SYNTHETIC   /   TEST_PASS ONLY" if fixture else "GATE A   /   APPROVED"
+    status = "SYNTHETIC   /   TEST_PASS ONLY" if fixture else f"GATE A   /   {record['gate_status']}"
     story = []
 
     def line(text, size=10, color=INK, bold=False, before=0):
@@ -229,9 +283,10 @@ def package(run, folder, cfg, record):
         ax.scatter(np.log2(points.baseMean+1), points.log2FoldChange, s=12, color=color, alpha=.8, label=label)
     ax.set(xlabel="log2(mean normalized count + 1)", ylabel="edgeR log2 fold change")
     ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
-    fig.savefig(folder / "effect_sizes.png", dpi=160)
+    (folder / "figures").mkdir(exist_ok=True)
+    fig.savefig(folder / "figures/effect_sizes.png", dpi=300)
     plt.close(fig)
-    story.append(Image(str(folder / "effect_sizes.png"), 490, 196))
+    story.append(Image(str(folder / "figures/effect_sizes.png"), 490, 196))
     line("Sensitivity and interpretation", 13, TEAL, True, 7)
     line("Robust edgeR quasi-likelihood F-test and limma-voom with robust empirical Bayes. " +
          sensitivity(summary["sensitivity"]))
@@ -244,11 +299,30 @@ def package(run, folder, cfg, record):
     doc = SimpleDocTemplate(str(folder / "QC_Report.pdf"), pagesize=A4, topMargin=60, bottomMargin=45,
                             leftMargin=35, rightMargin=35)
     doc.build(story, onFirstPage=footer, onLaterPages=footer)
+
+
+def package(run, folder, cfg, record):
+    """Draw the report, copy the reviewed tables and seal final_handoff/ through scripts/visual_gate.py."""
+    q, out = run / Q, run / OUT
+    report(run, folder, cfg, record)
     for file in ("differential_expression.csv", "limma_voom.csv", "claims_table.csv", "runtime.json",
                  "sensitivity_summary.json", "model_attrition.json", "analysis_summary.json", "normalization.csv"):
         shutil.copyfile(out / file, folder / file)
     for file in ("qc_decision.json", "qc_empirical.json", "filter_audit.csv", "matrix_registry.json"):
         shutil.copyfile(q / file, folder / file)
     shutil.copyfile(run / "05_review/stage2_proposal.md", folder / "stage2_proposal.md")
-    (folder / "review.json").write_text(json.dumps({k: record[k] for k in ("gate_status", "round", "bundle_sha256")},
-                                                   indent=2) + "\n")
+    for name in ("tss_enrichment", "frip", "fragments", "pca"):
+        shutil.copyfile(q / f"{name}.png", folder / f"figures/{name}.png")
+    intake, modeled = donor_counts(run)
+    fixture = record["gate_status"] == "TEST_PASS"
+    figures = visual_gate.figures_from_specs(
+        run, folder, figure_specs(run, intake, modeled), n_independent_donors=modeled,
+        donor_count_source="01_download/design_gate.json: biological_units after exclusions", synthetic=fixture)
+    fields = {"schema_version": "1.0", "study_id": cfg["accession"], "run_id": Path(run).name,
+              "assay": cfg["assay"], "gate_a": record["gate_status"], "gate_b": "NOT_APPLICABLE",
+              "approved_scientific_claims": [], "scientific_question": cfg["study_question"],
+              "qc_report": "QC_Report.pdf", "differential_expression": "differential_expression.csv"}
+    return visual_gate.seal_handoff(
+        run, folder, gate=record, figures=figures, handoff_fields=fields,
+        reports=[{"report_id": "qc_report", "file": "QC_Report.pdf", "media_type": "pdf"}],
+        required_instructions=("CLAUDE.md", "agents/handoff-compiler.md", "agents/epigenomics-analyst.md"))

@@ -5,7 +5,7 @@ Feeds synthetic hook payloads (the JSON Claude Code writes to a hook's stdin) in
 subprocess, inside a throwaway project tree, and checks each ALLOW and BLOCK decision. Hooks run under the
 interpreter Claude Code uses (python3 on PATH when present) with warnings promoted to errors.
 
-    python3 scripts/test_hooks.py --self-test
+    python3 scripts/test_hooks.py            # same as --self-test
 """
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import visual_gate  # noqa: E402  (stdlib only)
+
 HOOKS = ROOT / ".claude" / "hooks"
 SETTINGS = ROOT / ".claude" / "settings.json"
 RUN = "2026-01-01_TESTSTUDY"
@@ -63,9 +66,13 @@ class Harness:
         return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
 
-def guard(h: Harness, agent, path, tool="Write", main_thread=False) -> bool:
+def guard(h: Harness, agent, path, tool="Write", main_thread=False, content="x") -> bool:
+    if tool == "Bash":
+        tool_input = {"command": path}
+    else:
+        tool_input = {"notebook_path" if tool == "NotebookEdit" else "file_path": str(path), "content": content}
     payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "cwd": str(h.root), "session_id": "s1",
-               "tool_input": {"notebook_path" if tool == "NotebookEdit" else "file_path": str(path), "content": "x"}}
+               "tool_input": tool_input}
     if agent:
         payload["agent_type"] = agent
         if not main_thread:
@@ -93,6 +100,9 @@ def test_guard(h: Harness) -> None:
              ("integration-specialist", r / "04_results/harmonization_manifest.json"),
              ("stats-specialist", r / "diagnostics_2026-01-01/audit.json"),
              ("sc-analyst", r / "04_results/pseudobulk.csv"),
+             ("multiome-analyst", r / "02_qc_and_prep/qc_decision.json"),
+             ("multiome-analyst", r / "04_results/model_attrition.json"),
+             ("handoff-compiler", r / "final_handoff/figures/figure_manifest.json"),
              ("bio-interpreter", Path(tempfile.gettempdir()) / "scratch_note.md")]
     deny = [("bio-interpreter", r / "04_results/claims_table.csv"),
             ("bio-interpreter", r / "04_results/differential_expression.csv"),
@@ -109,6 +119,13 @@ def test_guard(h: Harness) -> None:
             ("integration-specialist", r / "04_results/integration_gate.json"),
             ("stats-specialist", r / "04_results/sensitivity.csv"),
             ("sc-analyst", r / "01_download/cells.h5mu"),
+            ("multiome-analyst", r / "01_download/source.h5mu"),
+            ("multiome-analyst", r / "final_handoff/HANDOFF.json"),
+            ("handoff-compiler", r / "05_review/visual_inspection_receipt.json"),
+            ("handoff-compiler", r / "05_review/visual_receipts/abc/rev_0002.json"),
+            ("handoff-compiler", r / "05_review/visual_receipts.lock"),
+            ("bio-interpreter", r / "05_review/visual_transcripts/raw_visual_x_codex.json"),
+            ("handoff-compiler", r / "05_review/visual_pages/qc_report/page-1.png"),
             ("general-purpose", r / "04_results/anything.csv"),
             ("stat-modeler", h.root / "scripts/run_geo.py"),
             ("qc-analyst", h.root / "CLAUDE.md"),
@@ -126,6 +143,27 @@ def test_guard(h: Harness) -> None:
     (r / "04_results/db_queries").mkdir(parents=True, exist_ok=True)
     os.symlink(r / "01_download", r / "04_results/db_queries/escape")
     assert not guard(h, "bio-interpreter", r / "04_results/db_queries/escape/samples.csv")
+    # Only scripts/visual_gate.py may write a visual PASS or a release APPROVED into the package.
+    handoff = r / "final_handoff/HANDOFF.json"
+    assert guard(h, "handoff-compiler", handoff, content='{"release_status": "BLOCKED_PENDING_VISUAL_REVIEW"}')
+    assert not guard(h, "handoff-compiler", handoff, content='{"release_status":  "APPROVED"}')
+    assert not guard(h, "handoff-compiler", r / "final_handoff/figures/figure_manifest.json",
+                     content='{"figures": [{"visual_inspection": "PASS"}]}')
+    assert not guard(h, "handoff-compiler", handoff, tool="Edit", content='"visual_inspection": "PASS"')
+    # Legacy top-level status, and escaped spellings caught by parsing HANDOFF.json.
+    assert not guard(h, "handoff-compiler", handoff, content='{"status": "APPROVED"}')
+    assert not guard(h, "handoff-compiler", handoff, content='{"status": "\\u0041PPROVED"}')
+    assert not guard(h, "handoff-compiler", handoff, content='{"x": {"release_status": "APPROV\\u0045D"}}')
+    assert guard(h, "handoff-compiler", handoff, content='{"status": "BLOCKED_PENDING_VISUAL_REVIEW"}')
+    assert guard(h, "handoff-compiler", r / "final_handoff/cleaned_tables/claims.json",
+                 content='[{"claim_id": "C1", "status": "APPROVED"}]')
+    # Visual sign-off belongs to a human (attest) and the orchestrator (--visual-pages), never a subagent.
+    for cmd in (f"python3 scripts/visual_gate.py attest --run-dir {r} --inspector me --verdict PASS",
+                f"python3 scripts/run_critic.py --run-dir {r} --visual-pages --codex-adapter codex"):
+        assert not guard(h, "handoff-compiler", cmd, tool="Bash"), cmd
+        assert guard(h, "handoff-compiler", cmd, tool="Bash", main_thread=True), cmd
+    assert guard(h, "handoff-compiler", f"python3 scripts/visual_gate.py verify --run-dir {r}", tool="Bash")
+    assert guard(h, "qc-analyst", "ls runs/", tool="Bash")
     # Unparseable payloads fail closed.
     rc, out, _ = h.call("pretool_guard.py", "not json")
     assert rc == 0 and out["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -139,6 +177,14 @@ def test_telemetry(h: Harness) -> None:
     assert rc == 0 and out is None, err
     ev = h.events()[before:]
     assert [(e["role"], e["event"]) for e in ev] == [("qc-analyst", "start")], ev
+    # Wave 3A: the multiome analyst owns Stages 1-2 and logs under stat-modeler.
+    rc, _, err = h.call("subagent_telemetry.py", {"hook_event_name": "SubagentStart", "agent_type": "multiome-analyst",
+                                                   "agent_id": "m1", "cwd": str(h.root)},
+                        env={"BIOINFO_RUN_DIR": str(h.run)})
+    assert rc == 0, err
+    last = h.events()[-1]
+    assert last["role"] == "stat-modeler" and "agent_type=multiome-analyst" in last["msg"], last
+    before = len(h.events()) - 1                     # the checks below count one logged start from here
     # Start without a resolvable run is parked, then logged when the stop reveals the run.
     tr = h.transcript(f"Stage 2 for run {h.run} (sister arm runs/2026-01-02_OTHER is read-only)", "STATUS: BLOCKED x")
     rc, _, err = h.call("subagent_telemetry.py", {"hook_event_name": "SubagentStart", "agent_type": "sc-analyst",
@@ -160,7 +206,32 @@ def test_telemetry(h: Harness) -> None:
     assert len(h.events()) == n
 
 
-def stop(h: Harness, agent: str, final: str, active: bool = False, prompt: str | None = None):
+def compact(h: Harness, agent: str, stage: str, /, *artifacts: str, **override) -> str:
+    """A compact DONE handoff with real hashes, as the stop contract requires (override=None drops a field)."""
+    plan = h.run / "execution_plan.json"
+    fields = {"owner": agent, "stage": stage,
+              "plan_hash": visual_gate.sha256_file(plan) if plan.is_file() else "NONE",
+              "artifact_path": "; ".join(f"{a} sha256:{visual_gate.sha256_file(h.run / a)}" for a in artifacts),
+              "unresolved_blockers": "none", "next_permitted_action": "orchestrator starts the next stage",
+              "stop_reason": "stage outputs written"}
+    fields.update(override)
+    return "STATUS: DONE\n" + "\n".join(f"{k}: {v}" for k, v in fields.items() if v is not None)
+
+
+def open_gates(h: Harness) -> None:
+    """Design gate PASS and a live Stage 2 critic gate whose evidence manifest matches its bundle hash."""
+    review = h.run / "05_review"
+    review.mkdir(exist_ok=True)
+    (h.run / "01_download/design_gate.json").write_text('{"status": "PASS"}')
+    files = [{"path": "proposal/stage2_proposal.md", "sha256": "1" * 64, "bytes": 1, "copied": True}]
+    visual_gate.write_json(review / "evidence_manifest_stage2_r1.json", {"files": files})
+    visual_gate.write_json(review / "critic_gate_stage2_r1.json", {
+        "stage": "stage2", "round": 1, "fixture": False, "gate_status": "PASS",
+        "bundle_sha256": visual_gate.canonical_sha256(files)})
+
+
+def stop(h: Harness, agent: str, final, active: bool = False, prompt: str | None = None):
+    final = final() if callable(final) else final
     tr = h.transcript(prompt or f"Run {h.run}: do your stage.", final)
     rc, out, err = h.call("subagent_contract.py", {"hook_event_name": "SubagentStop", "agent_type": agent,
                                                     "agent_id": "c1", "cwd": str(h.root), "stop_hook_active": active,
@@ -173,8 +244,12 @@ def stop(h: Harness, agent: str, final: str, active: bool = False, prompt: str |
 
 
 def test_contract(h: Harness) -> None:
-    r, done = h.run, "STATUS: DONE all outputs written"
-    assert stop(h, "bio-interpreter", done)[0]                               # no outputs yet
+    r = h.run
+    open_gates(h)
+    interp = ("04_results/scientific_interpretation.md", "04_results/scientific_claims.csv")
+    done = lambda: compact(h, "bio-interpreter", "stage4", *interp)            # noqa: E731
+    blocked, out = stop(h, "bio-interpreter", compact(h, "bio-interpreter", "stage4"))
+    assert blocked and "artifact_path" in out["reason"]                       # no outputs, no pointers
     (r / "04_results/scientific_interpretation.md").write_text("# Interpretation\n")
     (r / "04_results/scientific_claims.csv").write_text("claim_id,statement,fdr\nC1,x,0.01\n")
     blocked, out = stop(h, "bio-interpreter", done)
@@ -182,26 +257,192 @@ def test_contract(h: Harness) -> None:
     (r / "04_results/scientific_claims.csv").write_text(CLAIMS_HEADER + "\nC1,x,T1,t.csv,G1,1.2,0.01,True,none\n")
     assert not stop(h, "bio-interpreter", done)[0]
     assert stop(h, "bio-interpreter", "Finished, see files")[0]               # no STATUS line
+    assert stop(h, "bio-interpreter", "STATUS: DONE all outputs written")[0]  # no compact fields
     assert not stop(h, "bio-interpreter", "STATUS: BLOCKED no verified tables")[0]
-    # qc-analyst: phase 1 alone is complete; committed thresholds need a dated decision.
+    assert stop(h, "bio-interpreter", "STATUS: BLOCKED\n" + "\n".join(f"log line {i}" for i in range(20)))[0]
+    # Compact handoff: every field, current pointers, the right owner and stage, an open upstream gate.
+    for field in ("owner", "stage", "plan_hash", "artifact_path", "unresolved_blockers", "next_permitted_action",
+                  "stop_reason"):
+        blocked, out = stop(h, "bio-interpreter", compact(h, "bio-interpreter", "stage4", *interp, **{field: None}))
+        assert blocked and field in out["reason"], (field, out)
+    bad = {"owner": ("stat-modeler", "owner"), "stage": ("stage2", "does not own stage"),
+           "plan_hash": ("a" * 64, "plan_hash"), "unresolved_blockers": ("claims C2 unverified", "unresolved_blockers"),
+           "artifact_path": ("../outside.csv sha256:" + "a" * 64, "unsafe path"),
+           "next_permitted_action": ("```\npasted log\n```", "paste logs")}
+    bad_pointers = {"artifact_path": [(";", "names no"), (" ; ;; ", "names no")]}
+    for field, cases in bad_pointers.items():
+        for value, reason in cases:
+            blocked, out = stop(h, "bio-interpreter", compact(h, "bio-interpreter", "stage4", *interp, **{field: value}))
+            assert blocked and reason in out["reason"], (field, value, out)
+    for field, (value, reason) in bad.items():
+        blocked, out = stop(h, "bio-interpreter", compact(h, "bio-interpreter", "stage4", *interp, **{field: value}))
+        assert blocked and reason in out["reason"], (field, out)
+    message = done()
+    (r / "04_results/scientific_interpretation.md").write_text("# Interpretation, edited after the handoff\n")
+    blocked, out = stop(h, "bio-interpreter", message)                       # stale pointer
+    assert blocked and "stale artifact pointer: 04_results/scientific_interpretation.md" in out["reason"], out
+    message = done()
+    (r / "execution_plan.json").write_text('{"runner": "scripts/run_geo.py"}')
+    blocked, out = stop(h, "bio-interpreter", message)                       # plan changed since the handoff
+    assert blocked and "plan_hash" in out["reason"]
+    assert not stop(h, "bio-interpreter", done)[0]
+    gate = r / "05_review/critic_gate_stage2_r1.json"
+    original = gate.read_text()
+    gate.write_text(original.replace('"PASS"', '"BLOCK"'))
+    blocked, out = stop(h, "bio-interpreter", done)                          # blocked upstream gate
+    assert blocked and "upstream critic gate stage2" in out["reason"], out
+    gate.write_text(original)
+    (r / "05_review/critic_gate_stage2_r2.json").write_text(original.replace('"round": 1', '"round": 2'))
+    blocked, out = stop(h, "bio-interpreter", done)                          # newer round, no matching manifest
+    assert blocked and "evidence manifest" in out["reason"], out
+    (r / "05_review/critic_gate_stage2_r2.json").unlink()
+    # qc-analyst: phase 1 alone is complete; committed thresholds need a dated decision and an open design gate.
     (r / "02_qc_and_prep/qc_empirical.json").write_text("{}")
-    assert not stop(h, "qc-analyst", done)[0]
+    qc = lambda: compact(h, "qc-analyst", "stage1", "02_qc_and_prep/qc_empirical.json")   # noqa: E731
+    assert not stop(h, "qc-analyst", qc)[0]
+    (r / "01_download/design_gate.json").write_text('{"status": "BLOCK"}')
+    blocked, out = stop(h, "qc-analyst", qc)
+    assert blocked and "design gate" in out["reason"]
+    (r / "01_download/design_gate.json").write_text('{"status": "PASS"}')
     (r / "02_qc_and_prep/qc_thresholds.json").write_text('{"min_count": 10}')
     (r / "02_qc_and_prep/threshold_gate.json").write_text('{"status": "PASS"}')
-    blocked, out = stop(h, "qc-analyst", done)
+    blocked, out = stop(h, "qc-analyst", qc)
     assert blocked and "qc_decision.json" in out["reason"]
     (r / "02_qc_and_prep/qc_decision.json").write_text('{"reason": "Observed library sizes 19.9M-75.8M; keep all."}')
-    assert stop(h, "qc-analyst", done)[0]                                     # undated
+    assert stop(h, "qc-analyst", qc)[0]                                       # undated
     (r / "02_qc_and_prep/qc_decision.json").write_text(json.dumps(
         {"timestamp_utc": "2026-01-01T10:00:00+00:00", "reason": "Observed library sizes 19.9M-75.8M; keep all."}))
-    assert not stop(h, "qc-analyst", done)[0]
+    assert not stop(h, "qc-analyst", qc)[0]
     # A second refusal would loop: the hook lets the agent stop and says why.
-    blocked, out = stop(h, "handoff-compiler", done, active=True)
+    blocked, out = stop(h, "handoff-compiler", "STATUS: DONE packaged", active=True)
     assert not blocked and "contract" in out.get("systemMessage", "")
-    assert stop(h, "handoff-compiler", done)[0]
+    assert stop(h, "handoff-compiler", "STATUS: DONE packaged")[0]
+    test_handoff_release(h, lambda: compact(h, "handoff-compiler", "stage5", "final_handoff/HANDOFF.json"))
     # Unresolvable run: skipped with a note, never blocked.
     blocked, out = stop(h, "bio-interpreter", done, prompt="No run named here.")
     assert not blocked and "skipped" in out.get("systemMessage", "")
+
+
+def test_handoff_release(h: Harness, done) -> None:
+    """Legacy packages cannot claim release; a migrated package (real hashes, real visual_gate.evaluate) may stop
+    while release waits for visual sign-off, but never claim an unverified release. Report names come from the
+    package inventory, so multiome_report.pdf (no QC_Report.pdf, no trace.md) is accepted."""
+    out = h.run / "final_handoff"
+    out.mkdir(exist_ok=True)
+    # Legacy reporter: no package record. Its declared report is checked; a release claim is refused cleanly.
+    (out / "QC_Report.pdf").write_bytes(b"%PDF-1.4\n")
+    legacy = {"status": "LIVE_REVIEWED_ANALYSIS", "qc_report": "QC_Report.pdf"}
+    (out / "HANDOFF.json").write_text(json.dumps(legacy))
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and "legacy package" in out_msg["systemMessage"], out_msg
+    for claim in ({"status": "APPROVED"}, {"release_status": "APPROVED"}, {"visual_inspection": "PASS"}):
+        (out / "HANDOFF.json").write_text(json.dumps(dict(legacy, **claim)))
+        blocked, out_msg = stop(h, "handoff-compiler", done)
+        assert blocked and "legacy reporter" in out_msg["reason"], (claim, out_msg)
+    (out / "HANDOFF.json").write_text(json.dumps(dict(legacy, qc_report="Missing.pdf")))
+    assert stop(h, "handoff-compiler", done)[0]
+    shutil.rmtree(out)
+    # Migrated package with real hashes, named like the Multiome reporter.
+    visual_gate.make_demo_package(h.run, reports=(("multiome_report", "pdf", 2),))
+    path = out / "HANDOFF.json"
+    handoff = json.loads(path.read_text())
+    figure = {"figure_id": "volcano", "source_table": ["04_results/de.csv"], "source_sha256": {}, "plot_script_sha256":
+              "a" * 64, "output_sha256": {}, "biological_unit": "donor", "n_independent_donors": 6,
+              "uncertainty": "95% CI", "synthetic": True, "export_dpi": 300, "visual_inspection": "PENDING"}
+    assert not (out / "QC_Report.pdf").exists() and not (out / "trace.md").exists()
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "figure_manifest.json entries lack" in out_msg["reason"], out_msg   # demo manifest is bare
+    (out / visual_gate.FIGURE_MANIFEST_REL).write_text(json.dumps({"figures": [figure]}))  # edited after packaging
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "BLOCKED_ARTIFACT_CHANGED" in out_msg["reason"], out_msg
+    shutil.rmtree(out)
+    shutil.rmtree(h.run / "05_review")
+    demo_with_manifest(h.run, figure)
+    handoff = json.loads(path.read_text())
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and "release deferred: BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["systemMessage"], out_msg
+    for field in ("visual_inspection", "release_status"):
+        path.write_text(json.dumps({k: v for k, v in handoff.items() if k != field}))
+        blocked, out_msg = stop(h, "handoff-compiler", done)
+        assert blocked and field in out_msg["reason"], (field, out_msg)
+    record = handoff["package"]
+    for broken in ({"agent_instructions_sha256": {}}, {"reports": []}):
+        path.write_text(json.dumps(dict(handoff, package=dict(record, **broken))))
+        assert stop(h, "handoff-compiler", done)[0], broken
+    path.write_text(json.dumps(dict(handoff, package=dict(record, reports=[dict(
+        record["reports"][0], path="final_handoff/../../../etc/passwd")]))))
+    assert stop(h, "handoff-compiler", done)[0]
+    # Editing the package record under the same generation is drift: the generation stays closed even with the
+    # original HANDOFF.json back, so a fresh package is needed before inspection.
+    path.write_text(json.dumps(handoff))
+    assert (h.run / visual_gate.receipt_dir_rel(record) / visual_gate.DRIFT_MARKER).is_file()
+    assert "drift" in str(visual_gate.evaluate(h.run)["visual_receipt"]["reasons"])
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and "release deferred" in out_msg["systemMessage"], out_msg
+    shutil.rmtree(out)
+    shutil.rmtree(h.run / "05_review")
+    demo_with_manifest(h.run, figure)
+    handoff = json.loads(path.read_text())
+    record = handoff["package"]
+    for claim in ({"release_status": "APPROVED", "visual_inspection": "PASS"}, {"status": "APPROVED"}):
+        path.write_text(json.dumps(dict(handoff, **claim)))
+        blocked, out_msg = stop(h, "handoff-compiler", done)
+        assert blocked and "visual_gate.py verify" in out_msg["reason"], (claim, out_msg)
+    path.write_text(json.dumps(handoff))
+    pages = visual_gate.recorded_pages(record)
+    visual_gate.add_inspections(h.run, [visual_gate.vision_pass(h.run, pages=pages)])
+    assert visual_gate.apply(h.run)["release_status"] == visual_gate.APPROVED
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert not blocked and out_msg is None, out_msg
+    page = h.run / "05_review/multiome_report_pages/page-2.png"
+    original = page.read_bytes()
+    page.write_bytes(original + b"\0")                    # one byte after sign-off: also no longer decodes
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "BLOCKED_RENDER_FAILED" in out_msg["reason"], out_msg
+    page.write_bytes(visual_gate.png_bytes(seed=original[:64], dpi=300))          # decodes, different bytes
+    blocked, out_msg = stop(h, "handoff-compiler", done)
+    assert blocked and "BLOCKED_PENDING_VISUAL_REVIEW" in out_msg["reason"], out_msg
+
+
+def demo_with_manifest(run: Path, figure: dict) -> None:
+    """make_demo_package, but with a complete figure manifest hashed into the package (as a reporter writes it)."""
+    original = visual_gate.build_package
+
+    def build(run_, folder, **kw):
+        (folder / visual_gate.FIGURE_MANIFEST_REL).write_text(json.dumps({"figures": [figure]}))
+        return original(run_, folder, **kw)
+    visual_gate.build_package = build
+    try:
+        visual_gate.make_demo_package(run, reports=(("multiome_report", "pdf", 2),))
+    finally:
+        visual_gate.build_package = original
+
+
+def test_agent_inventory() -> None:
+    """Every .claude/agents/*.md is registered in the hook role tables, telemetry routes and CLAUDE.md."""
+    sys.path.insert(0, str(HOOKS))
+    import _common
+    import agent_events
+    import pretool_guard
+    import subagent_telemetry
+    claude_md = (ROOT / "CLAUDE.md").read_text()
+    agents = sorted((ROOT / ".claude/agents").glob("*.md"))
+    assert agents
+    for path in agents:
+        text = path.read_text()
+        assert text.startswith("---\n"), path.name
+        front = dict(line.split(":", 1) for line in text.split("---\n")[1].splitlines() if ":" in line)
+        name = front.get("name", "").strip()
+        assert name == path.stem, (path.name, name)
+        assert front.get("model", "").strip() and front.get("description", "").strip(), path.name
+        assert name in _common.PIPELINE_ROLES, f"{name} missing from _common.PIPELINE_ROLES"
+        assert name in agent_events.ROLE_STAGE or name in subagent_telemetry.ROLE_ALIAS, \
+            f"{name} has no telemetry route"
+        assert name in pretool_guard.ROLE_SCOPE or name == "stats-specialist", f"{name} has no write scope"
+        assert f"`{name}`" in claude_md, f"{name} is not named in CLAUDE.md"
+    names = {p.stem for p in agents}
+    assert set(_common.PIPELINE_ROLES) <= names, set(_common.PIPELINE_ROLES) - names
+    assert set(_common.MODALITY_ANALYSTS) <= names
 
 
 def test_sanitizer(h: Harness) -> None:
@@ -244,7 +485,7 @@ def test_settings() -> None:
     want = {("PreToolUse", "pretool_guard.py"), ("SubagentStart", "subagent_telemetry.py"),
             ("SubagentStop", "subagent_telemetry.py"), ("SubagentStop", "subagent_contract.py"),
             ("PostToolUse", "webfetch_sanitizer.py")}
-    seen = set()
+    seen, matchers = set(), set()
     for event, groups in cfg.items():
         for group in groups:
             for hook in group["hooks"]:
@@ -253,14 +494,32 @@ def test_settings() -> None:
                 assert (HOOKS / name).is_file(), name
                 seen.add((event, name))
                 if name == "pretool_guard.py":
-                    assert {"Write", "Edit"} <= set(group["matcher"].split("|"))
+                    matchers.add(group["matcher"])
                 if name == "webfetch_sanitizer.py":
                     assert group["matcher"] == "WebFetch"
     assert want <= seen, want - seen
+    tools = {tool for m in matchers for tool in m.split("|")}
+    assert {"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"} <= tools, matchers
+
+
+def test_arcade_release() -> None:
+    """The arcade marks a handoff complete only once it is released (legacy completed statuses excepted)."""
+    import agent_arcade
+    cases = {"done": [{"status": "LIVE_REVIEWED_ANALYSIS"}, {"status": "APPROVED", "release_status": "APPROVED"}],
+             "active": [{"status": visual_gate.BLOCKED, "release_status": visual_gate.BLOCKED}],
+             "blocked": [{"status": s, "release_status": s} for s in ("BLOCKED_ARTIFACT_CHANGED",
+                         "BLOCKED_RENDER_FAILED", "BLOCKED_PACKAGE_INVALID", "BLOCKED_SCIENTIFIC_GATE")]
+             + [{"status": "BLOCKED_PENDING_VISUAL_REVIEW"}],
+             "test": [{"status": "FIXTURE_ONLY", "release_status": visual_gate.BLOCKED, "fixture": True}]}
+    for want, handoffs in cases.items():
+        for handoff in handoffs:
+            assert agent_arcade.handoff_state(handoff) == want, (handoff, want)
 
 
 def self_test() -> int:
     test_settings()
+    test_agent_inventory()
+    test_arcade_release()
     with tempfile.TemporaryDirectory(prefix="hooks_selftest_") as tmp:
         h = Harness(Path(tmp).resolve())
         for test in (test_guard, test_telemetry, test_contract, test_sanitizer):
@@ -271,8 +530,6 @@ def self_test() -> int:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--self-test", action="store_true")
-    args = ap.parse_args()
-    if not args.self_test:
-        ap.error("use --self-test")
+    ap.add_argument("--self-test", action="store_true", help="run the hook regression checks (the default)")
+    ap.parse_args()
     sys.exit(self_test())

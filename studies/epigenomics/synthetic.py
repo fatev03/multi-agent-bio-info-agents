@@ -147,6 +147,19 @@ def exercise(root):
             pdf = run / "final_handoff/QC_Report.pdf"
             text = subprocess.check_output(["pdftotext", str(pdf), "-"], text=True)
             require("TEST_PASS" in text and "Sensitivity" in text, "Missing PDF content")
+            handoff_index = load(run / "final_handoff/HANDOFF.json")
+            require(handoff_index["status"] == "FIXTURE_ONLY" and handoff_index["gate_a"] == "TEST_PASS"
+                    and handoff_index["release_status"] == "BLOCKED_PENDING_VISUAL_REVIEW"
+                    and not (run / "final_handoff/review.json").exists(), "Fixture handoff contract")
+            # Paired donors count once: intake QC figures use distinct intake donors, modeled figures the filtered
+            # design gate (5 and 4 here, never the per-condition sum of 8).
+            figs = {f["figure_id"]: f["n_independent_donors"]
+                    for f in load(run / "final_handoff/figures/figure_manifest.json")["figures"]}
+            intake_donors = table(run / D / "intake_samples.csv").donor.nunique()
+            modeled = load(run / D / "design_gate.json")["biological_units"]
+            per_condition = sum(load(run / OUT / "analysis_summary.json")["biological_units_per_condition"].values())
+            require(all(figs[k] == intake_donors for k in ("tss_enrichment", "frip", "fragments", "pca"))
+                    and figs["effect_sizes"] == modeled and modeled < per_condition, f"Donor counts {figs}")
         for name in (DE, "limma_voom.csv"):
             de = pd.read_csv(out / name).set_index("feature_id")
             require(list(de.columns) == ["chr", "start", "end", "log2FoldChange", "lfcSE", "pvalue", "padj", "baseMean"]
