@@ -812,6 +812,43 @@ def test_no_unlocked_reload(tmp: Path) -> None:
         assert reads and all(reads), f"run_visual_inspection read HANDOFF.json without the lock: {reads}"
         (run / vg.HANDOFF_REL).write_bytes((originals or held)[0])
         assert_closed_by_drift(run, f"run_visual_inspection: {tag}")
+
+    # Commit 7, Codex P0-1: the id is swapped to an EXISTING earlier generation. The guard of gen1 reports drift of
+    # its own, and the inspected generation gen2 must be closed as well.
+    two = clone(base, tmp, "reload_two_generations")
+    gen1 = vg.load_package(two)[1]
+    repackage(two)
+    vg.add_inspections(two, [critic(two, "codex", "codex", "PASS")])
+    assert vg.apply(two)["release_status"] == vg.APPROVED
+    gen2, gen2_pages = vg.load_package(two)[1], pages_of(two)
+    assert gen1["package_generation_id"] != gen2["package_generation_id"]
+    swap_to_gen1 = lambda h: h["package"].__setitem__("package_generation_id",           # noqa: E731
+                                                      gen1["package_generation_id"])
+    for caller in ("attest", "run_visual_inspection"):
+        run = clone(two, tmp, f"reload_existing_generation_{caller}")
+        folders = [run / vg.receipt_dir_rel(p) for p in (gen1, gen2)]
+        assert all(f.is_dir() and not (f / vg.DRIFT_MARKER).exists() for f in folders), folders
+        held = []
+
+        def swap_then_answer(*a, **k):
+            held.append(edit_handoff(run, swap_to_gen1))
+            return vg.canonical_sha256(gen2_pages)[:8] if caller == "attest" else (0, vg.review_text(gen2_pages), "")
+        try:
+            if caller == "attest":
+                attest_with(run, ask=swap_then_answer)
+            else:
+                with patched(run_critic, "invoke_adapter", swap_then_answer):
+                    run_critic.run_visual_inspection(run, args)
+        except ValueError as exc:
+            assert "drift" in str(exc), (caller, exc)
+        else:
+            raise AssertionError(f"{caller} appended after a swap to an existing generation")
+        for name, folder in zip(("gen1", "gen2"), folders):
+            assert (folder / vg.DRIFT_MARKER).is_file(), f"{caller}: drift was not persisted for {name}"
+            assert len(list(folder.glob("rev_*.json"))) == 2, f"{caller}: a revision was appended to {name}"
+        (run / vg.HANDOFF_REL).write_bytes(held[0])
+        assert_closed_by_drift(run, f"{caller}: generation swapped to an existing one")
+    assert vg.evaluate(two)["release_status"] == vg.APPROVED, "the two-generation original was affected"
     assert vg.evaluate(base)["release_status"] == vg.APPROVED, "the untouched original was affected"
 
 
@@ -1041,6 +1078,60 @@ def test_forked_and_interior(tmp: Path) -> None:
         assert (run / rel / vg.TAMPER_MARKER).is_file(), f"{variant}: interior corruption was not persisted"
         (run / rel / "rev_0001.json").write_bytes(good)
         assert_closed_by_tampering(run, f"interior {variant} after restoring rev_0001")
+    # (c) Commit 7, Codex P0-2: a revision or checkpoint that is not a readable regular file. A symlink to the very
+    # same valid bytes is refused too. Every read persists the marker instead of crashing or following the link.
+    def replace_with(path: Path, kind: str) -> None:
+        content = path.read_bytes()
+        path.unlink()
+        if kind == "directory":
+            path.mkdir()
+            return
+        target = path.parents[3] / f"moved_{path.name}"
+        if kind == "valid_symlink":
+            target.write_bytes(content)
+        path.symlink_to(target)
+
+    def seen_by(run: Path, reader: str) -> None:
+        if reader == "verify":
+            result = cli(run, "verify")
+            assert result.returncode == 3 and "receipt=TAMPERED" in result.stdout, (result.stdout, result.stderr)
+        elif reader == "receipt_entries":
+            entries, errors = vg.receipt_entries(run)
+            assert not entries and errors, errors
+        else:
+            try:
+                vg.add_inspections(run, [late])
+            except ValueError as exc:
+                assert "cannot be extended" in str(exc), exc
+            else:
+                raise AssertionError("a vision PASS was appended to an unreadable history")
+    cases = [("rev_0001.json", "dangling_symlink", r) for r in ("verify", "receipt_entries", "add_inspections")]
+    cases += [(name, kind, "receipt_entries") for name in ("rev_0001.json", vg.HEAD_NAME)
+              for kind in ("dangling_symlink", "valid_symlink", "directory")
+              if (name, kind) != ("rev_0001.json", "dangling_symlink")]
+    for name, kind, reader in cases:
+        what = f"{name} replaced by a {kind}, read by {reader}"
+        run = clone(passed, tmp, f"irregular_{name[:-5]}_{kind}_{reader}")
+        late, path = raw_attempt(run, "vision"), run / rel / name
+        original = path.read_bytes()
+        replace_with(path, kind)
+        seen_by(run, reader)
+        assert (run / rel / vg.TAMPER_MARKER).is_file(), f"{what}: not persisted"
+        path.rmdir() if kind == "directory" else path.unlink()
+        path.write_bytes(original)
+        assert_closed_by_tampering(run, f"{what}, after restoring it")
+    # A regular file that cannot be read (OSError from the open itself), also without relying on file modes.
+    run = clone(passed, tmp, "interior_unreadable")
+    real_load = vg.load_json_strict
+
+    def failing_load(path):
+        if path.name == "rev_0001.json":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_load(path)
+    with patched(vg, "load_json_strict", failing_load):
+        entries, errors = vg.receipt_entries(run)
+    assert not entries and "unreadable" in str(errors), errors
+    assert_closed_by_tampering(run, "an unreadable interior revision, after it became readable again")
     assert vg.apply(passed)["release_status"] == vg.APPROVED, "the untouched original was affected"
 
 
