@@ -27,15 +27,20 @@ is the authoritative checkpoint (revision_count, head_seq, head_sha256), replace
 each append and never rolled back; it is cross-checked against the count and head HANDOFF.json last recorded.
 
 Every entry point (verify/apply, status/evaluate, receipt_entries, add_inspections, attest and run_critic.py
---visual-pages via check_generation) takes the exclusive fcntl lock on 05_review/visual_receipts.lock and runs
+--visual-pages via locked_snapshot) takes the exclusive fcntl lock on 05_review/visual_receipts.lock and runs
 generation_guard() FIRST, before package_errors() and before any inspection precheck:
   * a binding that differs from the package record under the same generation id (including a malformed record, a
     mutated run_id or a changed HANDOFF.json package_sha256) writes DRIFT_DETECTED.json at once;
-  * a chain shorter than, longer than, missing revisions from or divergent from the checkpoint (or a checkpoint
-    behind HANDOFF.json) writes HISTORY_TAMPERED.json at once.
-Both markers are permanent: no agy, mock, vision or human call can append to or approve that generation again, and
-restoring the original bytes does not reopen it. Re-package to inspect again. Malformed, duplicate-key or
-re-ordered history also blocks and can never be extended.
+  * a chain shorter than, longer than, missing revisions from or divergent from the checkpoint, a checkpoint
+    behind HANDOFF.json, or a chain in which the head HANDOFF.json recorded is not an exact ancestor at its seq
+    (a forked replacement) writes HISTORY_TAMPERED.json at once.
+attest() and run_critic.py --visual-pages read the package and history once, in one lock hold (locked_snapshot),
+and never re-read HANDOFF.json unlocked; add_inspections() re-checks that snapshot against the file on disk under
+the lock and writes DRIFT_DETECTED.json on any mismatch. Any interior corruption load_chain() finds (malformed or
+duplicate-key revision, schema violation, broken predecessor hash, sequence gap, unexpected file) writes
+HISTORY_TAMPERED.json under the lock too. Both markers are permanent: no agy, mock, vision or human call can append
+to or approve that generation again, and restoring the original bytes does not reopen it. Re-package to inspect
+again.
 
 Only an inspection that saw every rendered page of every report counts: a vision adapter in images mode
 (run_critic.py --visual-pages) or a human at an interactive terminal. Every entry is re-derived on every check.
@@ -638,12 +643,6 @@ def _mark(folder: Path, marker: str, reasons: list[str], extra: dict) -> None:
             write_new_json(path, {"detected_utc": now_utc(), "reasons": list(reasons), **extra})
 
 
-def mark_drift(run: Path, package: dict, reasons: list[str]) -> None:
-    """Fail the generation closed permanently: the marker is never removed, so no later inspection counts."""
-    folder = safe_path(run, receipt_dir_rel(package), under="05_review")
-    _mark(folder, DRIFT_MARKER, reasons, {"package_sha256_seen": canonical_sha256(package)})
-
-
 def _generation_folder(run: Path, package) -> Path | None:
     """The receipt folder of the generation this package names, when that id can be identified safely."""
     generation = package.get("package_generation_id") if isinstance(package, dict) else None
@@ -685,9 +684,21 @@ def _drift_reasons(folder: Path, names, handoff: dict, package) -> list[str]:
     return []
 
 
+def _revision_is(folder: Path, seq: int, sha: str) -> bool:
+    """rev_<seq> exists, hashes to its own revision_sha256, holds that seq and has exactly the hash sha."""
+    try:
+        rev = load_json_strict(folder / f"rev_{seq:04d}.json")
+    except (OSError, ValueError):
+        return False
+    return isinstance(rev, dict) and rev.get("seq") == seq and rev.get("revision_sha256") == sha and \
+        canonical_sha256({k: v for k, v in rev.items() if k != "revision_sha256"}) == sha
+
+
 def _checkpoint_reasons(folder: Path, names, handoff: dict, generation: str) -> list[str]:
     """The on-disk chain must end exactly at the recorded checkpoint, and the checkpoint may not be behind the
-    revision count and head HANDOFF.json last recorded. Anything shorter, longer or divergent is tampering."""
+    revision count and head HANDOFF.json last recorded. Anything shorter, longer or divergent is tampering. The
+    head HANDOFF.json recorded must survive as an exact ancestor: a longer chain is only an append-only extension
+    if its revision at seq known - 1 is that recorded head (a forked replacement chain is not)."""
     seqs = _revision_seqs(names)
     try:
         head = load_json_strict(folder / HEAD_NAME)
@@ -708,22 +719,17 @@ def _checkpoint_reasons(folder: Path, names, handoff: dict, generation: str) -> 
                        f"{len(seqs)} remain")
     elif len(seqs) > count:
         reasons.append(f"receipt history holds {len(seqs)} revisions but the checkpoint records {count}")
-    else:
-        try:
-            rev = load_json_strict(folder / f"rev_{count - 1:04d}.json")
-            body_ok = isinstance(rev, dict) and canonical_sha256(
-                {k: v for k, v in rev.items() if k != "revision_sha256"}) == rev.get("revision_sha256")
-        except (OSError, ValueError):
-            rev, body_ok = None, False
-        if not body_ok or rev.get("revision_sha256") != head_sha or rev.get("seq") != count - 1:
-            reasons.append(f"the head revision rev_{count - 1:04d}.json diverges from the checkpoint head")
+    elif not _revision_is(folder, count - 1, head_sha):
+        reasons.append(f"the head revision rev_{count - 1:04d}.json diverges from the checkpoint head")
     recorded = handoff.get("visual_receipt") if isinstance(handoff.get("visual_receipt"), dict) else {}
     known, known_head = recorded.get("revisions"), recorded.get("head_revision_sha256")
     if type(known) is int and known > count:
         reasons.append(f"the checkpoint was rolled back: HANDOFF.json recorded {known} revisions, the checkpoint "
                        f"{count}")
-    elif type(known) is int and known == count and known_head is not None and known_head != head_sha:
-        reasons.append("the checkpoint head differs from the head HANDOFF.json recorded")
+    elif type(known) is int and known >= 1 and known_head is not None and \
+            not (isinstance(known_head, str) and _revision_is(folder, known - 1, known_head)):
+        reasons.append(f"the head HANDOFF.json recorded (revision {known - 1}) is not an exact ancestor of the "
+                       f"current chain: the history was replaced, not extended")
     return reasons
 
 
@@ -755,16 +761,68 @@ def generation_guard(run: Path, handoff: dict, package) -> list[str]:
 
 
 def check_generation(run: Path) -> list[str]:
-    """generation_guard under the exclusive lock, for callers (run_critic.py) that hold no lock yet."""
+    """generation_guard under the exclusive lock: a status probe only. Callers that go on to build an inspection
+    use locked_snapshot(), so they never re-read HANDOFF.json after the lock is released."""
     run = run.resolve()
     with receipts_lock(run):
         handoff, package = load_package(run)
         return generation_guard(run, handoff, package)
 
 
+def locked_snapshot(run: Path, after_guard=None) -> dict:
+    """Read and validate, in ONE hold of the exclusive receipts lock, everything an inspection is built from: the
+    generation guard first (markers persisted), then the package record, the rendered page hashes, the whole chain
+    and every earlier entry. Returns {"handoff", "package", "package_sha256", "entries"}. attest() and
+    run_critic.py --visual-pages work only from this snapshot and pass its package to add_inspections(), which
+    re-checks it against the file on disk under the lock and persists DRIFT_DETECTED.json on any mismatch.
+    after_guard(package), when given, runs inside the same hold right after the guard (attest's terminal check).
+    Raises ValueError when the history cannot be extended."""
+    run = run.resolve()
+    with receipts_lock(run):
+        handoff, package = load_package(run)
+        guard = generation_guard(run, handoff, package)
+        if guard:
+            raise ValueError(f"Visual receipt history cannot be extended: {guard}")
+        if after_guard is not None:
+            after_guard(package)
+        problems = package_errors(run, package)
+        if problems:
+            raise ValueError(f"Package record is invalid: {problems}")
+        if current_pages(run, package) != recorded_pages(package):
+            raise ValueError("Rendered pages differ from the packaged page hashes; re-package before inspecting")
+        entries, errors, _ = load_chain(run, package)
+        if errors:
+            raise ValueError(f"Visual receipt history cannot be extended: {errors}")
+        errors = history_errors(run, entries, package_bindings(package), parse_utc(package["created_utc"]))
+        if errors:
+            raise ValueError(f"Visual receipt history does not verify: {errors}")
+        return {"handoff": handoff, "package": package, "package_sha256": canonical_sha256(package),
+                "entries": entries}
+
+
+def persist_history_errors(run: Path, package, errors: list[str], drift: bool) -> None:
+    """Close the generation permanently for a history error (caller holds the exclusive lock): DRIFT_DETECTED.json
+    for binding drift, HISTORY_TAMPERED.json for any other corruption, so restoring the bytes never reopens it."""
+    folder = _generation_folder(run, package)
+    if not errors or folder is None or not folder.is_dir():
+        return
+    if drift:
+        _mark(folder, DRIFT_MARKER, errors, {"package_sha256_seen": canonical_sha256(package)})
+    else:
+        _mark(folder, TAMPER_MARKER, errors, {})
+
+
 def load_chain(run: Path, package: dict) -> tuple[list[dict], list[str], bool]:
     """(inspection entries in order, errors, drift). Any error means the history cannot be trusted: release
-    blocks and nothing may be appended. drift is True for same-generation package drift."""
+    blocks and nothing may be appended. drift is True for same-generation package drift. The caller holds the
+    exclusive receipts lock: any error (interior corruption, a broken predecessor hash, duplicate keys, a schema
+    violation, a sequence gap, an unexpected file, drift) is persisted as a permanent marker before returning."""
+    entries, errors, drift = _walk_chain(run, package)
+    persist_history_errors(run, package, errors, drift)
+    return entries, errors, drift
+
+
+def _walk_chain(run: Path, package: dict) -> tuple[list[dict], list[str], bool]:
     folder = safe_path(run, receipt_dir_rel(package), under="05_review")
     if not folder.is_dir():
         return [], ["the receipt genesis for this package generation is missing: re-package"], False
@@ -1170,27 +1228,37 @@ def unresolved_failures(entries: list[dict], pages: dict) -> tuple[list[dict], l
     return qualifying, open_fails
 
 
-def add_inspections(run: Path, new: list[dict], *, expected_package_sha256: str | None = None) -> dict:
+def add_inspections(run: Path, new: list[dict], *, expected_package_sha256: str | None = None,
+                    expected_package: dict | None = None) -> dict:
     """Append inspections to the current generation's history under the exclusive receipts lock. The generation
-    guard runs first (drift and checkpoint, persisted as permanent markers), then the package record, the whole
-    existing chain and every earlier entry are re-verified: broken, unreadable, shortened or drifted history is
-    never extended. Each revision is created exclusively, then the checkpoint advances. Nothing is overwritten."""
+    guard runs first (drift and checkpoint, persisted as permanent markers). expected_package (the locked_snapshot
+    package the inspection was built from) or expected_package_sha256 is then compared with the record on disk: a
+    mismatch is same-generation drift and is persisted as DRIFT_DETECTED.json in the snapshot's generation before
+    failing. Then the package record, the whole existing chain and every earlier entry are re-verified: broken,
+    unreadable, shortened or drifted history is never extended. Each revision is created exclusively, then the
+    checkpoint advances. Nothing is overwritten."""
     run = run.resolve()
+    if expected_package is not None:
+        expected_package_sha256 = canonical_sha256(expected_package)
     with receipts_lock(run):
         handoff, package = load_package(run)
         guard = generation_guard(run, handoff, package)
         if guard:
             raise ValueError(f"Visual receipt history cannot be extended: {guard}")
+        if expected_package_sha256 is not None and (canonical_sha256(package) != expected_package_sha256
+                                                    or handoff.get("package_sha256") != expected_package_sha256):
+            reasons = ["the package record on disk differs from the lock-verified snapshot the inspection was "
+                       "built from: same-generation package drift; re-package and inspect again"]
+            folder = _generation_folder(run, expected_package if expected_package is not None else package)
+            if folder is not None and folder.is_dir():
+                _mark(folder, DRIFT_MARKER, reasons, {"package_sha256_seen": canonical_sha256(package)})
+            raise ValueError(f"Visual receipt history cannot be extended: {reasons}")
         problems = package_errors(run, package)
         if problems:
             raise ValueError(f"Package record is invalid: {problems}")
-        if expected_package_sha256 is not None and canonical_sha256(package) != expected_package_sha256:
-            raise ValueError("The package record changed while the pages were being inspected; inspect again")
         if current_pages(run, package) != recorded_pages(package):
             raise ValueError("Rendered pages differ from the packaged page hashes; re-package before inspecting")
-        entries, errors, drift = load_chain(run, package)
-        if drift:
-            mark_drift(run, package, errors)
+        entries, errors, _ = load_chain(run, package)
         if errors:
             raise ValueError(f"Visual receipt history cannot be extended: {errors}")
         bindings, created = package_bindings(package), parse_utc(package["created_utc"])
@@ -1293,9 +1361,7 @@ def _evaluate(run: Path) -> dict:
         if guard:
             revisions = known
         else:
-            entries, chain_errors, drift_found = load_chain(run, package)
-            if drift_found:
-                mark_drift(run, package, chain_errors)
+            entries, chain_errors, drift_found = load_chain(run, package)     # persists its own markers
             revisions = known if chain_errors else len(entries) + 1
             if not chain_errors and type(known) is int and revisions < known:
                 chain_errors = [f"receipt history was shortened: {known} revisions were recorded, {revisions} remain"]
@@ -1416,21 +1482,20 @@ def attest(run: Path, inspector: str, verdict: str, notes: str, ask=input, inter
     if verdict not in (PASS, FAIL):
         raise ValueError("verdict must be PASS or FAIL")
     run = run.resolve()
-    guard = check_generation(run)
-    if guard:
-        raise ValueError(f"Visual receipt history cannot be extended: {guard}")
-    _, package = load_package(run)
-    fixture = package.get("fixture") is True
     tty = terminal_record()
-    if interactive is False or not (tty["interactive"] or (fixture and interactive is True)):
-        raise PermissionError("Human attestation needs an interactive terminal (stdin and stdout on a named tty). "
-                              "Agents and scripts cannot attest; the orchestrator uses run_critic.py --visual-pages "
-                              "for an adapter inspection.")
+
+    def require_terminal(package: dict) -> None:
+        fixture = package.get("fixture") is True if isinstance(package, dict) else False
+        if interactive is False or not (tty["interactive"] or (fixture and interactive is True)):
+            raise PermissionError("Human attestation needs an interactive terminal (stdin and stdout on a named "
+                                  "tty). Agents and scripts cannot attest; the orchestrator uses run_critic.py "
+                                  "--visual-pages for an adapter inspection.")
+    # One lock hold: guard first (markers persisted), then the terminal check, then package, pages and history.
+    # HANDOFF.json is never re-read unlocked; add_inspections re-checks this snapshot against disk.
+    snapshot = locked_snapshot(run, after_guard=require_terminal)
+    package, entries = snapshot["package"], snapshot["entries"]
     if not tty["interactive"]:
         tty = dict(tty, interactive=True)            # fixture-only override, visible in the record
-    entries, errors = receipt_entries(run)
-    if errors:
-        raise ValueError(f"Visual receipt history cannot be extended: {errors}")
     pages = recorded_pages(package)
     open_fails = unresolved_failures(entries, pages)[1]
     digest = canonical_sha256(pages)
@@ -1457,7 +1522,7 @@ def attest(run: Path, inspector: str, verdict: str, notes: str, ask=input, inter
     saved = _save_transcript(run, "human_attestation", handle, json.dumps(record, indent=2) + "\n")
     item = inspection(inspector, HUMAN, "images", pages, verdict, [notes] if notes else [], resolves=resolves,
                       open_failures=open_ids, inspector_kind="human", **saved, inspected_at_utc=record["attested_utc"])
-    return add_inspections(run, [item], expected_package_sha256=bindings["package_sha256"])
+    return add_inspections(run, [item], expected_package=package)
 
 
 # ------------------------------------------------------------------------------- shared reporter packaging

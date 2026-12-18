@@ -15,10 +15,14 @@ them with scripts/multiome_report.py (real figures and a real pdftoppm render) a
   g) packaging copies the agent instructions frozen at review and refuses a tampered frozen copy;
   h) Codex P0-1: same-generation drift (valid rewrite, mutated run_id, mutated package digest, malformed record)
      is persisted as DRIFT_DETECTED.json by whichever entry point sees it first (verify, attest,
-     run_visual_inspection, receipt_entries) and stays blocked after the original bytes are restored;
+     run_visual_inspection, receipt_entries) and stays blocked after the original bytes are restored; attest() and
+     run_visual_inspection() read HANDOFF.json only under the lock, and a run_id or generation id mutated after
+     that locked snapshot is persisted as drift by the locked append;
   i) Codex P0-2: the HISTORY_HEAD.json checkpoint is checked on every read and before every append: corrupt,
      shortened (the deleted-FAIL exploit, with agy, mock, vision and human, with and without verify), rolled-back,
-     reordered or spliced history writes HISTORY_TAMPERED.json and stays blocked; concurrent PASS + FAIL writers
+     reordered or spliced history writes HISTORY_TAMPERED.json and stays blocked; a forked replacement chain longer
+     than the head HANDOFF.json recorded (that head no longer an exact ancestor) and interior corruption of a
+     non-head revision are persisted the same way; concurrent PASS + FAIL writers
      never lose the FAIL, in every ordering;
   j) Codex P0-3: entries are re-derived from invocation records bound to run_id, generation, package digest and
      exact page hashes; {} / bare-verdict transcripts, reuse, and a generation 1 transcript replayed against
@@ -38,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import shutil
@@ -679,6 +684,137 @@ def test_same_generation_drift(tmp: Path) -> None:
     assert vg.evaluate(base)["release_status"] == vg.APPROVED, "the untouched original was affected"
 
 
+@contextlib.contextmanager
+def patched(owner, name: str, value):
+    original = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        setattr(owner, name, original)
+
+
+@contextlib.contextmanager
+def lock_audit():
+    """Record, for every load_package() call, whether the receipts lock is held at that moment."""
+    depth, reads = [0], []
+    real_lock, real_load = vg.receipts_lock, vg.load_package
+
+    @contextlib.contextmanager
+    def counting_lock(run, exclusive=True):
+        with real_lock(run, exclusive):
+            depth[0] += 1
+            try:
+                yield
+            finally:
+                depth[0] -= 1
+
+    def audited_load(run):
+        reads.append(depth[0] > 0)
+        return real_load(run)
+    with patched(vg, "receipts_lock", counting_lock), patched(vg, "load_package", audited_load):
+        yield reads
+
+
+def mutate_after_snapshot(run: Path, change):
+    """Wrap locked_snapshot so the HANDOFF.json package is mutated the moment the lock is released, i.e. between
+    the initial check and any later package read. Returns (wrapper, originals) where originals collects the bytes."""
+    real, originals = vg.locked_snapshot, []
+
+    def wrapper(*args, **kwargs):
+        snap = real(*args, **kwargs)
+        originals.append(edit_handoff(run, change))
+        return snap
+    return wrapper, originals
+
+
+FAKE_TTY = {"interactive": True, "stdin_isatty": True, "stdout_isatty": True, "tty_name": "/dev/ttys042"}
+OTHER_RUN_ID = "2026-12-15_SOMEONE_ELSE"
+OTHER_GENERATION = "e" * 32
+
+
+def test_no_unlocked_reload(tmp: Path) -> None:
+    """h, Codex P0-1 (Commit 6): attest() and run_visual_inspection() read HANDOFF.json only under the exclusive
+    lock, from one locked_snapshot(). A run_id mutated right after that snapshot, or the generation id swapped
+    while the page prompt / adapter call is running, is persisted as DRIFT_DETECTED.json by add_inspections() under
+    the lock, and restoring the original bytes stays blocked."""
+    import argparse as _argparse
+    import run_critic
+    base = approved_run(tmp, "RELOAD")
+    pages = pages_of(base)
+    digest = vg.canonical_sha256(pages)[:8]
+    set_run_id = lambda h: h["package"].__setitem__("run_id", OTHER_RUN_ID)          # noqa: E731
+    set_generation = lambda h: h["package"].__setitem__("package_generation_id", OTHER_GENERATION)  # noqa: E731
+
+    def attest_with(run, ask=lambda _: digest):
+        with contextlib.redirect_stdout(io.StringIO()), patched(vg, "terminal_record", lambda: dict(FAKE_TTY)):
+            return vg.attest(run, "Dr Reviewer", "PASS", "", ask=ask)
+
+    # Baseline on an untouched copy: a simulated terminal attests, and every package read happens under the lock.
+    run = clone(base, tmp, "reload_ok")
+    with lock_audit() as reads:
+        attest_with(run)
+    assert reads and all(reads), f"attest() read HANDOFF.json without the lock: {reads}"
+    assert vg.apply(run)["release_status"] == vg.APPROVED
+
+    # attest(): run_id mutated between the initial check and the package read.
+    run = clone(base, tmp, "reload_attest_run_id")
+    wrapper, originals = mutate_after_snapshot(run, set_run_id)
+    with lock_audit() as reads, patched(vg, "locked_snapshot", wrapper):
+        try:
+            attest_with(run)
+        except ValueError as exc:
+            assert "drift" in str(exc), exc
+        else:
+            raise AssertionError("attest() appended to a package whose run_id changed after the check")
+    assert reads and all(reads), f"attest() read HANDOFF.json without the lock: {reads}"
+    (run / vg.HANDOFF_REL).write_bytes(originals[0])
+    assert_closed_by_drift(run, "attest: run_id mutated after the check")
+
+    # attest(): generation id swapped while the human looks at the pages (the guard of the new id sees no
+    # history; only the snapshot comparison catches it, and it closes the snapshot's generation).
+    run = clone(base, tmp, "reload_attest_generation")
+    held = []
+
+    def swap_during_prompt(_):
+        held.append(edit_handoff(run, set_generation))
+        return digest
+    try:
+        attest_with(run, ask=swap_during_prompt)
+    except ValueError as exc:
+        assert "drift" in str(exc), exc
+    else:
+        raise AssertionError("attest() appended after the package generation was swapped")
+    (run / vg.HANDOFF_REL).write_bytes(held[0])
+    assert_closed_by_drift(run, "attest: generation swapped during the prompt")
+
+    # run_visual_inspection(): the same two mutations, with a stub vision adapter.
+    args = _argparse.Namespace(gemini_adapter="agy", gemini_model="m", gemini_effort="high", codex_adapter="codex",
+                               codex_model="m", codex_effort="high", reviewer_timeout=30)
+    for tag in ("run_id_after_check", "generation_during_adapter"):
+        run = clone(base, tmp, f"reload_critic_{tag}")
+        held = []
+
+        def stub_adapter(*a, images=(), **k):
+            if tag == "generation_during_adapter":
+                held.append(edit_handoff(run, set_generation))
+            return 0, vg.review_text(pages), ""
+        wrapper, originals = mutate_after_snapshot(run, set_run_id)
+        snapshot_hook = wrapper if tag == "run_id_after_check" else vg.locked_snapshot
+        with lock_audit() as reads, patched(vg, "locked_snapshot", snapshot_hook), \
+                patched(run_critic, "invoke_adapter", stub_adapter):
+            try:
+                run_critic.run_visual_inspection(run, args)
+            except ValueError as exc:
+                assert "drift" in str(exc), (tag, exc)
+            else:
+                raise AssertionError(f"run_visual_inspection appended after {tag}")
+        assert reads and all(reads), f"run_visual_inspection read HANDOFF.json without the lock: {reads}"
+        (run / vg.HANDOFF_REL).write_bytes((originals or held)[0])
+        assert_closed_by_drift(run, f"run_visual_inspection: {tag}")
+    assert vg.evaluate(base)["release_status"] == vg.APPROVED, "the untouched original was affected"
+
+
 def concurrent_add(run: Path, entries: list[dict], start_at: float) -> list[subprocess.Popen]:
     """Start one process per entry; each waits for start_at, then appends its entry under the receipts lock."""
     code = ("import json, sys, time; sys.path.insert(0, %r); import visual_gate as vg; "
@@ -822,6 +958,90 @@ def test_history_integrity(tmp: Path) -> None:
     state = vg.apply(race)
     assert state["visual_inspection"] == vg.FAIL and state["release_status"] == vg.BLOCKED, state
     assert second_id in str(state["visual_receipt"]["reasons"]) and len(history) == 4, state
+
+
+def test_forked_and_interior(tmp: Path) -> None:
+    """i, Codex P0-2 (Commit 6): the head HANDOFF.json recorded must be an exact ancestor of a longer chain, and
+    interior corruption found by any read is persisted as HISTORY_TAMPERED.json."""
+    base = approved_run(tmp, "FORK")
+    rel = vg.receipt_dir_rel(vg.load_package(base)[1])
+    generation = vg.load_package(base)[1]["package_generation_id"]
+    # (a) Codex's forked-chain exploit: vision PASS -> vision FAIL -> replace the FAIL revision with TWO valid
+    # text-only revisions and advance HISTORY_HEAD.json, leaving HANDOFF.json with the FAIL head (count 3).
+    failed = clone(base, tmp, "fork_failed")
+    vg.add_inspections(failed, [critic(failed, "gemini", "gemini-api", "FAIL", findings=["legend clipped"])])
+    assert vg.apply(failed)["visual_inspection"] == vg.FAIL
+    receipt = json.loads((failed / vg.HANDOFF_REL).read_text())["visual_receipt"]
+    fail_sha = json.loads((failed / rel / "rev_0002.json").read_text())["revision_sha256"]
+    assert receipt["revisions"] == 3 and receipt["head_revision_sha256"] == fail_sha, receipt
+    # A genuine append-only extension past what HANDOFF.json recorded (an append that stopped before HANDOFF.json
+    # was updated) still contains the recorded head at seq 2, and is accepted.
+    extended = clone(failed, tmp, "fork_genuine_extension")
+    vg.add_inspections(extended, [raw_attempt(extended, "agy")])
+    edit_handoff(extended, lambda h: h.__setitem__("visual_receipt", receipt))
+    state = vg.evaluate(extended)
+    assert state["visual_receipt"]["status"] == "FAILED" and state["visual_receipt"]["revisions"] == 4, state
+    assert not (extended / rel / vg.TAMPER_MARKER).is_file(), "a genuine extension was reported as tampering"
+    for verify_with in ("cli", "receipt_entries", "add_inspections"):
+        run = clone(failed, tmp, f"fork_{verify_with}")
+        fail_bytes = (run / rel / "rev_0002.json").read_bytes()
+        (run / rel / "rev_0002.json").unlink()
+        forge_revision(run, raw_attempt(run, "agy"))
+        forge_revision(run, raw_attempt(run, "mock"))
+        head = json.loads((run / rel / vg.HEAD_NAME).read_text())
+        assert head["revision_count"] == 4 and head["head_sha256"] != fail_sha, head
+        checkpoint = (run / rel / vg.HEAD_NAME).read_bytes()
+        if verify_with == "cli":
+            result = cli(run, "verify")
+            assert result.returncode == 3 and "ancestor" in result.stdout, result.stdout
+        elif verify_with == "receipt_entries":
+            entries, errors = vg.receipt_entries(run)
+            assert not entries and "ancestor" in str(errors), errors
+        else:
+            try:
+                vg.add_inspections(run, [raw_attempt(run, "vision")])
+            except ValueError as exc:
+                assert "ancestor" in str(exc), exc
+            else:
+                raise AssertionError("a vision PASS was appended to a forked chain")
+        assert (run / rel / vg.HEAD_NAME).read_bytes() == checkpoint, "the checkpoint was rewritten"
+        assert_closed_by_tampering(run, f"forked chain ({verify_with})")
+        for name in ("rev_0002.json", "rev_0003.json"):
+            (run / rel / name).unlink()
+        (run / rel / "rev_0002.json").write_bytes(fail_bytes)
+        vg.write_checkpoint(run / rel, generation, 3, fail_sha)
+        assert_closed_by_tampering(run, f"forked chain ({verify_with}) after restoring the original history")
+    # (b) Interior corruption: rev_0001 broken while rev_0002 (the head) is intact, so the checkpoint matches.
+    # Each variant is seen first by a verification read or by an inspection read, then restored: still blocked.
+    passed = clone(base, tmp, "interior_base")
+    vg.add_inspections(passed, [critic(passed, "codex", "codex", "PASS")])
+    assert vg.apply(passed)["release_status"] == vg.APPROVED
+    good = (passed / rel / "rev_0001.json").read_bytes()
+
+    def rehashed(change):
+        body = json.loads(good)
+        change(body)
+        body.pop("revision_sha256")
+        body["revision_sha256"] = vg.canonical_sha256(body)
+        return json.dumps(body).encode()
+    variants = {"truncated": good[: len(good) // 2],
+                "duplicate_keys": good.replace(b'"seq": 1', b'"seq": 1, "seq": 1', 1),
+                "hash_mismatch": good.replace(b'"kind": "inspection"', b'"kind": "inspection "', 1),
+                "schema": rehashed(lambda b: b.__setitem__("schema", "visual_receipt_revision/3")),
+                "predecessor": rehashed(lambda b: b.__setitem__("previous_revision_sha256", "0" * 64))}
+    for n, (variant, broken) in enumerate(variants.items()):
+        run = clone(passed, tmp, f"interior_{variant}")
+        (run / rel / "rev_0001.json").write_bytes(broken)
+        if n % 2 == 0:
+            result = cli(run, "verify")
+            assert result.returncode == 3 and "receipt=TAMPERED" in result.stdout, (variant, result.stdout)
+        else:
+            entries, errors = vg.receipt_entries(run)
+            assert not entries and errors, (variant, errors)
+        assert (run / rel / vg.TAMPER_MARKER).is_file(), f"{variant}: interior corruption was not persisted"
+        (run / rel / "rev_0001.json").write_bytes(good)
+        assert_closed_by_tampering(run, f"interior {variant} after restoring rev_0001")
+    assert vg.apply(passed)["release_status"] == vg.APPROVED, "the untouched original was affected"
 
 
 def repackage(run: Path) -> None:
@@ -1058,7 +1278,9 @@ def self_test() -> int:
         test_fail_not_masked(second)
         test_frozen_instructions(tmp)
         test_same_generation_drift(tmp)
+        test_no_unlocked_reload(tmp)
         test_history_integrity(tmp)
+        test_forked_and_interior(tmp)
         test_transcripts_reparsed(tmp)
         test_scientific_reverified(tmp)
         test_render_locks(tmp)

@@ -806,24 +806,17 @@ def run_visual_inspection(run_dir: Path, args) -> tuple[int, dict]:
     adapters are not invoked and are recorded as unable to satisfy inspection. Every adapter call is saved once as
     an invocation record bound to run_id, package_generation_id, the canonical package digest and the exact page
     hashes shown (visual_gate.transcript_record), and parsed by visual_gate.parse_visual_review, the parse verify
-    repeats. The generation guard (drift / history checkpoint) runs first and persists its markers. The append
-    happens under the receipts lock and only if the package record is unchanged since the pages were frozen. Exit
+    repeats. Everything is read from one visual_gate.locked_snapshot() (the generation guard first, persisting its
+    markers, then package, pages, chain and entries, all in one hold of the exclusive lock); HANDOFF.json is never
+    re-read unlocked. The append happens under the lock and only if the record on disk still equals the snapshot;
+    a mismatch is persisted as DRIFT_DETECTED.json. Exit
     0 only when the recomputed release_status is APPROVED or FIXTURE_ONLY; 3 when release remains blocked."""
     run_dir = run_dir.resolve()
-    guard = visual_gate.check_generation(run_dir)        # drift / tampering, persisted before any other check
-    if guard:
-        raise ValueError(f"Visual receipt history cannot be extended: {guard}")
-    _, package = visual_gate.load_package(run_dir)
-    problems = visual_gate.package_errors(run_dir, package)
-    if problems:
-        raise ValueError(f"Package record is invalid: {problems}")
-    package_sha = visual_gate.canonical_sha256(package)
+    # One hold of the receipts lock: guard (markers persisted first), package, pages, chain and entries. Nothing
+    # below re-reads HANDOFF.json; add_inspections re-checks this snapshot against disk under the lock.
+    snapshot = visual_gate.locked_snapshot(run_dir)
+    package, prior = snapshot["package"], snapshot["entries"]
     recorded = visual_gate.recorded_pages(package)
-    if visual_gate.current_pages(run_dir, package) != recorded:
-        raise ValueError("Rendered pages differ from the packaged page hashes; re-package before inspecting")
-    prior, errors = visual_gate.receipt_entries(run_dir)
-    if errors:
-        raise ValueError(f"Visual receipt history cannot be extended: {errors}")
     open_fails = visual_gate.unresolved_failures(prior, recorded)[1]
     open_ids = [f["inspection_id"] for f in open_fails]
     inspections = []
@@ -854,7 +847,7 @@ def run_visual_inspection(run_dir: Path, args) -> tuple[int, dict]:
             inspections.append(visual_gate.adapter_inspection(run_dir, name, adapter, mode, frozen, raw, open_ids,
                                                               rc=rc, stderr=stderr, model=model, effort=effort,
                                                               package=package))
-    visual_gate.add_inspections(run_dir, inspections, expected_package_sha256=package_sha)
+    visual_gate.add_inspections(run_dir, inspections, expected_package=package)
     state = visual_gate.apply(run_dir)
     return (0 if state["release_status"] in visual_gate.RELEASED else 3), state
 
