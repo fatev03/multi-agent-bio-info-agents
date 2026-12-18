@@ -188,6 +188,31 @@ def supporting_files(out, gate):
         f"## Limitations\n{summary['caveat']} See analyst_vs_critic_log.md and 04_results/runtime.json.\n")
 
 
+def integration_parents(run, out, cfg, gate, approved):
+    """One harmonization-manifest entry per reviewed assay and cell type, read from the copied descriptors.
+    Nothing is rebuilt here: every descriptor must be the file approved at Gate A."""
+    parents = []
+    for path in sorted((out / "04_results/integration_views").glob("pb_*/*.view.json")):
+        rel = path.relative_to(out).as_posix()
+        if approved.get(f"run/{rel}") != sha256(path):
+            raise ValueError(f"Unreviewed integration view {rel}")
+        view = read(path)
+        for item in (view["matrix"], view["metadata"]):
+            if approved.get(f"run/{item['path']}") != item["sha256"] or sha256(out / item["path"]) != item["sha256"]:
+                raise ValueError(f"Integration view {rel} names an unreviewed file {item['path']}")
+        parents.append({
+            "assay_id": f"{cfg['accession']}.{view['group_id']}.{view['assay']}", "modality": cfg["modality"],
+            "run_dir": str(run), "unit_column": "donor", "primary_table": view["matrix"]["path"],
+            "primary_table_sha256": view["matrix"]["sha256"], "primary_table_format": "csv",
+            "donor_view": {"path": rel, "sha256": sha256(path), "assay": view["assay"]},
+            "stage2_gate_file": f"05_review/critic_gate_stage2_r{gate['round']}.json",
+            "stage2_bundle_sha256": gate["bundle_sha256"], "contrast_numerator": cfg["contrast"]["numerator"],
+            "contrast_denominator": cfg["contrast"]["denominator"]})
+    if not parents:
+        raise ValueError("No reviewed donor-level integration view. Rerun the model step in a fresh run")
+    return parents
+
+
 def package(run, cfg, gate):
     rev = run / "05_review"
     manifest = read(rev / f"evidence_manifest_stage2_r{gate['round']}.json")
@@ -209,19 +234,17 @@ def package(run, cfg, gate):
         shutil.copyfile(run / "execution_plan.json", out / "execution_plan.json")
         supporting_files(out, gate)
         report(out, cfg, gate)
-        primary = next(m for m in read(out / "02_qc_and_prep/matrix_registry.json")["matrices"] if m.get("canonical"))
-        parent = {"assay_id": cfg["accession"], "modality": cfg["modality"], "run_dir": str(run),
-                  "unit_column": "donor", "primary_table": primary["path"], "primary_table_sha256": primary["sha256"],
-                  "stage2_gate_file": f"05_review/critic_gate_stage2_r{gate['round']}.json",
-                  "stage2_bundle_sha256": gate["bundle_sha256"], "contrast_numerator": cfg["contrast"]["numerator"],
-                  "contrast_denominator": cfg["contrast"]["denominator"]}
+        registry = read(out / "02_qc_and_prep/matrix_registry.json")
+        canonical = {**next(m for m in registry["matrices"] if m.get("canonical")), "unit_level": registry["unit_level"]}
+        parents = integration_parents(run, out, cfg, gate, {i["path"]: i["sha256"] for i in manifest["files"]})
         cells = pd.read_csv(run / "02_qc_and_prep/cell_qc.csv", dtype={"donor": str}, usecols=["donor"])
         figures = visual_gate.figures_from_specs(
             run, out, FIGURES, n_independent_donors=int(cells.donor.nunique()),
             donor_count_source="02_qc_and_prep/cell_qc.csv: distinct donor IDs at intake",
             synthetic=gate["fixture"])
-        fields = {"schema_version": "1.0", "study_id": cfg["accession"], "run_id": run.name,
-                  "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE", "integration_parent": parent,
+        fields = {"schema_version": "1.1", "study_id": cfg["accession"], "run_id": run.name,
+                  "gate_a": gate["gate_status"], "gate_b": "NOT_APPLICABLE",
+                  "canonical_matrix": canonical, "integration_parents": parents,
                   "approved_scientific_claims": [], "scientific_question": cfg["question"],
                   "qc_report": "QC_Report.pdf", "differential_expression": "04_results/differential_expression.csv"}
         return visual_gate.seal_handoff(

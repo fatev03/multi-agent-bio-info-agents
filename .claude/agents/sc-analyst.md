@@ -126,8 +126,16 @@ warnings before interpreting estimates.
 For paired cells, dsb uses two-cluster k-means with optional isotypes. Seurat
 WNN combines RNA and non-control ADT PCs. wnn_weights.csv supplies the row
 and column order of wnn_graph.mtx (weighted shared nearest neighbors).
-Neighborhoods and protein values are descriptive. Keep supplied cell types
-fixed for donor DE. Separate downstream integration requires its own Gate B.
+Neighborhoods and protein values are descriptive. Isotype controls inform
+normalization and are absent from adt_normalized.csv. Keep supplied cell types
+fixed for donor DE.
+
+The model step also writes one donor-level view per fitted cell type under
+04_results/integration_views/pb_NNN/ for a later matched integration. rna.csv
+is log2(1 + CPM) of the pseudobulk sums, adt.csv the mean normalized
+non-control ADT per donor, donors.csv the shared ledger. Each *.view.json
+(schemas/integration_donor_view.schema.json) binds its sources. A donor without
+cells of a type is absent. The registry stays at cell level. Never edit a view. Separate downstream integration requires its own Gate B.
 
 ## Review and handoff
 
@@ -135,7 +143,8 @@ The orchestrator owns independent review. Use only authorized evidence.
 The handoff command checks the latest approval, reviewed hashes and numerical
 claims before creating final_handoff/ with QC_Report.pdf. Inspect rendered
 pages and critic caveats before release. A Stage 2 package has no interpreted
-Stage 4 claims.
+Stage 4 claims. HANDOFF.json (schema 1.1) lists one integration_parents[] entry
+per reviewed assay and cell type, ready for a Stage 3 manifest.
 
 ```sh
 # Gate A (scripts/run_critic.py) is run by the orchestrator, in the background; never here.

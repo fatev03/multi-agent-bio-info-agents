@@ -35,9 +35,19 @@ def parent_unit_sets(upstream_runs, resolve):
     for entry in upstream_runs:
         ids, column = vi.unit_ids(resolve(entry), entry)
         if not ids or not column:
-            raise ValueError(f"{entry.get('assay_id')}: parent 01_download/samples.csv has no unit column")
-        out[entry["assay_id"]] = (set(ids), f"{entry['run_dir']}/01_download/samples.csv: distinct {column}")
+            raise ValueError(f"{entry.get('assay_id')}: parent has no verifiable unit column")
+        view = entry.get("donor_view")
+        ledger = f"{Path(view['path']).parent.as_posix()}/donors.csv" if view else "01_download/samples.csv"
+        out[entry["assay_id"]] = (set(ids), f"{entry['run_dir']}/{ledger}: distinct {column}")
     return out
+
+
+def parent_label(upstream_runs):
+    """Count studies by resolved run directory: the RNA and ADT views of one CITE-seq run are one study, however
+    each entry spells the path."""
+    from validate_integration import ROOT, resolve_run
+    runs, views = len({resolve_run(e, ROOT) for e in upstream_runs}), len(upstream_runs)
+    return f"{views} parent studies" if runs == views else f"{views} views from {runs} parent studies"
 
 
 def donor_count(regime, attrition, parent_units):
@@ -189,7 +199,11 @@ def proposal(lock, audit, metrics):
     doc, plan = lock["manifest"],lock["decision"]
     title, summary, caption, caveat = narrative(lock,metrics)
     parents = "\n".join(f"- {p['assay_id']} / {p['contrast_numerator']} versus {p['contrast_denominator']}"
-                        for p in doc["upstream_runs"])
+                        + (f" / donor-level {p['donor_view']['assay']} view {p['donor_view']['path']}"
+                           if p.get("donor_view") else "") for p in doc["upstream_runs"])
+    label = parent_label(doc["upstream_runs"])
+    if "views" in label:
+        parents += f"\n\n{label}. Views of one run are assays of the same study, not independent evidence."
     decisions = ", ".join(audit["caveats"]) or "None"
     return f"""# Gate B / {doc['integration_id']}
 
@@ -238,17 +252,18 @@ def schematic(lock, attrition):
         <text x="320" y="39">{start-retained:,} excluded</text>
         <rect x="574" width="216" height="62" rx="6" fill="#e6f3f4"/>
         <text x="590" y="39">{retained:,} retained</text></g>''')
+    across = parent_label(lock["manifest"]["upstream_runs"])
     return f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Integration flow</title><style>body{{margin:6vw auto;padding:0 4vw;max-width:870px;background:#fff;color:#122f46;
 font:18px/1.5 system-ui}}h1{{line-height:1.15}}text{{fill:#122f46;font-size:18px}}.name,b{{fill:#006e67;color:#006e67;
 font-weight:700}}svg{{width:100%}}footer{{border-top:3px solid #006e67;padding:1em 0}}</style>
 <body><b>{"SYNTHETIC / TEST_PASS" if lock["fixture"] else "GATE B / PASS"}</b>
-<h1>How the analysis set was formed</h1><p>Each row traces one approved parent. Boxes show steps at equal size.</p>
+<h1>How the analysis set was formed</h1><p>Each row traces one approved {"view" if "view" in across else "parent"}. Boxes show steps at equal size.</p>
 <svg viewBox="0 0 820 {115*len(cards)+34}" role="img" aria-labelledby="label">
 <title id="label">Input features, exclusions and retained features per study</title>
 <defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto">
 <path d="M0 0L6 3L0 6Z" fill="#006e67"/></marker></defs>{''.join(cards)}</svg>
-<footer><b>{lock['common']:,} shared {escape(attrition['common_unit'])}</b> across {len(cards)} parents.
+<footer><b>{lock['common']:,} shared {escape(attrition['common_unit'])}</b> across {across}.
 Regime {escape(attrition['regime'])}.</footer></body></html>'''
 
 
@@ -286,7 +301,7 @@ def report(run, dest, lock, record):
 
     line("Cohort and assay review",23,bold=True)
     line(doc["question"],12)
-    line(f"{len(counts['views'])} parent studies   /   {counts['common']:,} common {counts['common_unit']}",13,TEAL,True,8)
+    line(f"{parent_label(doc['upstream_runs'])}   /   {counts['common']:,} common {counts['common_unit']}",13,TEAL,True,8)
     for name,c in counts["views"].items():
         detail = f"   /   {c['unmatched']} unmatched donors" if "unmatched" in c else ""
         line(f"{name}   /   {c['retained']:,} of {c['input']:,} features retained{detail}")
@@ -348,6 +363,7 @@ def package(run, dest, lock, record, reviewed, parent_units=None):
               "approved_scientific_claims": [], "scientific_question": doc["question"],
               "qc_report": "Integration_Report.pdf", "schematic": "integration_schematic.html",
               "upstream_runs": [{k: e.get(k) for k in ("assay_id", "modality", "run_dir", "stage2_bundle_sha256")}
+                                | ({"donor_view": e["donor_view"]} if e.get("donor_view") else {})
                                 for e in doc["upstream_runs"]]}
     return visual_gate.seal_handoff(
         run, dest, gate=record, figures=figures, handoff_fields=fields,

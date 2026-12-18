@@ -88,6 +88,7 @@ class View:
     meta: pd.DataFrame
     cells: dict | None = None
     depth: pd.Series | None = None
+    donor_level: bool = False  # an exported integration view: cell-level weights never apply
 
 
 def rho(a, b):
@@ -163,7 +164,8 @@ def read_views(name, path, metadata=None, unit=None, subset=False):
     if path.suffix not in (".h5ad", ".h5mu"):
         x = table(path)
         frame = align(x.columns, extra, subset=subset) if extra is not None else pd.DataFrame(index=x.columns)
-        return [View(name, x, canonical_meta(frame, unit))]
+        return [View(name, x, canonical_meta(frame, unit),
+                     donor_level=path.with_name(path.stem + ".view.json").is_file())]
     if path.suffix == ".h5ad":
         import anndata as ad
         data = ad.read_h5ad(path)
@@ -517,13 +519,34 @@ def named(entries):
     return mapping
 
 
-def stage_views(directory, project):
+NO_CELL_WEIGHTS = "Cell-level WNN weights cannot describe donor-level views. Remove them from this analysis"
+
+
+def donor_view(entry, project, fixture=False):
+    """A reviewed single-cell donor view as one View. The shared resolver loads the matrix and its donor ledger
+    together. No metadata column is guessed, and no cells or WNN weights are attached."""
+    from validate_integration import resolve_donor_view
+    v = resolve_donor_view(entry, project, fixture)
+    x = pd.DataFrame(v.values, index=ids(v.features, "features"), columns=ids(v.donors, "donor IDs"), dtype=float)
+    meta = pd.DataFrame(v.ledger, index=x.columns)
+    return View(entry["assay_id"], x, canonical_meta(meta, "donor"), donor_level=True)
+
+
+def stage_views(directory, project, fixture=False):
+    """Views of a Stage 3 manifest. The manifest schema and each parent's recorded identity choose the loader, so a
+    single-cell parent without a donor view is an error and never read as an ordinary table."""
+    from validate_integration import needs_donor_view, schema_errors
     manifest = json.loads((directory / "04_results/harmonization_manifest.json").read_text())
+    problems = schema_errors(manifest)
+    require(not problems, "; ".join(problems))
     views, weights = [], {}
     for entry in manifest["upstream_runs"]:
         root = project / entry["run_dir"]
         path = root / entry["primary_table"]
         name = entry["assay_id"]
+        if needs_donor_view(entry, project, manifest["regime"], fixture):
+            views.append(donor_view(entry, project, fixture))
+            continue
         cells = path.suffix in (".h5ad", ".h5mu")
         meta = None if cells else root / "01_download/samples.csv"
         views.extend(read_views(name, path, meta, entry.get("unit_column")))
@@ -533,6 +556,7 @@ def stage_views(directory, project):
     local = directory / "04_results/wnn_weights.csv"
     if local.is_file():
         weights["integration"] = local
+    require(not (weights and any(v.donor_level for v in views)), NO_CELL_WEIGHTS)
     return views, weights, manifest["regime"] in ("B1", "B2", "B3", "B3_unpaired")
 
 
@@ -545,7 +569,7 @@ def analyze(args):
     else:
         if args.integration_dir:
             require(not (args.metadata or args.independent), "Stage 3 manifest supplies metadata and pairing")
-            views, weights, paired = stage_views(args.integration_dir, args.project_root)
+            views, weights, paired = stage_views(args.integration_dir, args.project_root, args.fixture)
         else:
             paths, weights, paired = named(args.view), {}, not args.independent
             common = args.metadata and len(args.metadata) == 1 and "=" not in args.metadata[0]
@@ -553,6 +577,7 @@ def analyze(args):
             require(set(meta) <= set(paths), "Unrecognized metadata view")
             views = [v for k, path in paths.items() for v in read_views(k, path, meta.get(k), subset=bool(common))]
         if args.wnn_weights:
+            require(not any(v.donor_level for v in views), NO_CELL_WEIGHTS)
             weights["provided"] = args.wnn_weights
         ids([v.name for v in views], "view names")
         integrate(views, args.scale, paired, weights, report)
@@ -614,6 +639,7 @@ def main(argv=None):
     audit.add_argument("--metadata", "--meta", action="append", help="Shared CSV or repeat NAME=FILE")
     audit.add_argument("--independent", action="store_true", help="Do not match donors across independent cohorts")
     audit.add_argument("--wnn-weights", type=Path)
+    audit.add_argument("--fixture", action="store_true", help="Accept mock TEST_PASS parents of donor views")
     for cmd in (raw_cmd, audit):
         cmd.add_argument("--scale", choices=["linear", "log2"], default="linear")
         cmd.add_argument("--out", type=Path, required=True, help="New directory for report.json and report.md")
@@ -731,10 +757,16 @@ def self_test():
             folder.mkdir(parents=True)
             meta.to_csv(folder / "samples.csv", index=False)
             x.to_csv(folder / "x.csv")
-            entries.append(dict(run_dir=assay, assay_id=assay, primary_table="01_download/x.csv"))
+            entries.append(dict(run_dir=assay, assay_id=assay, primary_table="01_download/x.csv",
+                                modality="bulk_rnaseq", stage2_gate_file="05_review/critic_gate_stage2_r1.json",
+                                stage2_bundle_sha256="0"*64, primary_table_sha256="0"*64,
+                                contrast_numerator="b", contrast_denominator="a"))
         (root / "04_results").mkdir()
         (root / "04_results/harmonization_manifest.json").write_text(json.dumps(
-            dict(upstream_runs=entries, regime="B1")))
+            dict(schema_version="1.0", integration_id="self_test", question="Do the two assays share factors?",
+                 regime="B1", engine="MOFA2", engine_version="1.0", container="MultiAssayExperiment",
+                 upstream_runs=entries, donor_overlap_audit=dict(
+                     pairing="matched", n_shared_units=12, cross_layer_donor_correlation=True))))
         check("manifest", ["integration-audit", "--project-root", root, "--integration-dir", root])
 
         for stress in (False, True):

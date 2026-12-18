@@ -48,6 +48,8 @@ def exercise(root):
     from run_sc import (D, Q, OUT, REV, DE, FORMATS, ROOT, approve, critic, handoff, load, model, prepare,
                         pseudobulk, read_pair, require, save, sha256)
 
+    from validate_integration import verify_upstream
+
     def blocked(action, reason):
         try:
             action()
@@ -134,6 +136,17 @@ def exercise(root):
                 require(("dsb" if bg else "CLR fallback") in summary["adt"], "Wrong ADT strategy")
                 require(mmread(out / "wnn_graph.mtx").shape == (319, 319), "Invalid WNN")
                 artifacts.extend(out / name for name in ("adt_normalized.csv", "wnn_weights.csv", "wnn_graph.mtx"))
+                header = (out / "adt_normalized.csv").read_text().split("\n", 1)[0]
+                require("CD0" in header and "IgG" not in header, "Isotype control in the normalized ADT output")
+            views = sorted((out / "integration_views").rglob("*.*"))
+            names = [*(["adt.csv", "adt.view.json"] if mod == "citeseq" else []), "donors.csv", "rna.csv", "rna.view.json"]
+            require([p.name for p in views] == names*2, "Unexpected donor views")
+            registry = load(q / "matrix_registry.json")
+            require(registry["unit_level"] == "cell" and registry["matrices"][-1]["path"].endswith(FORMATS[mod]),
+                    "Cell-level registry changed")
+            for p in views:
+                require("IgG" not in p.read_text() or p.name == "adt.view.json", "Isotype control in a donor view")
+            artifacts.extend(p for p in views if p.suffix == ".csv")
             hashes = [sha256(p) for p in artifacts]
             if i:
                 require(seen[tag] == hashes, f"Non-reproducible {tag} outputs")
@@ -154,5 +167,12 @@ def exercise(root):
                         and index["release_status"] == "BLOCKED_PENDING_VISUAL_REVIEW"
                         and all(sha256(package / p) == s for p, s in index["package"]["artifact_sha256"].items())
                         and (package / "QC_Report.pdf").read_bytes().startswith(b"%PDF-"), "Bad fixture handoff")
+                parents = index["integration_parents"]
+                require(index["schema_version"] == "1.1" and "integration_parent" not in index
+                        and index["canonical_matrix"]["unit_level"] == "cell"
+                        and index["canonical_matrix"]["sha256"] == sha256(filtered)
+                        and len(parents) == (4 if mod == "citeseq" else 2), "Bad SC integration handoff")
+                require(not verify_upstream({"upstream_runs": parents}, ROOT, True)[0], "Fixture parent rejected")
+                require(verify_upstream({"upstream_runs": parents}, ROOT, False)[0], "Mock parent accepted as live")
     print("PASS: scrna + citeseq, dsb and CLR, replicated donor effects, reproducible QC, DE and WNN. "
           "Stage1, stage2 and gate_a passed without warnings. Fixture handoffs only.")

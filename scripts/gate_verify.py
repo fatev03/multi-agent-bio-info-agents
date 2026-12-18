@@ -127,10 +127,14 @@ def upstream_dir(entry: dict, project_root: Path) -> Path:
 
 
 def upstream_evidence(entry: dict, project_root: Path) -> list[tuple[Path, str]]:
-    """(source, bundle path) pairs that Gate B reviewers see for one parent run."""
+    """(source, bundle path) pairs that Gate B reviewers see for one parent run. A single-cell donor view adds its
+    descriptor and donor ledger; its matrix is the primary table."""
     parent = upstream_dir(entry, project_root)
     aid = entry.get("assay_id", "unknown")
     rels = [str(entry.get("primary_table", "")), str(entry.get("stage2_gate_file", "")), *UPSTREAM_FILES]
+    view = entry.get("donor_view")
+    if isinstance(view, dict) and view.get("path"):
+        rels += [str(view["path"]), str(Path(str(view["path"])).parent / "donors.csv")]
     gate_file = str(entry.get("stage2_gate_file", ""))
     if gate_file.startswith("05_review/critic_gate_"):
         rels.append(gate_file.replace("critic_gate_", "evidence_manifest_"))

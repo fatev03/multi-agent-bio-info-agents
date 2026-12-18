@@ -17,7 +17,11 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "1.0"
+      "enum": [
+        "1.0",
+        "1.1"
+      ],
+      "description": "1.1 adds donor_view: every scrna/citeseq parent then names a reviewed donor-level view. 1.0 manifests are unchanged."
     },
     "integration_id": {
       "type": "string",
@@ -210,6 +214,57 @@
               }
             },
             "description": "Regime A: the parent's addendum must bind this primary_table and primary_table_sha256 as the primary contrast; legacy or unbound tables are rejected."
+          },
+          "donor_view": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "sha256",
+              "assay"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^04_results/integration_views/pb_[0-9]{3,}/(rna|adt)\\.view\\.json$"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "assay": {
+                "enum": [
+                  "rna",
+                  "adt"
+                ]
+              }
+            },
+            "description": "Reviewed donor-level view descriptor (integration_donor_view.schema.json), relative to the parent run_dir. primary_table must be the matrix it describes."
+          }
+        },
+        "if": {
+          "required": [
+            "donor_view"
+          ]
+        },
+        "then": {
+          "required": [
+            "primary_table_format",
+            "unit_column"
+          ],
+          "properties": {
+            "modality": {
+              "enum": [
+                "scrna",
+                "citeseq"
+              ]
+            },
+            "primary_table_format": {
+              "const": "csv"
+            },
+            "unit_column": {
+              "const": "donor"
+            }
           }
         }
       }
@@ -267,6 +322,102 @@
       "$ref": "#/$defs/estimand"
     }
   },
+  "allOf": [
+    {
+      "$comment": "donor_view needs schema 1.1.",
+      "if": {
+        "properties": {
+          "upstream_runs": {
+            "contains": {
+              "required": [
+                "donor_view"
+              ]
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "schema_version": {
+            "const": "1.1"
+          },
+          "regime": {
+            "enum": [
+              "B1",
+              "B2"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Schema 1.1: every single-cell RNA or CITE-seq parent is a reviewed donor view.",
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": "1.1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "upstream_runs": {
+            "items": {
+              "if": {
+                "properties": {
+                  "modality": {
+                    "enum": [
+                      "scrna",
+                      "citeseq",
+                      "scrnaseq"
+                    ]
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "donor_view"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Matched models (B1, B2) take single-cell parents only through schema 1.1 donor views.",
+      "if": {
+        "properties": {
+          "regime": {
+            "enum": [
+              "B1",
+              "B2"
+            ]
+          },
+          "upstream_runs": {
+            "contains": {
+              "properties": {
+                "modality": {
+                  "enum": [
+                    "scrna",
+                    "citeseq",
+                    "scrnaseq"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "schema_version": {
+            "const": "1.1"
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "estimand": {
       "type": "object",

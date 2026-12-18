@@ -320,7 +320,7 @@ def build_prompt(reviewer_name: str, stage: str, round_num: int, bundle_sha256: 
         "1. Design estimability: flag perfect confounding (batch == condition), invalid sample joins, or donor pseudoreplication.\n"
         "2. Matrix discipline: verify raw matrix preservation and matrix_registry.json scale/permitted_use labels; no blank/NA thresholds.\n"
         "3. Missingness humility: zero/missingness plots cannot prove MAR vs. MNAR; require sensitivity checks if material.\n"
-        "4. Integration regime (Stage 3): verify MultiAssayExperiment/HiData container, metafor vs. MOFA2 vs. mixOmics (DIABLO/MINT/Multilevel) vs. Seurat WNN, and LOSO sensitivity.\n"
+        "4. Integration regime (Stage 3): verify MultiAssayExperiment/HiData container, metafor vs. MOFA2 vs. mixOmics DIABLO, and LOSO sensitivity. For single-cell parents check the reviewed donor view (upstream/<assay_id>/04_results/integration_views/): donors are the observations, and the RNA and ADT views of one CITE-seq run are one study, never independent evidence.\n"
         "5. Cite exact file paths with copied=true from evidence_manifest.json for every finding.\n\n"
         f"Return STRICT JSON matching schemas/critic_review.schema.json with:\n"
         f'  "schema_version": "1.0", "reviewer": "{reviewer_name}", "stage": "{stage}",\n'
