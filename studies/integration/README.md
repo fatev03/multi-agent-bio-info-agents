@@ -70,6 +70,16 @@ or nonfinite SEs. C needs no SE and reports concordance on the all-parent
 intersection in the declared directions. Verify comparable feature identifiers
 and interpret differing contrast definitions before using that summary.
 
+Single-cell parents enter B1/B2 through reviewed donor views only. Copy the
+RNA, or RNA and ADT, entries for one cell type from `integration_parents[]` in
+the parent's `HANDOFF.json` and set the manifest `schema_version` to `1.1`.
+`resolve_donor_view()` in `scripts/validate_integration.py` checks each entry
+against the parent's latest Gate A and recomputes axes, cell membership, donor
+labels and matrix values. The two views of one CITE-seq run are one study. No
+other parent may repeat. Gate B freezes each descriptor, matrix and donor ledger.
+Run `scripts/test_sc_donor_integration.py` to replay the CITE-seq and proteomics
+fixture, its partial-overlap variant and the rejected mutations.
+
 For B1/B2, use the reviewed donor-level matrix as `primary_table`, with exactly
 one retained observation per donor per view. Supply comparable transformed
 measurements suitable for a continuous model. Raw library size correction,

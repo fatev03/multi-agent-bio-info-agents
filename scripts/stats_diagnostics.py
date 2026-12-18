@@ -517,13 +517,26 @@ def named(entries):
     return mapping
 
 
-def stage_views(directory, project):
+def donor_view(entry, project, fixture=False):
+    """A reviewed single-cell donor view as one View. The shared resolver loads the matrix and its donor ledger
+    together. No metadata column is guessed, and no cells or WNN weights are attached."""
+    from validate_integration import resolve_donor_view
+    v = resolve_donor_view(entry, project, fixture)
+    x = pd.DataFrame(v.values, index=ids(v.features, "features"), columns=ids(v.donors, "donor IDs"), dtype=float)
+    meta = pd.DataFrame(v.ledger, index=x.columns)
+    return View(entry["assay_id"], x, canonical_meta(meta, "donor"))
+
+
+def stage_views(directory, project, fixture=False):
     manifest = json.loads((directory / "04_results/harmonization_manifest.json").read_text())
     views, weights = [], {}
     for entry in manifest["upstream_runs"]:
         root = project / entry["run_dir"]
         path = root / entry["primary_table"]
         name = entry["assay_id"]
+        if entry.get("donor_view"):
+            views.append(donor_view(entry, project, fixture))
+            continue
         cells = path.suffix in (".h5ad", ".h5mu")
         meta = None if cells else root / "01_download/samples.csv"
         views.extend(read_views(name, path, meta, entry.get("unit_column")))
@@ -545,7 +558,7 @@ def analyze(args):
     else:
         if args.integration_dir:
             require(not (args.metadata or args.independent), "Stage 3 manifest supplies metadata and pairing")
-            views, weights, paired = stage_views(args.integration_dir, args.project_root)
+            views, weights, paired = stage_views(args.integration_dir, args.project_root, args.fixture)
         else:
             paths, weights, paired = named(args.view), {}, not args.independent
             common = args.metadata and len(args.metadata) == 1 and "=" not in args.metadata[0]
@@ -614,6 +627,7 @@ def main(argv=None):
     audit.add_argument("--metadata", "--meta", action="append", help="Shared CSV or repeat NAME=FILE")
     audit.add_argument("--independent", action="store_true", help="Do not match donors across independent cohorts")
     audit.add_argument("--wnn-weights", type=Path)
+    audit.add_argument("--fixture", action="store_true", help="Accept mock TEST_PASS parents of donor views")
     for cmd in (raw_cmd, audit):
         cmd.add_argument("--scale", choices=["linear", "log2"], default="linear")
         cmd.add_argument("--out", type=Path, required=True, help="New directory for report.json and report.md")

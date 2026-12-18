@@ -50,9 +50,12 @@ if (cfg$modality == "citeseq") {
         z <- as.matrix(NormalizeData(adt, normalization.method="CLR", margin=2, verbose=FALSE))
     }
     stopifnot(all(is.finite(z)), identical(dimnames(z),dimnames(adt)))
-    write.csv(data.frame(cell_id=names$cells, t(z), check.names=FALSE),
+    # Isotype controls inform normalization only. Drop them before any output is written, so none can reach the
+    # donor-level ADT views.
+    target <- !(rownames(adt) %in% iso)
+    write.csv(data.frame(cell_id=names$cells, t(z[target,,drop=FALSE]), check.names=FALSE),
               file.path(out, "adt_normalized.csv"), row.names=FALSE)
-    keep <- !(rownames(adt) %in% iso) & apply(z, 1, sd) > 0
+    keep <- target & apply(z, 1, sd) > 0
     stopifnot(sum(keep)>=3, ncol(rna)>10)
     adt <- adt[keep,,drop=FALSE]
     z <- z[keep,,drop=FALSE]

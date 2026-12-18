@@ -22,6 +22,8 @@ from agent_events import append as event
 from run_critic import load_tier_a_blockers, verify_gate
 from stage_preflight import mtime, run_preflight, small_sample_reasons
 from validate_design import check_thresholds, fit_design, sha256
+from validate_integration import (NORMALIZATION, VIEW_ROOT, axis_sha256, check_donor_view, check_ids,
+                                  membership_sha256)
 
 ROOT = Path(__file__).resolve().parents[1]
 STUDY = ROOT / "studies/single_cell"
@@ -270,6 +272,51 @@ def run_r(run, cfg, groups, rna, prot):
         return p.stderr.strip().splitlines()
 
 
+def export_views(run, cfg, groups, obs, canonical):
+    """Reviewed donor-level views for Stage 3, one folder per pseudobulk group. Written before Gate A.
+
+    Only donors observed for that cell type appear. Counts, DE tables and the cell-level registry stay as they are."""
+    def ref(path):
+        return {"path": path.relative_to(run).as_posix(), "sha256": sha256(path)}
+
+    adt = None
+    if cfg["modality"] == "citeseq":
+        adt = pd.read_csv(run / OUT / "adt_normalized.csv", dtype={"cell_id": str}, keep_default_na=False,
+                          float_precision="round_trip").set_index("cell_id")
+        require(adt.index.equals(pd.Index(obs.cell_id)) and not set(adt) & set(cfg["isotypes"] or [])
+                and np.isfinite(adt.to_numpy(float)).all(), "Invalid normalized ADT table")
+    for tag, kind, counts, meta, _ in groups:
+        folder = run / VIEW_ROOT / tag
+        folder.mkdir(parents=True)
+        donors = check_ids(meta.index.tolist(), "donor IDs")
+        cells = obs[obs.cell_type == kind]
+        ledger = meta.reset_index().assign(cell_type=kind, n_cells=cells.groupby("donor").size()[donors].to_numpy())
+        ledger.insert(0, "sample_id", donors)
+        ledger.to_csv(folder / "donors.csv", index=False)
+        cpm = counts.div(counts.sum(axis=1), axis=0) * 1e6
+        views = {"rna": ("sum", "log2_1p_cpm", np.log2(1 + cpm), run / OUT / tag / "counts.csv", [])}
+        if adt is not None:
+            mean = adt.loc[cells.cell_id].groupby(cells.donor.to_numpy()).mean().loc[donors]
+            views["adt"] = ("mean", "dsb" if cfg["background"] else "clr", mean, run / OUT / "adt_normalized.csv",
+                            cfg["isotypes"] or [])
+        for assay, (aggregation, scale, table, source, controls) in views.items():
+            table.T.to_csv(folder / f"{assay}.csv", index_label="feature_id")
+            descriptor = folder / f"{assay}.view.json"
+            save(descriptor, {
+                "schema_version": "1.0", "modality": cfg["modality"], "assay": assay, "unit_level": "donor",
+                "unit_column": "donor", "cell_type": kind, "group_id": tag, "aggregation": aggregation,
+                "scale": scale, "normalization": NORMALIZATION[scale], "matrix": ref(folder / f"{assay}.csv"),
+                "metadata": ref(folder / "donors.csv"), "canonical": {k: canonical[k] for k in ("path", "sha256")},
+                "source": ref(source), "observations": ref(run / Q / "obs.csv"), "donor_ids": donors,
+                "n_donors": len(donors), "n_features": table.shape[1],
+                "donor_axis_sha256": axis_sha256(donors, "donor IDs"),
+                "feature_axis_sha256": axis_sha256(table.columns.tolist(), "feature IDs"),
+                "membership_sha256": membership_sha256(zip(cells.donor, cells.cell_type, cells.cell_id)),
+                "excluded_controls": controls})
+            # The check every Stage 3 reader runs, recomputed from the files on disk.
+            check_donor_view(run, descriptor.relative_to(run).as_posix())
+
+
 def claims(de):
     top = de.dropna(subset=["padj", "lfcSE"]).assign(magnitude=de.log2FoldChange.abs())
     return top.sort_values(["padj", "magnitude", "cell_type", "feature_id"],
@@ -302,7 +349,7 @@ def model(run):
     scripts = out / "scripts"
     scripts.mkdir(exist_ok=True)
     for name in ("run_sc.py", "sc_report.py", "validate_design.py", "stage_preflight.py", "agent_events.py",
-                 "run_critic.py", "visual_gate.py", "gate_verify.py"):
+                 "run_critic.py", "visual_gate.py", "gate_verify.py", "validate_integration.py"):
         shutil.copy2(ROOT / "scripts" / name, scripts)
     for name in ("sc_qc.py", "model.R"):
         shutil.copy2(STUDY / name, scripts)
@@ -342,6 +389,7 @@ def model(run):
     save(out / "analysis_summary.json", {"modality": mod, "contrast": contrast, "fits": fits, "skipped": skipped,
          "cells": rna.n_obs, "biological_units_per_condition": design["biological_units_per_condition"],
          "residual_df": design["residual_df"], "caveat": caveat, "adt": adt})
+    export_views(run, cfg, groups, rna.obs, next(m for m in registry["matrices"] if m.get("canonical")))
     proposal.write_text(
         f"# {cfg['accession']} | {mod}\n\n{cfg['question']}\n\n{contrast[0]} versus {contrast[1]}. "
         f"Retained {rna.n_obs} cells from {design['biological_units']} donors. "
@@ -352,6 +400,9 @@ def model(run):
         "BH separately within each type and method over available p-values. No across-type FDR guarantee. "
         "The six highest ranked estimates by primary adjusted p-value and absolute effect are numerical examples. "
         f"See 04_results/differential_expression.csv and runtime.json.\n\n{adt}\n\n"
+        "Donor-level views for a later matched integration are in 04_results/integration_views, one folder per "
+        "fitted cell type. RNA is log2(1 + CPM) of the pseudobulk sums. ADT, when measured, is the mean normalized "
+        "non-control signal per donor. Donors without cells of a type have no profile there.\n\n"
         f"Fitted donor designs {fits}\n\nSkipped {skipped}\n\n{caveat}\n")
     refs = {f"model/{p.relative_to(out)}": p for p in sorted(out.rglob("*")) if p.is_file()}
     bind(d / "design_gate.json", {**refs, "proposal": proposal})

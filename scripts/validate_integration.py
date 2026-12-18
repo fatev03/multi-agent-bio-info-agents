@@ -33,6 +33,11 @@ Checks
                declared or inferred format must match the file's signature bytes. Regime A reads effect
                and SE columns, so it needs a tabular (csv/tsv/parquet) table.
   cell level   cross_layer_cell_correlation is only defined for regime B3 (the same cells in every layer).
+  donor views  schema 1.1, regimes B1/B2: every scrna/citeseq parent names a reviewed donor-level view
+               (donor_view). resolve_donor_view() is the only loader, shared with run_integration.py and
+               stats_diagnostics.py: it re-verifies Gate A, then recomputes axes, cell membership, donor labels
+               and matrix values from the reviewed source files. One CITE-seq run may supply exactly two entries
+               (its RNA and ADT views of the same cells); any other repeated parent is blocked.
 """
 from __future__ import annotations
 
@@ -40,14 +45,16 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from validate_design import infer_format, format_problem  # noqa: E402
+from validate_design import MISSING, infer_format, format_problem  # noqa: E402
 
 MANIFEST_REL = "04_results/harmonization_manifest.json"
 GATE_REL = "04_results/integration_gate.json"
@@ -124,7 +131,356 @@ def schema_errors(manifest: dict) -> list[str]:
             for e in Draft202012Validator(schema).iter_errors(manifest)]
 
 
+# ------------------------------------------------------------------------------------ reviewed donor views
+VIEW_ROOT = "04_results/integration_views"
+VIEW_SCHEMA = ROOT / "schemas" / "integration_donor_view.schema.json"
+VIEW_MODALITIES = ("scrna", "citeseq")
+OBSERVATIONS_REL = "02_qc_and_prep/obs.csv"
+REGISTRY_REL = "02_qc_and_prep/matrix_registry.json"
+CONFIG_REL = "01_download/sc_config.json"
+SUMMARY_REL = "04_results/analysis_summary.json"
+NORMALIZATION = {
+    "log2_1p_cpm": "log2(1 + CPM) of summed raw counts per donor",
+    "dsb": "dsb::DSBNormalizeProtein with matched empty droplets, then the mean over cells per donor",
+    "clr": "Seurat CLR (margin 2) without ambient correction, then the mean over cells per donor",
+}
+
+
+def check_ids(values, label: str) -> list[str]:
+    """Identifiers exactly as stored: present, unique strings without surrounding or embedded line whitespace."""
+    values = list(values)
+    if not values:
+        raise ValueError(f"No {label}")
+    for v in values:
+        if not isinstance(v, str) or v.strip() != v or v.lower() in MISSING or any(c in v for c in "\n\r\t"):
+            raise ValueError(f"Missing or malformed {label}: {v!r}")
+    if len(set(values)) != len(values):
+        raise ValueError(f"Duplicate {label}")
+    return values
+
+
+def canonical_json_sha256(obj) -> str:
+    """SHA-256 of the canonical UTF-8 JSON encoding (arrays keep their order)."""
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, separators=(",", ":"),
+                                     allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def axis_sha256(values, label: str) -> str:
+    return canonical_json_sha256(check_ids(values, label))
+
+
+def membership_sha256(triples) -> str:
+    """Hash of the sorted [donor, cell_type, cell_id] triples behind one donor view."""
+    rows = sorted(list(t) for t in triples)
+    check_ids((r[2] for r in rows), "cell IDs")
+    for column, label in ((0, "donor IDs"), (1, "cell types")):
+        check_ids(sorted({r[column] for r in rows}), label)
+    return canonical_json_sha256(rows)
+
+
+@dataclass(frozen=True)
+class DonorView:
+    """One verified donor view. values[i][j] is feature i in donor j; ledger[j] describes donor j."""
+    descriptor: dict
+    features: list
+    donors: list
+    values: list
+    ledger: list
+
+
+def _csv(path: Path) -> tuple[list[str], csv.reader]:
+    with path.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh, strict=True))
+    if not rows or any(len(r) != len(rows[0]) for r in rows):
+        raise ValueError(f"{path.name}: empty or ragged table")
+    return rows[0], rows[1:]
+
+
+def _records(path: Path, required=()) -> list[dict]:
+    header, rows = _csv(path)
+    check_ids(header, f"{path.name} columns")
+    if not set(required) <= set(header):
+        raise ValueError(f"{path.name} lacks columns {sorted(set(required) - set(header))}")
+    return [dict(zip(header, r)) for r in rows]
+
+
+def _numbers(row, label: str) -> list[float]:
+    out = [float(v) for v in row]
+    if not all(math.isfinite(v) for v in out):
+        raise ValueError(f"Nonfinite values in {label}")
+    return out
+
+
+def _reviewed_file(run: Path, rel, digest: str | None, approved: dict | None, label: str) -> Path:
+    """A regular file inside the parent run (no absolute path, traversal or symlink) whose bytes match digest and,
+    when approved is given, the Gate A evidence manifest."""
+    from visual_gate import safe_path
+    path = safe_path(run, rel)
+    if not path.is_file():
+        raise ValueError(f"{label} not found: {rel}")
+    disk = sha256(path)
+    if digest is not None and disk != digest:
+        raise ValueError(f"{label} SHA-256 mismatch: {rel}")
+    if approved is not None and approved.get(f"run/{rel}") != disk:
+        raise ValueError(f"{label} {rel} is not the file approved at Gate A")
+    return path
+
+
+def _close(a: float, b: float) -> bool:
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def _expected_rna(path: Path, features: list, donors: list) -> list[list[float]]:
+    header, rows = _csv(path)
+    if header != ["feature_id", *donors] or [r[0] for r in rows] != features:
+        raise ValueError("RNA view axes differ from the pseudobulk counts")
+    counts = [_numbers(r[1:], path.name) for r in rows]
+    if any(v < 0 or v != math.floor(v) for r in counts for v in r):
+        raise ValueError("Pseudobulk counts must be nonnegative integers")
+    depth = [math.fsum(column) for column in zip(*counts)]
+    if min(depth) <= 0:
+        raise ValueError("Empty pseudobulk library")
+    return [[math.log2(1 + 1e6 * v / d) for v, d in zip(r, depth)] for r in counts]
+
+
+def _expected_adt(path: Path, features: list, donors: list, member: dict, cells: set) -> list[list[float]]:
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.reader(fh, strict=True)
+        if next(reader, None) != ["cell_id", *features]:
+            raise ValueError("ADT view features differ from the normalized non-control ADT panel")
+        column = {d: j for j, d in enumerate(donors)}
+        total, n, seen = [[0.0] * len(donors) for _ in features], [0] * len(donors), []
+        for row in reader:
+            seen.append(row[0])
+            if len(row) != len(features) + 1:
+                raise ValueError(f"{path.name}: ragged table")
+            if row[0] in member:
+                j = column[member[row[0]]]
+                n[j] += 1
+                for i, v in enumerate(_numbers(row[1:], path.name)):
+                    total[i][j] += v
+    if len(seen) != len(set(seen)) or set(seen) != cells:
+        raise ValueError("Normalized ADT cells differ from the reviewed observations")
+    return [[v / k for v, k in zip(r, n)] for r in total]
+
+
+def check_donor_view(run: Path, rel: str, digest: str | None = None, approved: dict | None = None) -> DonorView:
+    """Verify one exported view against the files it was built from; raises ValueError on any mismatch.
+
+    Nothing in the descriptor is taken on trust: file locations follow from the group, axes come from the matrix
+    and the donor ledger, membership, cell counts and donor labels from the per-cell observations, and the matrix
+    values are recomputed from the pseudobulk counts (RNA) or the normalized ADT table. approved maps Gate A
+    evidence paths to hashes; the exporter itself calls this before Gate A without it."""
+    from jsonschema import Draft202012Validator
+    from visual_gate import load_json_strict
+
+    def load(path, sha, label):
+        return _reviewed_file(run, path, sha, approved, label)
+
+    d = load_json_strict(load(rel, digest, "donor view descriptor"))
+    problems = [e.message for e in Draft202012Validator(json.loads(VIEW_SCHEMA.read_text())).iter_errors(d)]
+    if problems:
+        raise ValueError(f"donor view descriptor schema: {problems}")
+    folder, assay, kind = f"{VIEW_ROOT}/{d['group_id']}", d["assay"], d["cell_type"]
+    expected = {"matrix": f"{folder}/{assay}.csv", "metadata": f"{folder}/donors.csv",
+                "observations": OBSERVATIONS_REL,
+                "source": f"04_results/{d['group_id']}/counts.csv" if assay == "rna"
+                else "04_results/adt_normalized.csv"}
+    wrong = [k for k, path in expected.items() if d[k]["path"] != path]
+    if rel != f"{folder}/{assay}.view.json" or wrong:
+        raise ValueError(f"donor view paths do not belong to {d['group_id']}/{assay}: {wrong or rel}")
+
+    registry = load_json_strict(load(REGISTRY_REL, None, "matrix registry"))
+    canonical = [m for m in registry.get("matrices", []) if m.get("canonical")]
+    if (registry.get("modality"), registry.get("unit_level"), registry.get("unit_col")) != \
+            (d["modality"], "cell", "donor") or len(canonical) != 1 or \
+            {k: canonical[0].get(k) for k in ("path", "sha256")} != d["canonical"]:
+        raise ValueError("donor view canonical matrix differs from the cell-level matrix registry")
+    load(d["canonical"]["path"], d["canonical"]["sha256"], "canonical matrix")
+    cfg = load_json_strict(load(CONFIG_REL, None, "single-cell configuration"))
+    scale = "log2_1p_cpm" if assay == "rna" else "dsb" if cfg.get("background") else "clr"
+    if cfg.get("modality") != d["modality"] or d["scale"] != scale or d["normalization"] != NORMALIZATION[scale]:
+        raise ValueError("donor view normalization differs from the reviewed configuration")
+    fits = load_json_strict(load(SUMMARY_REL, None, "analysis summary")).get("fits", {})
+    if fits.get(kind, {}).get("folder") != d["group_id"]:
+        raise ValueError(f"{d['group_id']} is not the pseudobulk group fitted for cell type {kind!r}")
+    controls = cfg.get("isotypes") or []
+    if d["excluded_controls"] != (controls if assay == "adt" else []):
+        raise ValueError("excluded_controls differ from the configured isotype controls")
+
+    # Donor ledger and matrix, loaded together.
+    columns = ["sample_id", "donor", "condition", *(["batch"] if cfg.get("batch") else []), "cell_type", "n_cells"]
+    meta = load(d["metadata"]["path"], d["metadata"]["sha256"], "donor ledger")
+    if _csv(meta)[0] != columns:
+        raise ValueError(f"donor ledger columns must be {columns}")
+    ledger = _records(meta)
+    donors = check_ids((r["donor"] for r in ledger), "donor IDs")
+    if any(r["sample_id"] != r["donor"] for r in ledger):
+        raise ValueError("donor ledger sample_id must equal donor")
+    if {r["cell_type"] for r in ledger} != {kind}:
+        raise ValueError("donor ledger cell_type differs from the descriptor")
+    header, rows = _csv(load(d["matrix"]["path"], d["matrix"]["sha256"], "donor view matrix"))
+    if header != ["feature_id", *donors]:
+        raise ValueError("donor order differs between the matrix and the donor ledger")
+    features = check_ids((r[0] for r in rows), "feature IDs")
+    values = [_numbers(r[1:], "the donor view matrix") for r in rows]
+    if d["donor_ids"] != donors or d["n_donors"] != len(donors) or \
+            d["donor_axis_sha256"] != axis_sha256(donors, "donor IDs"):
+        raise ValueError("donor axis differs from the descriptor")
+    if d["n_features"] != len(features) or d["feature_axis_sha256"] != axis_sha256(features, "feature IDs"):
+        raise ValueError("feature axis differs from the descriptor")
+    leaked = sorted(set(features) & set(controls)) if assay == "adt" else []
+    if leaked:
+        raise ValueError(f"isotype controls in the ADT view: {leaked}")
+
+    # Cells behind each donor profile.
+    labels = [c for c in columns if c not in ("sample_id", "cell_type", "n_cells")]
+    obs = _records(load(OBSERVATIONS_REL, d["observations"]["sha256"], "observations"), ["cell_id", "cell_type", *labels])
+    cells = set(check_ids((r["cell_id"] for r in obs), "cell IDs"))
+    inside = [r for r in obs if r["cell_type"] == kind]
+    member = {r["cell_id"]: r["donor"] for r in inside}
+    if d["membership_sha256"] != membership_sha256((r["donor"], kind, r["cell_id"]) for r in inside):
+        raise ValueError("cell membership differs from the descriptor")
+    if set(member.values()) != set(donors):
+        raise ValueError("donor view donors differ from the donors observed for this cell type")
+    for r in ledger:
+        own = [o for o in inside if o["donor"] == r["donor"]]
+        if r["n_cells"] != str(len(own)):
+            raise ValueError(f"n_cells for donor {r['donor']} differs from the reviewed observations")
+        if any(o[c] != r[c] for o in own for c in labels):
+            raise ValueError(f"condition or batch for donor {r['donor']} differs from the reviewed observations")
+
+    source = load(d["source"]["path"], d["source"]["sha256"], "donor view source")
+    again = _expected_rna(source, features, donors) if assay == "rna" else \
+        _expected_adt(source, features, donors, member, cells)
+    if not all(_close(a, b) for x, y in zip(values, again) for a, b in zip(x, y)):
+        raise ValueError("donor view matrix values differ from their reviewed source")
+    return DonorView(d, features, donors, values, ledger)
+
+
+def parent_approval(run: Path, entry: dict, project_root: Path, fixture: bool) -> tuple[dict, dict, list[str]]:
+    """(gate record, {evidence path: sha256}, staleness errors) of a parent's latest Gate A. Raises when the approval
+    does not verify. Fixture mode also accepts a mock TEST_PASS parent; a live PASS parent is always accepted."""
+    from gate_verify import latest_round, verify_gate
+
+    try:
+        gate = verify_gate(run, "stage2", fixture=False, project_root=project_root)
+    except (OSError, ValueError, KeyError, TypeError):
+        if not fixture:
+            raise
+        gate = verify_gate(run, "stage2", fixture=True, project_root=project_root)
+    review = run / "05_review"
+    latest = latest_round(review, "stage2")
+    errors = []
+    if entry.get("stage2_gate_file") != f"05_review/critic_gate_stage2_r{latest}.json":
+        errors.append(f"stage2_gate_file must be the latest round (05_review/critic_gate_stage2_r{latest}.json)")
+    if gate["bundle_sha256"] != entry.get("stage2_bundle_sha256"):
+        errors.append("stage2_bundle_sha256 does not match the approved gate")
+    evidence = json.loads((review / f"evidence_manifest_stage2_r{latest}.json").read_text())
+    return gate, {i["path"]: i["sha256"] for i in evidence["files"]}, errors
+
+
+def resolve_donor_view(entry: dict, project_root: Path, fixture: bool = False,
+                       approved: dict | None = None) -> DonorView:
+    """The one way a single-cell parent enters a matched model. Raises ValueError unless the parent's latest Gate A
+    verifies (live PASS; fixture=True also accepts TEST_PASS), the entry names a reviewed view and that view matches
+    its sources. There is no fallback to cell-level containers, DE tables or samples.csv. approved may be passed by a
+    caller that has just verified the same parent."""
+    ref = entry.get("donor_view")
+    if not isinstance(ref, dict) or set(ref) != {"path", "sha256", "assay"}:
+        raise ValueError("a single-cell parent needs donor_view {path, sha256, assay}")
+    if entry.get("modality") not in VIEW_MODALITIES or entry.get("primary_table_format") != "csv" or \
+            entry.get("unit_column") != "donor":
+        raise ValueError("a donor view needs modality scrna or citeseq, primary_table_format csv and unit_column donor")
+    run = resolve_run(entry, project_root)
+    if approved is None:
+        _, approved, stale = parent_approval(run, entry, project_root, fixture)
+        if stale:
+            raise ValueError("; ".join(stale))
+    view = check_donor_view(run, ref["path"], ref["sha256"], approved)
+    if (view.descriptor["assay"], view.descriptor["modality"]) != (ref["assay"], entry["modality"]):
+        raise ValueError("donor_view assay or modality differs from its descriptor")
+    if view.descriptor["matrix"] != {"path": entry.get("primary_table"), "sha256": entry.get("primary_table_sha256")}:
+        raise ValueError("primary_table is not the reviewed donor view matrix")
+    return view
+
+
+def view_ledger(run: Path, entry: dict) -> list[dict]:
+    """The donor ledger an entry's hash-bound descriptor names ([] when it cannot be read)."""
+    from visual_gate import load_json_strict
+    ref = entry["donor_view"]
+    try:
+        descriptor = load_json_strict(_reviewed_file(run, ref["path"], ref["sha256"], None, "descriptor"))
+        meta = descriptor["metadata"]
+        return _records(_reviewed_file(run, meta["path"], meta["sha256"], None, "donor ledger"), ["donor", "condition"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def registered_modality(run: Path) -> str | None:
+    """Modality the parent itself registered; an entry cannot relabel a single-cell run to avoid the view rules."""
+    try:
+        return json.loads((run / REGISTRY_REL).read_text(encoding="utf-8")).get("modality")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def duplicate_parent_errors(manifest: dict, project_root: Path, records: list[dict]) -> list[str]:
+    """Each parent run appears once, except the RNA and ADT views of the same cells of one CITE-seq run. Those are
+    two assays of one study and are never independent evidence. records come from verify_upstream()."""
+    groups: dict = {}
+    for entry, record in zip(manifest["upstream_runs"], records):
+        groups.setdefault(resolve_run(entry, project_root), []).append((entry, record.get("donor_view")))
+    errors = []
+    for run, items in groups.items():
+        if len(items) == 1:
+            continue
+        entries, views = [e for e, _ in items], [v for _, v in items]
+        same = ("group_id", "cell_type", "donor_axis_sha256", "membership_sha256")
+        if not (len(items) == 2 and manifest["regime"] in ("B1", "B2") and all(views)
+                and all(e["modality"] == "citeseq" for e in entries)
+                and {v["assay"] for v in views} == {"rna", "adt"}
+                and all(views[0][k] == views[1][k] for k in same)
+                and len({(e["stage2_gate_file"], e["stage2_bundle_sha256"]) for e in entries}) == 1
+                and len({e["primary_table"] for e in entries}) == 2 and len({e["assay_id"] for e in entries}) == 2):
+            errors.append(f"Duplicate parent {run.name}: {[e['assay_id'] for e in entries]}. Only the RNA and ADT "
+                          "views of one cell type from one reviewed CITE-seq run may share a parent (regimes B1, B2)")
+    return errors
+
+
+def donor_view_errors(manifest: dict, project_root: Path, records: list[dict]) -> list[str]:
+    """Cross-parent rules for a matched analysis that uses donor views. Skipped for a parent that is missing: that is
+    already an error of verify_upstream()."""
+    entries = manifest["upstream_runs"]
+    if not any("donor_view" in e for e in entries):
+        return []
+    errors = duplicate_parent_errors(manifest, project_root, records)
+    kinds = sorted({r["donor_view"]["cell_type"] for r in records if r.get("donor_view")})
+    if len(kinds) > 1:
+        errors.append(f"a matched single-cell analysis uses one cell type, found {kinds}")
+    conditions: dict = {}
+    for e in entries:
+        run = resolve_run(e, project_root)
+        if "donor_view" in e:
+            rows, column = view_ledger(run, e), "donor"
+        else:
+            column = unit_ids(run, e)[1]
+            rows = _records(run / "01_download/samples.csv") if column else []
+        units = [r.get(column) for r in rows]
+        if len(set(units)) != len(units):
+            errors.append(f"{e['assay_id']}: repeated biological units; a matched model needs one profile per donor")
+        for unit, row in zip(units, rows):
+            if "condition" in row and conditions.setdefault(unit, row["condition"]) != row["condition"]:
+                errors.append(f"{e['assay_id']}: donor {unit} has conflicting conditions across parents")
+    return errors
+
+
 def unit_ids(run: Path, entry: dict) -> tuple[set[str], str | None]:
+    """Biological units of one parent. A donor view is counted from its own ledger: a donor without cells of that
+    type has no profile, whatever samples.csv lists."""
+    if entry.get("donor_view"):
+        found = {r["donor"] for r in view_ledger(run, entry)}
+        return found, "donor" if found else None
     samples = run / "01_download" / "samples.csv"
     if not samples.is_file():
         return set(), None
@@ -146,8 +502,6 @@ def unit_ids(run: Path, entry: dict) -> tuple[set[str], str | None]:
 
 def verify_upstream(manifest: dict, project_root: Path, fixture: bool) -> tuple[list[str], list[dict]]:
     """Re-verify every declared parent. Shared by this validator, stage_preflight.py and run_critic.py."""
-    from gate_verify import latest_round, verify_gate
-
     errors, records = [], []
     for entry in manifest.get("upstream_runs") or []:
         aid = entry.get("assay_id", "?")
@@ -158,27 +512,25 @@ def verify_upstream(manifest: dict, project_root: Path, fixture: bool) -> tuple[
             errors.append(f"{aid}: upstream run directory not found: {entry.get('run_dir')}")
             continue
         try:
-            gate = verify_gate(run, "stage2", fixture=False, project_root=project_root)
+            gate, approved, stale = parent_approval(run, entry, project_root, fixture)
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            gate = None
-            live_error = exc
-        if gate is None and fixture:
-            # Fixture mode also accepts a mock TEST_PASS parent; a live PASS parent is always accepted.
-            try:
-                gate = verify_gate(run, "stage2", fixture=True, project_root=project_root)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                live_error = exc
-        if gate is None:
             errors.append(f"{aid}: Stage 2 approval does not verify (live PASS required"
-                          f"{' or mock TEST_PASS' if fixture else ''}): {live_error}")
+                          f"{' or mock TEST_PASS' if fixture else ''}): {exc}")
             continue
-        review = run / "05_review"
-        latest = latest_round(review, "stage2")
-        rec.update(gate_status=gate["gate_status"], round=latest, bundle_sha256=gate["bundle_sha256"])
-        if entry.get("stage2_gate_file") != f"05_review/critic_gate_stage2_r{latest}.json":
-            errors.append(f"{aid}: stage2_gate_file must be the latest round (05_review/critic_gate_stage2_r{latest}.json)")
-        if gate["bundle_sha256"] != entry.get("stage2_bundle_sha256"):
-            errors.append(f"{aid}: stage2_bundle_sha256 does not match the approved gate")
+        rec.update(gate_status=gate["gate_status"], round=gate["round"], bundle_sha256=gate["bundle_sha256"])
+        errors += [f"{aid}: {problem}" for problem in stale]
+        actual_modality = registered_modality(run)
+        if actual_modality in VIEW_MODALITIES and entry.get("modality") != actual_modality and \
+                not (actual_modality == "scrna" and entry.get("modality") == "scrnaseq"):
+            errors.append(f"{aid}: declared modality {entry.get('modality')!r} differs from the parent's registered "
+                          f"{actual_modality!r}")
+        if entry.get("donor_view") is not None:
+            try:
+                view = resolve_donor_view(entry, project_root, fixture, approved).descriptor
+                rec["donor_view"] = {k: view[k] for k in ("assay", "group_id", "cell_type", "n_donors", "n_features",
+                                                          "donor_axis_sha256", "membership_sha256")}
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                errors.append(f"{aid}: donor view does not verify: {exc}")
         table = run / str(entry.get("primary_table", ""))
         if not table.is_file():
             errors.append(f"{aid}: primary_table not found: {entry.get('primary_table')}")
@@ -192,8 +544,6 @@ def verify_upstream(manifest: dict, project_root: Path, fixture: bool) -> tuple[
         rec["primary_table_sha256"] = disk
         if disk != entry.get("primary_table_sha256"):
             errors.append(f"{aid}: primary_table SHA-256 differs from the harmonization manifest")
-        evidence = json.loads((review / f"evidence_manifest_stage2_r{latest}.json").read_text())
-        approved = {i["path"]: i["sha256"] for i in evidence["files"]}
         if approved.get(f"run/{entry['primary_table']}") != disk:
             errors.append(f"{aid}: primary_table is not the table approved at Gate A")
         try:
@@ -498,6 +848,7 @@ def validate(run_dir: Path, project_root: Path, fixture: bool = False, check_eng
         up_errors, upstream = verify_upstream(manifest, project_root, fixture)
         errors += up_errors
         errors += regime_errors(manifest, project_root)
+        errors += donor_view_errors(manifest, project_root, upstream)
         if manifest["regime"] == "A":
             for entry in manifest["upstream_runs"]:
                 run = resolve_run(entry, project_root)

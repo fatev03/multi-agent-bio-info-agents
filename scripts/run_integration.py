@@ -69,7 +69,8 @@ def validate_manifest(run, fixture, publish=False):
     require(report["status"] == "PASS", "; ".join(report["errors"]))
     regime = manifest["regime"]
     require(regime in ("A", *PAIRED, "C"), f"Unsupported model regime {regime}")
-    require(len({parent(e) for e in entries}) == len(entries), "Duplicate parent")
+    duplicates = vi.duplicate_parent_errors(manifest, ROOT, report["upstream"])
+    require(not duplicates, "; ".join(duplicates))
     if regime in PAIRED:
         require(manifest["container"] == "MultiAssayExperiment", "Matched models require MultiAssayExperiment")
         if regime == "B1":
@@ -333,12 +334,17 @@ def preflight(run, stage, fixture):
     require(report["status"] == "PASS", str(report["errors"]))
 
 
-def diagnostic_views(doc):
-    """For A/C, inspect the Gate A design matrices, never treat effect columns as donors."""
+def diagnostic_views(doc, fixture=False):
+    """For A/C, inspect the Gate A design matrices, never treat effect columns as donors. Single-cell parents of a
+    matched model come from the shared donor-view resolver, without cell-level weights."""
     paired = doc["regime"] in PAIRED
     views, weights = [], {}
     for entry in doc["upstream_runs"]:
         base, aid = parent(entry), entry["assay_id"]
+        if entry.get("donor_view"):
+            require(paired, "Donor views are inputs of matched models only")
+            views.append(stats.donor_view(entry, ROOT, fixture))
+            continue
         d = base/"01_download"
         gate = read(d/"design_gate.json")
         source = gate["inputs"]["counts"]
@@ -387,7 +393,8 @@ def prepare(run, manifest, fixture):
     save(out/"integration_env.json", env)
     if doc["regime"] in PAIRED:
         proc = subprocess.run([sys.executable, "-B", "scripts/stats_diagnostics.py", "integration-audit",
-                               "--integration-dir", run, "--out", h/"diagnostics"], cwd=ROOT,
+                               "--integration-dir", run, "--out", h/"diagnostics",
+                               *(["--fixture"] if fixture else [])], cwd=ROOT,
                               text=True, capture_output=True)
         require(proc.returncode in (0, 1) and (h/"diagnostics/report.json").is_file(), proc.stderr)
         report = read(h/"diagnostics/report.json")
@@ -411,7 +418,7 @@ def prepare(run, manifest, fixture):
             report["caveats"].append(NO_POOL)
     else:
         require(set(report["views"]) == {e["assay_id"] for e in doc["upstream_runs"]},
-                "Matched integration requires one feature matrix per parent")
+                "Matched integration requires one feature matrix per declared view")
         report["caveats"].append("EXPLORATORY_FACTORS")
     save(h/AUDIT, report)
     (h/"integration_audit.md").write_text(stats.markdown(report))
@@ -455,7 +462,7 @@ def effect_inputs(doc, folder):
 
 
 def matched_inputs(doc, plan, report, folder):
-    views, _ = diagnostic_views(doc)
+    views, _ = diagnostic_views(doc, report["fixture"])
     donors = report["matched_donors"]
     ncomp = plan.get("components", 2)
     require(ncomp < len(donors) and (doc["regime"] != "B1" or 4*ncomp <= len(donors)),

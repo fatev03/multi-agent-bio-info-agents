@@ -220,12 +220,19 @@ def build_sc(run: Path, fixture: bool):
     write(run, "02_qc_and_prep/cell_qc.csv", cells)
     sc_report.plots(run / "02_qc_and_prep", cells)                     # the real plotting code
     write(run, "02_qc_and_prep/counts_pseudobulk.csv", "feature_id,d0\nG0,1\n")
-    write(run, "02_qc_and_prep/matrix_registry.json", {"modality": "scrna", "unit_level": "donor", "matrices": [
+    write(run, "02_qc_and_prep/matrix_registry.json", {"modality": "scrna", "unit_level": "cell", "matrices": [
         {"path": "02_qc_and_prep/counts_pseudobulk.csv", "canonical": True,
          "sha256": vg.sha256_file(run / "02_qc_and_prep/counts_pseudobulk.csv")}]})
     write(run, "02_qc_and_prep/filter_audit.csv", "donor,kept\nd0,True\n")
     write(run, "02_qc_and_prep/obs.csv", cells[["cell_id", "donor"]])
     write(run, "04_results/analysis_summary.json", {"modality": "scrna", "adt": "No ADT.", "caveat": "Synthetic."})
+    # Only what packaging reads. The real exporter and resolver are covered by test_sc_donor_integration.py.
+    folder = "04_results/integration_views/pb_000"
+    write(run, f"{folder}/rna.csv", "feature_id,d0\nG0,1.0\n")
+    write(run, f"{folder}/donors.csv", "sample_id,donor,condition,cell_type,n_cells\nd0,d0,treated,T,1\n")
+    write(run, f"{folder}/rna.view.json", {"assay": "rna", "group_id": "pb_000", **{
+        key: {"path": f"{folder}/{name}", "sha256": vg.sha256_file(run / folder / name)}
+        for key, name in (("matrix", "rna.csv"), ("metadata", "donors.csv"))}})
     archive(run, "sc_report.py")
     gate = freeze_review(run, "stage2", fixture)
     cfg = {"accession": "SC_TEST", "modality": "scrna", "question": "Does treatment shift expression?",
