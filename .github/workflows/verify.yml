@@ -72,3 +72,8 @@ jobs:
           python -W error scripts/visual_gate.py --self-test
           python -W error scripts/test_visual_gate.py
           python -W error scripts/test_all_reporters_visual_gate.py
+
+      - name: Run Sprint 2B donor-view regressions without R (warnings as errors)
+        run: |
+          set -euo pipefail
+          python -W error -B scripts/test_sc_donor_integration.py Exports RequiredNegatives FurtherNegatives

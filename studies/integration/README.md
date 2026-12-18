@@ -78,7 +78,12 @@ against the parent's latest Gate A and recomputes axes, cell membership, donor
 labels and matrix values. The two views of one CITE-seq run are one study. No
 other parent may repeat. Gate B freezes each descriptor, matrix and donor ledger.
 Run `scripts/test_sc_donor_integration.py` to replay the CITE-seq and proteomics
-fixture, its partial-overlap variant and the rejected mutations.
+fixture, its partial-overlap variant and the rejected mutations. Its `Exports`,
+`RequiredNegatives` and `FurtherNegatives` classes need no R. `EndToEnd` does.
+Recomputed view values must agree within a tolerance of `1e-9`, while Gate A
+compares exact file bytes by SHA-256, so smaller edits are still caught there.
+Reviewer snapshots copy files up to 2 MB, and larger matrices are bound by
+their hash and size without being copied.
 
 For B1/B2, use the reviewed donor-level matrix as `primary_table`, with exactly
 one retained observation per donor per view. Supply comparable transformed

@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import validate_integration as vi
 from validate_design import validate
 
+# Declared when R is absent, so manifests stay valid for the Python-only checks. Live runs compare the real version.
+CHECKED_ENGINES = {"metafor": "4.8.0", "MOFA2": "1.12.1", "mixOmics": "6.26.0"}
 H, O, V = "02_harmonization", "04_results", "05_review"
 EST = dict(target_population="synthetic adult donors", numerator_population="treated simulated samples",
            denominator_population="control simulated samples", feature_id_type="simulation ID",
@@ -67,7 +69,8 @@ def parent(root, name, donors, n_features, seed, *, approved=True, shuffle=False
     thresholds = q/"qc_thresholds.json"
     save(thresholds, {"min_count": 1})
     code, design = validate(matrix, d/"samples.csv", "sample_id", "condition", "batch",
-                            numerator="treated", denominator="control", unit_col="donor")
+                            numerator="treated", denominator="control", unit_col="donor",
+                            modality="proteomics" if name == "Protein" else "bulk_rnaseq")
     assert not code, design
     design["inputs"] = {"metadata": {"path": "samples.csv", "sha256": vi.sha256(d/"samples.csv")},
                         "counts": {"path": "../02_qc_and_prep/view.csv", "sha256": vi.sha256(matrix)}}
@@ -112,7 +115,7 @@ def manifest(regime, parents):
             if entry["assay_id"] == "A1":
                 entry["row_eligibility"] = {"exclude_influence_flagged": True}
     doc = dict(schema_version="1.0", regime=regime, integration_id="synthetic_"+regime, engine=engine,
-               engine_version=vi.engine_version(engine), question="Do the synthetic views agree across cohorts?",
+               engine_version=vi.engine_version(engine) or CHECKED_ENGINES[engine], question="Do the synthetic views agree across cohorts?",
                ncbi_taxon_id=9606, container="MultiAssayExperiment" if paired else "none", upstream_runs=entries,
                donor_overlap_audit=dict(pairing="partial" if paired else "independent" if regime=="A" else "unpaired",
                                         n_shared_units=24 if paired else 0, cross_layer_donor_correlation=False))
@@ -268,7 +271,6 @@ class Guardrails(unittest.TestCase):
     def test_leverage_and_collapse(self):
         import run_integration as runner
         entry = parent(self.root,"CITE",[f"cd{j}" for j in range(12)],20,9)
-        entry["modality"] = "citeseq"
         result = runner.diagnostics(manifest("C",[self.parents[1],entry]))
         self.assertTrue({"DONOR_LEVERAGE","WNN_COLLAPSE"} <= {x["code"] for x in result["findings"]})
 

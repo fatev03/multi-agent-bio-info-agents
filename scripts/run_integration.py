@@ -69,8 +69,6 @@ def validate_manifest(run, fixture, publish=False):
     require(report["status"] == "PASS", "; ".join(report["errors"]))
     regime = manifest["regime"]
     require(regime in ("A", *PAIRED, "C"), f"Unsupported model regime {regime}")
-    duplicates = vi.duplicate_parent_errors(manifest, ROOT, report["upstream"])
-    require(not duplicates, "; ".join(duplicates))
     if regime in PAIRED:
         require(manifest["container"] == "MultiAssayExperiment", "Matched models require MultiAssayExperiment")
         if regime == "B1":
@@ -341,7 +339,7 @@ def diagnostic_views(doc, fixture=False):
     views, weights = [], {}
     for entry in doc["upstream_runs"]:
         base, aid = parent(entry), entry["assay_id"]
-        if entry.get("donor_view"):
+        if vi.needs_donor_view(entry, ROOT, doc["regime"], fixture):
             require(paired, "Donor views are inputs of matched models only")
             views.append(stats.donor_view(entry, ROOT, fixture))
             continue
@@ -362,13 +360,14 @@ def diagnostic_views(doc, fixture=False):
         if w.is_file():
             weights[aid] = w
     stats.ids([v.name for v in views], "view names")
+    require(not (weights and any(v.donor_level for v in views)), stats.NO_CELL_WEIGHTS)
     return views, weights
 
 
-def diagnostics(doc):
+def diagnostics(doc, fixture=False):
     # Route independent DE parents through their verified donor profiles. No effect or
     # uncertainty column can become an observation in a donor leverage calculation.
-    views, weights = diagnostic_views(doc)
+    views, weights = diagnostic_views(doc, fixture)
     report = dict(audit="integration-audit", views={}, findings=[], scale="linear")
     stats.integrate(views, "linear", False, weights, report)
     statuses = {f["severity"] for f in report["findings"]}
@@ -404,7 +403,7 @@ def prepare(run, manifest, fixture):
         expected = set.intersection(*(vi.unit_ids(parent(e), e)[0] for e in doc["upstream_runs"]))
         require(sorted(expected) == report["matched_donors"], "Diagnostic overlap differs from verified donors")
     else:
-        report = diagnostics(doc)
+        report = diagnostics(doc, fixture)
     report.update(regime=doc["regime"], fixture=fixture, validator_notes=validated["warnings"])
     report["caveats"] = sorted({f["code"] for f in report["findings"]})
     if doc["regime"] in ("A", "C"):

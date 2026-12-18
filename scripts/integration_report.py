@@ -42,11 +42,12 @@ def parent_unit_sets(upstream_runs, resolve):
     return out
 
 
-def parent_label(upstream_runs, noun="parents"):
-    """Count parent runs, not views: the RNA and ADT views of one CITE-seq run are one study."""
-    runs = len({str(e["run_dir"]) for e in upstream_runs})
-    views = len(upstream_runs)
-    return f"{views} {noun}" if runs == views else f"{views} views from {runs} {noun}"
+def parent_label(upstream_runs):
+    """Count studies by resolved run directory: the RNA and ADT views of one CITE-seq run are one study, however
+    each entry spells the path."""
+    from validate_integration import ROOT, resolve_run
+    runs, views = len({resolve_run(e, ROOT) for e in upstream_runs}), len(upstream_runs)
+    return f"{views} parent studies" if runs == views else f"{views} views from {runs} parent studies"
 
 
 def donor_count(regime, attrition, parent_units):
@@ -200,7 +201,7 @@ def proposal(lock, audit, metrics):
     parents = "\n".join(f"- {p['assay_id']} / {p['contrast_numerator']} versus {p['contrast_denominator']}"
                         + (f" / donor-level {p['donor_view']['assay']} view {p['donor_view']['path']}"
                            if p.get("donor_view") else "") for p in doc["upstream_runs"])
-    label = parent_label(doc["upstream_runs"], "parent runs")
+    label = parent_label(doc["upstream_runs"])
     if "views" in label:
         parents += f"\n\n{label}. Views of one run are assays of the same study, not independent evidence."
     decisions = ", ".join(audit["caveats"]) or "None"
@@ -300,7 +301,7 @@ def report(run, dest, lock, record):
 
     line("Cohort and assay review",23,bold=True)
     line(doc["question"],12)
-    line(f"{parent_label(doc['upstream_runs'], 'parent studies')}   /   {counts['common']:,} common {counts['common_unit']}",13,TEAL,True,8)
+    line(f"{parent_label(doc['upstream_runs'])}   /   {counts['common']:,} common {counts['common_unit']}",13,TEAL,True,8)
     for name,c in counts["views"].items():
         detail = f"   /   {c['unmatched']} unmatched donors" if "unmatched" in c else ""
         line(f"{name}   /   {c['retained']:,} of {c['input']:,} features retained{detail}")

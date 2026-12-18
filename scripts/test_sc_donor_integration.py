@@ -5,7 +5,7 @@ The fixture (studies/integration/synthetic.py) takes eight donors, two cell type
 real run_sc.py phases, mock Gate A and fixture handoff. One cell type gives three views from two parent runs.
 
   Exports, RequiredNegatives, FurtherNegatives
-                       no R needed: a Python stand-in replaces model.R, every other step is the production code.
+                       no R needed, as in CI: a Python stand-in replaces model.R, every other step is the production code.
   EndToEnd             model.R, MultiAssayExperiment, MOFA2 (B1) and mixOmics (B2); skipped when R lacks them.
 
 Negatives come in two layers. A file changed after Gate A is stopped by the evidence hashes. The same change with every
@@ -16,8 +16,10 @@ from copy import deepcopy
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -28,7 +30,8 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/"studies/integration"), str(ROOT/"scripts")]
-from synthetic import CITE_DONORS, CITE_TYPES, H, O, V, cite_parent, decision, matched_manifest, mock, parent, read, save
+from synthetic import CITE_DONORS, CITE_TYPES, H, O, V, cite_parent, decision, manifest, matched_manifest, mock, \
+    parent, read, save
 import run_integration as runner
 import run_sc
 import stats_diagnostics as stats
@@ -60,6 +63,11 @@ def pick(parents, kind=KIND):
     return [p for p in parents if read(Path(p["run_dir"])/p["donor_view"]["path"])["cell_type"] == kind]
 
 
+def relative(entry):
+    """The same parent, spelled as a path relative to the project root."""
+    return dict(entry, run_dir=os.path.relpath(Path(entry["run_dir"]).resolve(), ROOT.resolve()))
+
+
 def engines():
     return all(vi.engine_version(p) for p in ("MOFA2", "mixOmics", "MultiAssayExperiment", "edgeR", "Seurat"))
 
@@ -83,6 +91,26 @@ class Case(unittest.TestCase):
 
     def validate(self, doc, fixture=True):
         return vi.validate(self.integration(doc), ROOT, fixture)
+
+    def audit(self, run, *args, fixture=True):
+        """Standalone stats_diagnostics.py: (exit code, finding details)."""
+        out = Path(tempfile.mkdtemp(dir=self.dir))/"audit"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = stats.main(["integration-audit", *map(str, args or ("--integration-dir", run)), "--out", str(out),
+                               *(["--fixture"] if fixture and not args else [])])
+        return code, " ".join(f["detail"] for f in read(out/"report.json")["findings"])
+
+    def blocked_everywhere(self, doc, pattern, fixture=True):
+        """The validator, the statistical audit and the runner, including the runner's own loader."""
+        report = self.validate(doc, fixture)
+        self.assertEqual(report["status"], "BLOCK")
+        self.assertRegex("; ".join(report["errors"]), pattern)
+        code, detail = self.audit(self.integration(doc), fixture=fixture)
+        self.assertEqual(code, 1)
+        self.assertRegex(detail, pattern)
+        with self.assertRaisesRegex(ValueError, pattern):
+            runner.diagnostic_views(doc, fixture)
+        self.blocks(doc, pattern, fixture)
 
     def blocks(self, doc, pattern, fixture=True):
         """The runner stops in prepare: no reviewed plan, no model input and no fit can exist."""
@@ -234,11 +262,42 @@ class Exports(Case):
     def test_study_count(self):
         from integration_report import parent_label, parent_unit_sets
         runs = matched_manifest("B1", self.views, self.bulk)["upstream_runs"]
-        self.assertEqual(parent_label(runs), "3 views from 2 parents")
-        self.assertEqual(parent_label([runs[0], runs[2]]), "2 parents")
+        self.assertEqual(parent_label(runs), "3 views from 2 parent studies")
+        self.assertEqual(parent_label([runs[0], runs[2]]), "2 parent studies")
         sets = parent_unit_sets(runs, runner.parent)
         self.assertTrue(all(ids == set(CITE_DONORS) for ids, _ in sets.values()))
         self.assertIn("integration_views/pb_001/donors.csv", sets[runs[0]["assay_id"]][1])
+
+
+    def test_reports_count_one_study_per_resolved_path(self):
+        """A relative and an absolute path to one CITE-seq run are one study in every report output."""
+        import integration_report as report
+        doc = matched_manifest("B2", [self.views[0], relative(self.views[1])], self.bulk)
+        self.assertNotEqual(doc["upstream_runs"][0]["run_dir"], doc["upstream_runs"][1]["run_dir"])
+        self.assertEqual(self.validate(doc)["status"], "PASS")
+        run = self.integration(doc)
+        out, dest = run/O, self.dir/"report"
+        dest.mkdir()
+        self.audit(run)
+        audit = read(next(self.dir.glob("*/audit/report.json")))
+        names = [e["assay_id"] for e in doc["upstream_runs"]]
+        counts = {n: dict(input=9, retained=8, unmatched=0) for n in names}
+        metrics = dict(max_batch_R2=None)
+        lock = dict(manifest=doc, fixture=True, counts=counts, common=8, decision=decision("B2"))
+        save(out/"integration_audit.json", audit)
+        save(out/"model_attrition.json", dict(regime="B2", views=counts, common=8, common_unit="donors"))
+        save(out/"analysis_summary.json", metrics)
+        pd.DataFrame([dict(view=n, factor=f, R2=.4) for n in names for f in ("F1", "joint")]).to_csv(
+            out/"variance_explained.csv", index=False)
+        report.plot_audit(audit, out)
+        report.model_plot(out, run, "B2")
+        report.report(run, dest, lock, dict(round=1, gate_status="TEST_PASS"))
+        pdf = subprocess.run(["pdftotext", dest/"Integration_Report.pdf", "-"], capture_output=True, text=True, check=True)
+        for text in (pdf.stdout, (dest/"integration_schematic.html").read_text(),
+                     report.proposal(lock, dict(audit, caveats=[]), metrics)):
+            text = " ".join(text.split())
+            self.assertIn("3 views from 2 parent studies", text)
+            self.assertNotIn("3 parent", text)
 
 
 class Mutations(Case):
@@ -383,7 +442,7 @@ class FurtherNegatives(Mutations):
         doc = dict(self.doc([bare]), schema_version="1.0")
         self.assertIn("'1.1' was expected", str(self.validate(doc)["errors"]))
         doc["upstream_runs"][0]["modality"] = "bulk_rnaseq"
-        self.assertIn("differs from the parent's registered 'citeseq'", str(self.validate(doc)["errors"]))
+        self.assertIn("differs from the parent's recorded 'citeseq'", str(self.validate(doc)["errors"]))
 
     def test_unsafe_paths(self):
         good = self.rna["donor_view"]
@@ -407,13 +466,13 @@ class FurtherNegatives(Mutations):
         self.descriptor("adt", feature_axis_sha256=vi.axis_sha256(names, "feature IDs"))
         self.assertEqual(len(names), d["n_features"])
         self.review_again()
-        self.blocks(self.doc(), "isotype controls in the ADT view")
+        self.blocks(self.doc(), "isotype controls in the normalized ADT table")
 
     def test_registry_relabel(self):
         path = self.run_dir/vi.REGISTRY_REL
         save(path, dict(read(path), unit_level="donor"))
         self.review_again()
-        self.assertIn("cell-level matrix registry", self.validated_errors())
+        self.assertIn("contradictory parent identity", self.validated_errors())
 
     def test_n_cells_and_nonfinite(self):
         original = (self.folder/"donors.csv").read_text()
@@ -453,6 +512,127 @@ class FurtherNegatives(Mutations):
         same["upstream_runs"][1]["assay_id"] = same["upstream_runs"][0]["assay_id"]
         self.assertTrue(vi.duplicate_parent_errors(same, ROOT, records))
 
+    # Codex review of Commit 1. Each attack refreshes every hash and repeats Gate A.
+    def raw_counts_entry(self):
+        rel = "04_results/pb_000/counts.csv"
+        entry = {k: v for k, v in self.rna.items() if k not in ("donor_view", "primary_table_format")}
+        return dict(entry, modality="bulk_rnaseq", primary_table=rel, primary_table_sha256=vi.sha256(self.run_dir/rel))
+
+    def test_registry_relabeled_as_bulk(self):
+        path = self.run_dir/vi.REGISTRY_REL
+        save(path, dict(read(path), modality="bulk_rnaseq", unit_level="donor"))
+        self.review_again()
+        doc = dict(self.doc([self.raw_counts_entry()]), schema_version="1.0")
+        self.blocked_everywhere(doc, "contradictory parent identity")
+
+    def test_every_identity_record_counts(self):
+        """With registry, design and plan all relabeled, the single-cell configuration alone still contradicts them."""
+        design, plan = self.run_dir/"01_download/design_gate.json", self.run_dir/"execution_plan.json"
+        path = self.run_dir/vi.REGISTRY_REL
+        save(path, dict(read(path), modality="bulk_rnaseq", unit_level="donor"))
+        save(design, {k: v for k, v in dict(read(design), modality="bulk_rnaseq", unit_level="donor").items()
+                      if k != "cell_count"})
+        save(plan, dict(read(plan), modality="bulk_rnaseq", runner="scripts/run_geo.py"))
+        with self.assertRaisesRegex(ValueError, "sc_config.json.* establish a single-cell run"):
+            runner.diagnostic_views(dict(self.doc([self.raw_counts_entry()]), schema_version="1.0"), True)
+
+    def promote(self, run, entries):
+        """A live PASS record over the same evidence, as if live reviewers had approved it."""
+        path = run/V/"critic_gate_stage2_r1.json"
+        gate = read(path)
+        for reviewer in gate["reviewers"].values():
+            reviewer["adapter"] = "live"
+        save(path, dict(gate, gate_status="PASS", fixture=False))
+        self.assertTrue(all(e["stage2_bundle_sha256"] == gate["bundle_sha256"] for e in entries))
+
+    def live_parents(self, config, plan):
+        for rel, flag in ((vi.CONFIG_REL, config), ("execution_plan.json", plan)):
+            save(self.run_dir/rel, dict(read(self.run_dir/rel), fixture=flag))
+        self.review_again()
+        self.promote(self.run_dir, self.views)
+        source = Path(self.bulk["run_dir"])
+        run = Path(tempfile.mkdtemp(dir=self.dir))/"Protein"
+        shutil.copytree(source, run)
+        self.bulk = dict(self.bulk, run_dir=str(run))
+        self.promote(run, [self.bulk])
+
+    def test_live_parents_pass(self):
+        """Control: with both flags false and live PASS records the same study is accepted."""
+        self.live_parents(False, False)
+        report = self.validate(self.doc(), fixture=False)
+        self.assertEqual(report["status"], "PASS", report["errors"])
+
+    def test_live_pass_of_a_fixture_run(self):
+        self.live_parents(True, True)
+        self.blocked_everywhere(self.doc(), "mark this parent as a fixture", fixture=False)
+
+    def test_contradictory_fixture_flags(self):
+        for config, plan in ((True, False), (False, True)):
+            with self.subTest(config=config, plan=plan):
+                self.live_parents(config, plan)
+                self.blocked_everywhere(self.doc(), "contradictory fixture flags", fixture=False)
+                self.blocked_everywhere(self.doc(), "contradictory fixture flags", fixture=True)
+
+    def test_live_pass_of_a_bulk_fixture_run(self):
+        self.live_parents(False, False)
+        save(Path(self.bulk["run_dir"])/"execution_plan.json", {"fixture": True})
+        self.blocked_everywhere(self.doc(), "marks this run as a fixture", fixture=False)
+
+    def test_emptied_isotype_configuration(self):
+        for path in (self.run_dir/O/"adt_normalized.csv", self.folder/"adt.csv"):
+            path.write_text(path.read_text().replace("CD11", "IgG1"))
+        config = self.run_dir/vi.CONFIG_REL
+        save(config, dict(read(config), isotypes=[]))
+        names = pd.read_csv(self.folder/"adt.csv").feature_id.tolist()
+        self.assertIn("IgG1", names)
+        self.descriptor("adt", feature_axis_sha256=vi.axis_sha256(names, "feature IDs"), excluded_controls=[])
+        self.review_again()
+        self.assertEqual(read(self.run_dir/"02_qc_and_prep/qc_empirical.json")["isotypes"], ["IgG1"])
+        self.blocked_everywhere(self.doc(), "empirical QC .*IgG1.* differ from the configuration")
+
+    def test_audit_never_reads_cells_as_a_table(self):
+        counts = self.raw_counts_entry()
+        rel = "02_qc_and_prep/filtered.h5mu"
+        container = {k: v for k, v in self.rna.items() if k not in ("donor_view", "primary_table_format")}
+        container.update(primary_table=rel, primary_table_sha256=vi.sha256(self.run_dir/rel))
+        for entry in (counts, dict(counts, modality="citeseq"), container):
+            for version in ("1.0", "1.1"):
+                with self.subTest(modality=entry["modality"], table=entry["primary_table"], version=version):
+                    code, detail = self.audit(self.integration(dict(self.doc([entry]), schema_version=version)))
+                    self.assertEqual(code, 1)
+                    self.assertRegex(detail, "donor_view|'1.1' was expected|recorded 'citeseq'")
+
+    def test_cell_weights_never_join_donor_views(self):
+        weights, run = self.run_dir/O/"wnn_weights.csv", self.integration(self.doc())
+        self.assertEqual(self.audit(run)[0], 0)
+        explicit = self.audit(None, "--integration-dir", run, "--fixture", "--wnn-weights", weights)
+        paths = self.audit(None, "--view", f"rna={self.folder/'rna.csv'}", "--view", f"adt={self.folder/'adt.csv'}",
+                           "--metadata", self.folder/"donors.csv", "--wnn-weights", weights)
+        shutil.copyfile(weights, run/O/"wnn_weights.csv")
+        for code, detail in (explicit, paths, self.audit(run)):
+            self.assertEqual(code, 1)
+            self.assertIn("Cell-level WNN weights", detail)
+        other = Path(tempfile.mkdtemp(dir=self.dir))/"Protein"
+        shutil.copytree(self.bulk["run_dir"], other)
+        shutil.copyfile(weights, other/O/"wnn_weights.csv")
+        self.bulk = dict(self.bulk, run_dir=str(other))
+        with self.assertRaisesRegex(ValueError, "Cell-level WNN weights"):
+            runner.diagnostic_views(self.doc(), True)
+
+    def test_duplicate_bulk_parent(self):
+        twin = dict(relative(self.bulk), assay_id="Twin")
+        for other in (twin, dict(self.bulk, assay_id="Twin")):
+            doc = manifest("B2", [self.bulk, other])
+            doc["donor_overlap_audit"].update(pairing="matched", n_shared_units=8)
+            self.assertIn("Duplicate parent Protein", str(self.validate(doc)["errors"]))
+
+    def test_wrong_shared_units(self):
+        doc = self.doc()
+        doc["donor_overlap_audit"]["shared_units"] = CITE_DONORS[::-1]
+        self.assertEqual(self.validate(doc)["status"], "PASS")
+        doc["donor_overlap_audit"]["shared_units"] = [*CITE_DONORS[:-1], "009"]
+        self.assertIn("shared_units", str(self.validate(doc)["errors"]))
+
     def bulk_with(self, change):
         """A bulk parent whose donor table differs, approved by its own mock Gate A."""
         root = self.dir/"bulk"
@@ -478,9 +658,11 @@ class EndToEnd(Case):
     """Real model.R exports and real fits. The planted signal is recovered from three views of two studies."""
     def fit(self, regime, components):
         source, parents, bulk = build("real", real_r=True)
+        views = pick(parents)
+        views[1] = relative(views[1])
         self.assertNotIn("IgG1", (source/O/"adt_normalized.csv").read_text())
         run = self.dir/regime
-        doc = matched_manifest(regime, pick(parents), bulk)
+        doc = matched_manifest(regime, views, bulk)
         self.phase("prepare", run, doc)
         audit = read(run/H/runner.AUDIT)
         self.assertEqual((audit["matched_donors"], audit["wnn"]), (CITE_DONORS, {}))
@@ -500,7 +682,7 @@ class EndToEnd(Case):
             for rel in (e["primary_table"], e["donor_view"]["path"], str(Path(e["donor_view"]["path"]).parent/"donors.csv")):
                 self.assertEqual(frozen[f"upstream/{e['assay_id']}/{rel}"], vi.sha256(source/rel))
         self.phase("handoff", run)
-        self.assertIn("3 views from 2 parents", (run/V/"integration_schematic.html").read_text())
+        self.assertIn("3 views from 2 parent studies", (run/V/"integration_schematic.html").read_text())
         index = read(run/"final_handoff/HANDOFF.json")
         self.assertEqual((index["status"], index["gate_b"]), ("FIXTURE_ONLY", "TEST_PASS"))
         figures = read(run/"final_handoff/figures/figure_manifest.json")

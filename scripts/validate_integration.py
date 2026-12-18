@@ -139,6 +139,14 @@ OBSERVATIONS_REL = "02_qc_and_prep/obs.csv"
 REGISTRY_REL = "02_qc_and_prep/matrix_registry.json"
 CONFIG_REL = "01_download/sc_config.json"
 SUMMARY_REL = "04_results/analysis_summary.json"
+DESIGN_REL = "01_download/design_gate.json"
+EMPIRICAL_REL = "02_qc_and_prep/qc_empirical.json"
+PLAN_REL = "execution_plan.json"
+MODALITY_ALIASES = {"scrnaseq": "scrna", "atacseq": "bulk_atac"}
+CELL_CONFIGS = (CONFIG_REL, "01_download/multiome_config.json")
+CELL_RUNNERS = ("scripts/run_sc.py", "scripts/run_multiome.py")
+FIXTURE_RECORDS = (*CELL_CONFIGS, "01_download/proteomics_config.json", "01_download/study_config.json",
+                   "02_qc_and_prep/model_config.json", PLAN_REL)
 NORMALIZATION = {
     "log2_1p_cpm": "log2(1 + CPM) of summed raw counts per donor",
     "dsb": "dsb::DSBNormalizeProtein with matched empty droplets, then the mean over cells per donor",
@@ -307,6 +315,16 @@ def check_donor_view(run: Path, rel: str, digest: str | None = None, approved: d
     controls = cfg.get("isotypes") or []
     if d["excluded_controls"] != (controls if assay == "adt" else []):
         raise ValueError("excluded_controls differ from the configured isotype controls")
+    if d["modality"] == "citeseq":
+        # The empirical QC inventory is an independent record: emptying the configuration cannot hide a control.
+        observed = load_json_strict(load(EMPIRICAL_REL, None, "empirical QC")).get("isotypes")
+        if not isinstance(observed, list) or sorted(map(str, observed)) != sorted(map(str, controls)):
+            raise ValueError(f"isotype controls in the empirical QC {observed} differ from the configuration {controls}")
+        panel = load("04_results/adt_normalized.csv", None, "normalized ADT table")
+        with panel.open(newline="", encoding="utf-8") as fh:
+            survived = sorted(set(next(csv.reader(fh), [])) & {*controls, *observed})
+        if survived:
+            raise ValueError(f"isotype controls in the normalized ADT table: {survived}")
 
     # Donor ledger and matrix, loaded together.
     columns = ["sample_id", "donor", "condition", *(["batch"] if cfg.get("batch") else []), "cell_type", "n_cells"]
@@ -358,9 +376,92 @@ def check_donor_view(run: Path, rel: str, digest: str | None = None, approved: d
     return DonorView(d, features, donors, values, ledger)
 
 
+def _parent_records(run: Path, rels) -> tuple[dict, list[str]]:
+    """({path: object}, problems) for the parent records that exist. A malformed record is a problem, not absent."""
+    from visual_gate import load_json_strict, safe_path
+    found, problems = {}, []
+    for rel in rels:
+        try:
+            path = safe_path(run, rel)
+            if path.exists():
+                found[rel] = load_json_strict(path)
+                if not isinstance(found[rel], dict):
+                    raise ValueError(f"{rel} is not a JSON object")
+        except (OSError, ValueError) as exc:
+            found.pop(rel, None)
+            problems.append(f"unreadable parent record: {exc}")
+    return found, problems
+
+
+def parent_identity(run: Path) -> tuple[str | None, list[str]]:
+    """(modality, contradictions) of a parent from its registry, design gate, assay configuration and execution plan.
+
+    No single record decides. One that calls a single-cell run bulk, or donor-level, contradicts the others and is an
+    error. Legacy bulk RNA-seq runs record no modality and give (None, [])."""
+    found, problems = _parent_records(run, (REGISTRY_REL, DESIGN_REL, *CELL_CONFIGS, PLAN_REL))
+    claims, cell, donor = {}, [], []
+    for rel, record in found.items():
+        modality = record.get("modality")
+        if modality is not None:
+            claims[rel] = MODALITY_ALIASES.get(str(modality), str(modality))
+            (cell if claims[rel] in SINGLE_CELL else donor).append(rel)
+        if rel in (REGISTRY_REL, DESIGN_REL) and record.get("unit_level") is not None:
+            (cell if record["unit_level"] == "cell" else donor).append(rel)
+        if rel in CELL_CONFIGS or record.get("runner") in CELL_RUNNERS or "cell_count" in record:
+            cell.append(rel)
+    if (run / VIEW_ROOT).exists():
+        cell.append(VIEW_ROOT)
+    if len(set(claims.values())) > 1:
+        problems.append(f"contradictory parent modality: {claims}")
+    if cell and donor:
+        problems.append(f"contradictory parent identity: {sorted(set(cell))} establish a single-cell run, "
+                        f"{sorted(set(donor))} declare bulk or donor-level data")
+    if cell and not claims:
+        problems.append(f"{sorted(set(cell))} establish a single-cell run but no record names its modality")
+    return next(iter(claims.values()), None), problems
+
+
+def fixture_errors(run: Path, fixture: bool) -> list[str]:
+    """A run marked as a fixture never enters live integration, even with a live PASS gate. Records that state
+    different fixture flags are rejected in both modes."""
+    from visual_gate import plan_fixture_errors
+    found, problems = _parent_records(run, FIXTURE_RECORDS)
+    problems += plan_fixture_errors(run, fixture)
+    flags = {rel: record["fixture"] for rel, record in found.items() if "fixture" in record}
+    if any(type(v) is not bool for v in flags.values()):
+        problems.append(f"fixture must be true or false: {flags}")
+    elif len(set(flags.values())) > 1:
+        problems.append(f"contradictory fixture flags: {flags}")
+    if not fixture and any(v is True for v in flags.values()):
+        problems.append(f"{[rel for rel, v in flags.items() if v is True]} mark this parent as a fixture: it cannot "
+                        "enter live integration")
+    return problems
+
+
+def needs_donor_view(entry: dict, project_root: Path, regime: str, fixture: bool) -> bool:
+    """Choose the loader of one parent: True for resolve_donor_view(), False for its own table or container.
+
+    Called before any matrix is opened, by verify_upstream(), run_integration.py and stats_diagnostics.py. Raises
+    ValueError on contradictory identity or fixture records, when the entry's modality differs from what the parent's
+    records establish, and when a matched model would read a scRNA or CITE-seq parent without a donor view."""
+    run = resolve_run(entry, project_root)
+    modality, problems = parent_identity(run)
+    problems += fixture_errors(run, fixture)
+    declared = MODALITY_ALIASES.get(entry.get("modality"), entry.get("modality"))
+    if modality is not None and declared != modality:
+        problems.append(f"declared modality {declared!r} differs from the parent's recorded {modality!r}")
+    view = entry.get("donor_view") is not None
+    if regime in ("B1", "B2") and not view and {declared, modality} & set(VIEW_MODALITIES):
+        problems.append("a single-cell parent of a matched model needs a reviewed donor_view")
+    if problems:
+        raise ValueError("; ".join(problems))
+    return view
+
+
 def parent_approval(run: Path, entry: dict, project_root: Path, fixture: bool) -> tuple[dict, dict, list[str]]:
     """(gate record, {evidence path: sha256}, staleness errors) of a parent's latest Gate A. Raises when the approval
-    does not verify. Fixture mode also accepts a mock TEST_PASS parent; a live PASS parent is always accepted."""
+    does not verify. Fixture mode also accepts a mock TEST_PASS parent. Live mode rejects every parent that any of its
+    records marks as a fixture, whatever its gate says."""
     from gate_verify import latest_round, verify_gate
 
     try:
@@ -369,6 +470,9 @@ def parent_approval(run: Path, entry: dict, project_root: Path, fixture: bool) -
         if not fixture:
             raise
         gate = verify_gate(run, "stage2", fixture=True, project_root=project_root)
+    flagged = fixture_errors(run, fixture)
+    if flagged:
+        raise ValueError("; ".join(flagged))
     review = run / "05_review"
     latest = latest_round(review, "stage2")
     errors = []
@@ -393,6 +497,9 @@ def resolve_donor_view(entry: dict, project_root: Path, fixture: bool = False,
             entry.get("unit_column") != "donor":
         raise ValueError("a donor view needs modality scrna or citeseq, primary_table_format csv and unit_column donor")
     run = resolve_run(entry, project_root)
+    modality, problems = parent_identity(run)
+    if problems or modality != entry["modality"]:
+        raise ValueError("; ".join(problems) or f"the parent's records establish modality {modality!r}")
     if approved is None:
         _, approved, stale = parent_approval(run, entry, project_root, fixture)
         if stale:
@@ -415,14 +522,6 @@ def view_ledger(run: Path, entry: dict) -> list[dict]:
         return _records(_reviewed_file(run, meta["path"], meta["sha256"], None, "donor ledger"), ["donor", "condition"])
     except (OSError, ValueError, KeyError, TypeError):
         return []
-
-
-def registered_modality(run: Path) -> str | None:
-    """Modality the parent itself registered; an entry cannot relabel a single-cell run to avoid the view rules."""
-    try:
-        return json.loads((run / REGISTRY_REL).read_text(encoding="utf-8")).get("modality")
-    except (OSError, ValueError, AttributeError):
-        return None
 
 
 def duplicate_parent_errors(manifest: dict, project_root: Path, records: list[dict]) -> list[str]:
@@ -449,12 +548,11 @@ def duplicate_parent_errors(manifest: dict, project_root: Path, records: list[di
 
 
 def donor_view_errors(manifest: dict, project_root: Path, records: list[dict]) -> list[str]:
-    """Cross-parent rules for a matched analysis that uses donor views. Skipped for a parent that is missing: that is
-    already an error of verify_upstream()."""
+    """Cell type, biological unit and condition rules across the parents of a matched analysis with donor views."""
     entries = manifest["upstream_runs"]
     if not any("donor_view" in e for e in entries):
         return []
-    errors = duplicate_parent_errors(manifest, project_root, records)
+    errors = []
     kinds = sorted({r["donor_view"]["cell_type"] for r in records if r.get("donor_view")})
     if len(kinds) > 1:
         errors.append(f"a matched single-cell analysis uses one cell type, found {kinds}")
@@ -519,12 +617,12 @@ def verify_upstream(manifest: dict, project_root: Path, fixture: bool) -> tuple[
             continue
         rec.update(gate_status=gate["gate_status"], round=gate["round"], bundle_sha256=gate["bundle_sha256"])
         errors += [f"{aid}: {problem}" for problem in stale]
-        actual_modality = registered_modality(run)
-        if actual_modality in VIEW_MODALITIES and entry.get("modality") != actual_modality and \
-                not (actual_modality == "scrna" and entry.get("modality") == "scrnaseq"):
-            errors.append(f"{aid}: declared modality {entry.get('modality')!r} differs from the parent's registered "
-                          f"{actual_modality!r}")
-        if entry.get("donor_view") is not None:
+        try:
+            view_parent = needs_donor_view(entry, project_root, manifest.get("regime"), fixture)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errors.append(f"{aid}: {exc}")
+            view_parent = False
+        if view_parent:
             try:
                 view = resolve_donor_view(entry, project_root, fixture, approved).descriptor
                 rec["donor_view"] = {k: view[k] for k in ("assay", "group_id", "cell_type", "n_donors", "n_features",
@@ -729,6 +827,9 @@ def regime_errors(manifest: dict, project_root: Path) -> list[str]:
         else:
             missing.append(r["assay_id"])
     shared = set.intersection(*units.values()) if len(units) == len(runs) and units else set()
+    if "shared_units" in audit and (sorted(audit["shared_units"]) != sorted(shared)):
+        errors.append(f"donor_overlap_audit shared_units {sorted(audit['shared_units'])} differ from the units the "
+                      f"parents share {sorted(shared)}")
 
     if regime == "A":
         if len(contrasts) != 1:
@@ -848,6 +949,7 @@ def validate(run_dir: Path, project_root: Path, fixture: bool = False, check_eng
         up_errors, upstream = verify_upstream(manifest, project_root, fixture)
         errors += up_errors
         errors += regime_errors(manifest, project_root)
+        errors += duplicate_parent_errors(manifest, project_root, upstream)
         errors += donor_view_errors(manifest, project_root, upstream)
         if manifest["regime"] == "A":
             for entry in manifest["upstream_runs"]:
