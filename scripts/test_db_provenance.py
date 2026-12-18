@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""Offline regressions for database provenance, credential isolation and design-aware claim integrity.
+
+No test opens a network connection: sockets are disabled for the whole module, "live" answers come from a patched
+transport (db_proxy._open_live) and everything else from fixture files. Every value is synthetic.
+
+    python3 -W error -B scripts/test_db_provenance.py [Ledger] [Credentials] [Claims] [Design] [Release]
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import audit_claims as ac  # noqa: E402
+import db_proxy as dp  # noqa: E402
+import gate_verify as gv  # noqa: E402
+import visual_gate as vg  # noqa: E402
+
+KEY = "s3cr3t/ncbi+key=1234567890"
+ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+OBSERVATIONAL = {"schema": "study_design/1", "design_class": "observational",
+                 "rationale": "Tissue states were sampled as found, nothing was assigned."}
+INTERVENTION = {"schema": "study_design/1", "design_class": "interventional", "assignment": "randomized",
+                "control": "vehicle", "rationale": "Animals were randomised to prolactin or vehicle.",
+                "interventions": [{"name": "Prolactin", "aliases": ["PRL"], "condition_level": "lactating"}]}
+
+
+def no_network(*_args, **_kwargs):
+    raise AssertionError("a test tried to open a network connection")
+
+
+def setUpModule():
+    for name in ("connect", "connect_ex"):
+        patcher = mock.patch.object(socket.socket, name, no_network)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+    patcher = mock.patch.dict(os.environ)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    for name in [n for n in os.environ if dp.SECRET_NAME.fullmatch(n) or n.startswith("DB_PROXY_")]:
+        del os.environ[name]
+
+
+class Answer(io.BytesIO):
+    """What urlopen returns."""
+    status = 200
+
+    def __init__(self, body, ctype="application/json"):
+        super().__init__(body if isinstance(body, bytes) else json.dumps(body).encode())
+        self.headers = {"Content-Type": ctype}
+
+
+def live(body, seen=None):
+    """Patch the live transport so every request gets this body (or the result of calling it)."""
+    def send(req, timeout=None):
+        if seen is not None:
+            seen.append(req)
+        answer = body(req) if callable(body) else body
+        if isinstance(answer, Exception):
+            raise answer
+        return Answer(answer)
+    return mock.patch.object(dp, "_open_live", send)
+
+
+def summary(pmid="12345678", title="Mammary biology", **extra):
+    return {"result": {"uids": [pmid], pmid: {"uid": pmid, "title": title, **extra}}}
+
+
+def get(out, pmid="12345678", url=ESUMMARY, body=None, db="pubmed", **kw):
+    with live(summary(pmid) if body is None else body):
+        return dp.fetch(url, out, params={"db": db, "id": pmid}, tag="pubmed", min_interval=0, retries=0, **kw)
+
+
+def edit_json(path: Path, **changes):
+    path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="dbprov_")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.run_dir = self.tmp / "runs" / "2026-01-01_DEMO"
+        self.out = self.run_dir / dp.DB_REL
+        self.ledger = self.out / dp.LEDGER
+
+    def copy(self, tag):
+        dest = self.tmp / tag / "runs" / self.run_dir.name
+        shutil.copytree(self.run_dir, dest, symlinks=True)
+        return dest
+
+
+class Ledger(Base):
+    def three(self):
+        for pmid in ("1", "2", "3"):
+            get(self.out, pmid)
+
+    def test_receipt_fields(self):
+        rec = get(self.out)
+        state = dp.verify_ledger(self.run_dir / dp.DB_REL)
+        self.assertEqual(state["errors"], [])
+        r = state["receipts"][0]
+        self.assertEqual((r["mode"], r["http_status"], r["record_count"], r["query"]["database"]),
+                         ("live", 200, 1, "NCBI E-utilities:pubmed"))
+        self.assertEqual(r["query"]["params"], [["db", "pubmed"], ["id", "12345678"]])
+        self.assertEqual(r["response_sha256"], vg.sha256_file(Path(rec["path"])))
+        self.assertTrue(vg.parse_utc(r["recorded_utc"]))
+        log = json.loads((self.out / "query_log.json").read_text())
+        self.assertEqual(log[0]["receipt_sha256"], r["receipt_sha256"])
+
+    def test_tampering_is_permanent(self):
+        self.three()
+
+        def forge(folder):
+            """Edit a receipt and recompute its own hash: the chain still breaks."""
+            path = folder / "rec_000002.json"
+            body = {k: v for k, v in json.loads(path.read_text()).items() if k != "receipt_sha256"}
+            path.write_text(json.dumps(dp._seal({**body, "http_status": 201})))
+
+        def relink(folder):
+            target = folder.parent / "moved.json"
+            (folder / "rec_000002.json").rename(target)
+            (folder / "rec_000002.json").symlink_to(target)
+
+        attacks = {"edited": lambda f: edit_json(f / "rec_000002.json", record_count=99), "rehashed": forge,
+                   "missing_middle": lambda f: (f / "rec_000002.json").unlink(),
+                   "missing_last": lambda f: (f / "rec_000003.json").unlink(),
+                   "missing_head": lambda f: (f / dp.HEAD_NAME).unlink(),
+                   "edited_head": lambda f: edit_json(f / dp.HEAD_NAME, count=3),
+                   "added": lambda f: shutil.copy(f / "rec_000003.json", f / "rec_000004.json"),
+                   "malformed": lambda f: (f / "rec_000001.json").write_text("{"),
+                   "symlinked_receipt": relink}
+        for name, attack in attacks.items():
+            with self.subTest(name):
+                folder = self.copy(name) / dp.DB_REL / dp.LEDGER
+                before = {p.name: p.read_bytes() for p in folder.iterdir()}
+                attack(folder)
+                state = dp.verify_ledger(folder.parent)
+                self.assertTrue(state["errors"])
+                self.assertEqual(state["receipts"], [])
+                self.assertTrue((folder / dp.TAMPER_MARKER).is_file())
+                for p in folder.iterdir():              # restoring the bytes does not reopen the ledger
+                    if p.name != dp.TAMPER_MARKER:
+                        p.unlink()
+                for n, data in before.items():
+                    (folder / n).write_bytes(data)
+                self.assertTrue(dp.verify_ledger(folder.parent)["errors"])
+                with self.assertRaisesRegex(dp.LedgerError, "closed"):
+                    get(folder.parent, "9")
+
+    def test_symlinks_and_changed_responses(self):
+        rec = get(self.out)
+        run = self.copy("response_symlink")
+        path = run / dp.DB_REL / rec["response_file"]
+        path.rename(run / "elsewhere.json")
+        path.symlink_to(run / "elsewhere.json")
+        self.assertIn("symlink", dp.verify_ledger(run / dp.DB_REL)["errors"][0])
+        run = self.copy("ledger_symlink")
+        (run / dp.DB_REL / dp.LEDGER).rename(run / "ledger")
+        (run / dp.DB_REL / dp.LEDGER).symlink_to(run / "ledger")
+        self.assertIn("symlink", dp.verify_ledger(run / dp.DB_REL)["errors"][0])
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            get(run / dp.DB_REL, "2")
+        for change, needle in ((lambda p: p.write_text("{}"), "changed"), (lambda p: p.unlink(), "missing")):
+            run = self.copy(needle)
+            change(run / dp.DB_REL / rec["response_file"])
+            self.assertIn(needle, dp.verify_ledger(run / dp.DB_REL)["errors"][0])
+        self.assertEqual(dp.verify_ledger(self.out)["errors"], [])
+
+    def test_ledger_is_bound_to_its_run(self):
+        get(self.out)
+        other = self.run_dir.parent / "2026-01-02_OTHER"
+        shutil.copytree(self.run_dir, other)
+        self.assertIn("belongs to run", dp.verify_ledger(other / dp.DB_REL)["errors"][0])
+
+    def test_changed_answer_keeps_both_files(self):
+        a, b, c = get(self.out), get(self.out, body=summary(title="Renamed")), get(self.out)
+        self.assertNotEqual(a["response_file"], b["response_file"])
+        self.assertEqual(a["response_file"], c["response_file"])
+        self.assertEqual(dp.verify_ledger(self.out)["errors"], [])
+
+    def test_failures_are_receipted(self):
+        gone = urllib.error.HTTPError(ESUMMARY, 404, "nf", {}, io.BytesIO(b'{"e": 1}'))
+        self.assertFalse(get(self.out, body=lambda _r: gone)["ok"])
+        self.assertIsNone(get(self.out, "2", body=lambda _r: urllib.error.URLError("down"))["status"])
+        receipts = dp.verify_ledger(self.out)["receipts"]
+        self.assertEqual([(r["ok"], r["http_status"], r["record_count"]) for r in receipts],
+                         [(False, 404, 0), (False, None, 0)])
+
+    def test_corrupt_log_stops_the_request(self):
+        get(self.out)
+        (self.out / "query_log.json").write_text("[{")
+        with self.assertRaises(ValueError):
+            get(self.out, "2", body=lambda _r: self.fail("a request was sent"))
+
+    def test_database_subfolders_share_one_ledger(self):
+        get(self.out / "raw/europepmc")
+        get(self.out / "raw/string", "2")
+        state = dp.verify_ledger(self.out)
+        self.assertEqual((state["errors"], len(state["receipts"])), ([], 2))
+        self.assertFalse((self.out / "raw/string" / dp.LEDGER).exists())
+
+    def test_parallel_appends(self):
+        with live(summary()), concurrent.futures.ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda i: dp.fetch(ESUMMARY, self.out, params={"id": i}, min_interval=0), range(16)))
+        state = dp.verify_ledger(self.out)
+        self.assertEqual((state["errors"], len(state["receipts"])), ([], 16))
+        self.assertEqual(len(json.loads((self.out / "query_log.json").read_text())), 16)
+
+    def fixtures(self):
+        path = self.tmp / "fixtures.json"
+        path.write_text(json.dumps({"schema": dp.FIXTURE_SCHEMA, "recorded_utc": "2026-01-01T00:00:00+00:00", "responses": [
+            {"url": ESUMMARY, "params": {"db": "pubmed", "id": "1"}, "body": summary("1")},
+            {"url": "https://string-db.org/api/tsv/network", "method": "POST", "form": {"species": "10090"},
+             "content_type": "text/tab-separated-values", "body": "a\tb\n1\t2\n"}]}))
+        return path
+
+    def test_fixture_mode_is_deterministic(self):
+        trees = []
+        for tag in ("a", "b"):
+            out = self.tmp / tag / self.run_dir.name / dp.DB_REL
+            kw = {"mode": "fixture", "fixtures": self.fixtures()}
+            dp.fetch(ESUMMARY + "?id=1", out, params={"db": "pubmed"}, **kw)        # parameter placement is irrelevant
+            dp.fetch("https://string-db.org/api/tsv/network", out, method="post", form={"species": 10090}, **kw)
+            with self.assertRaisesRegex(ValueError, "no fixture response"):
+                dp.fetch(ESUMMARY, out, params={"db": "pubmed", "id": "2"}, **kw)
+            self.assertEqual(dp.verify_ledger(out)["mode"], "fixture")
+            trees.append({p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()})
+        self.assertEqual(*trees)
+
+    def test_modes_never_mix(self):
+        get(self.out)
+        with self.assertRaisesRegex(dp.LedgerError, "live receipts"):
+            dp.fetch(ESUMMARY, self.out, params={"db": "pubmed", "id": "1"}, mode="fixture", fixtures=self.fixtures())
+        opener = mock.Mock(open=lambda req, timeout=None: Answer({}))
+        with self.assertRaisesRegex(ValueError, "injected opener"):
+            dp.fetch(ESUMMARY, self.tmp / "x", opener=opener, mode="live")
+        self.assertEqual(dp.fetch(ESUMMARY, self.tmp / "x", opener=opener)["mode"], "fixture")
+        with mock.patch.dict(os.environ, DB_PROXY_MODE="fixture"), self.assertRaisesRegex(ValueError, "needs a fixture"):
+            dp.fetch(ESUMMARY, self.tmp / "y")
+
+    def test_replay(self):
+        first = get(self.out)
+        with live(lambda _r: self.fail("replay used the transport")):
+            again = dp.fetch(ESUMMARY, self.out, params={"id": "12345678", "db": "pubmed"}, mode="replay")
+            with self.assertRaisesRegex(ValueError, "no receipted response"):
+                dp.fetch(ESUMMARY, self.out, params={"db": "pubmed", "id": "2"}, mode="replay")
+        self.assertEqual(again["response_sha256"], first["response_sha256"])
+        self.assertEqual(len(dp.verify_ledger(self.out)["receipts"]), 1)
+        (self.out / first["response_file"]).write_text("{}")
+        with self.assertRaisesRegex(dp.LedgerError, "changed"):
+            dp.fetch(ESUMMARY, self.out, params={"db": "pubmed", "id": "12345678"}, mode="replay")
+
+    def test_record_counts(self):
+        for body, want in ((b"[1, 2]", 2), (b"", 0), (b'{"esearchresult": {"idlist": ["1", "2", "3"]}}', 3),
+                           (b'{"result": {"uids": ["1", "2"], "1": {"uid": "1"}, "2": {"error": "x"}}}', 1),
+                           (b'{"resultList": {"result": [{}, {}]}}', 2), (b'{"a": 1}', 1), (b"a\nb\n\n", 2),
+                           (b"<S><PubmedArticle/><PubmedArticle/></S>", 2), (b"<p>not xml", None), (b"{bad", None),
+                           (b'<!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>', None)):
+            self.assertEqual(dp.count_records(body), want, body)
+        self.assertEqual(dp.count_records(b"[1]", ok=False), 0)
+
+
+class Credentials(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, NCBI_API_KEY=KEY)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def blob(self):
+        return b"".join(p.read_bytes() for p in self.run_dir.rglob("*") if p.is_file())
+
+    def assert_clean(self):
+        blob = self.blob()
+        for value in (KEY, "s3cr3t", dp.urllib.parse.quote(KEY, safe=""), dp.base64.b64encode(KEY.encode()).decode()):
+            self.assertNotIn(value.encode(), blob)
+
+    def test_key_is_sent_but_never_stored(self):
+        seen = []
+        with live(lambda req: {"echo": req.full_url, "key": KEY}, seen):      # a server that echoes the request
+            rec = dp.fetch(ESUMMARY, self.out, params={"db": "pubmed", "id": "1"}, min_interval=0)
+        self.assertIn(dp.urllib.parse.quote_plus(KEY), seen[0].full_url)
+        self.assert_clean()
+        self.assertNotIn("s3cr3t", json.dumps(rec))
+        receipt = dp.verify_ledger(self.out)["receipts"][0]
+        self.assertEqual((receipt["credentials_used"], receipt["response_redacted"]), (["NCBI_API_KEY"], True))
+
+    def test_transport_errors_are_redacted(self):
+        with live(lambda req: urllib.error.URLError(f"cannot reach {req.full_url}")):
+            rec = dp.fetch(ESUMMARY, self.out, min_interval=0, retries=0)
+        self.assertIn(dp.REDACTED, rec["error"])
+        self.assert_clean()
+
+    def test_key_goes_only_to_its_host_over_tls(self):
+        for url in (EPMC, "http://eutils.ncbi.nlm.nih.gov/x", "https://eutils.ncbi.nlm.nih.gov.evil.example/x"):
+            seen = []
+            with live({}, seen):
+                dp.fetch(url, self.out, min_interval=0)
+            self.assertNotIn("api_key", seen[0].full_url)
+
+    def test_caller_credentials_are_refused(self):
+        cases = [(ESUMMARY + "?api_key=abc", {}), ("https://user:pw@eutils.ncbi.nlm.nih.gov/x", {}),
+                 (ESUMMARY, {"params": {"api_key": "abc"}}), (ESUMMARY, {"headers": {"Authorization": "Bearer abc"}}),
+                 (ESUMMARY, {"method": "POST", "form": {"password": "abc"}}), (ESUMMARY, {"params": {"term": KEY}}),
+                 (ESUMMARY, {"method": "POST", "json_body": {"auth": {"access_token": "abc"}}}),
+                 (ESUMMARY, {"method": "POST", "text_body": f"x {KEY}"})]
+        with live(lambda _r: self.fail("a request was sent")):
+            for url, kw in cases:
+                with self.subTest(url=url, kw=list(kw)), self.assertRaisesRegex(ValueError, "refused") as caught:
+                    dp.fetch(url, self.out, **kw)
+                self.assertNotIn(KEY, str(caught.exception))
+        self.assertFalse(self.run_dir.exists())
+
+    def test_masked_parameters_do_not_collide(self):
+        a, b = (dp.canonical_query("GET", EPMC, {"email": v}) for v in ("me@x.org", "you@x.org"))
+        self.assertNotIn("me@x.org", json.dumps(a))
+        self.assertNotEqual(dp.canonical_sha256(a), dp.canonical_sha256(b))
+
+    def test_cli(self):
+        fixtures = Ledger.fixtures(self)
+        base = [sys.executable, "-W", "error", "-B", str(ROOT / "scripts/db_query.py"), "--url", ESUMMARY, "--out-dir",
+                str(self.out), "--mode", "fixture", "--fixtures", str(fixtures), "--param", "db=pubmed", "--param"]
+        ok = subprocess.run([*base, "id=1"], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        bad = subprocess.run([*base, "api_key=abcdef99"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        self.assertNotIn("abcdef99", bad.stdout + bad.stderr)
+        self.assert_clean()
+
+    def test_child_processes_do_not_inherit_the_key(self):
+        self.assertNotIn("NCBI_API_KEY", dp.scrubbed_env())
+        with self.assertRaises(ValueError):
+            dp.secret("HOME")
+        with mock.patch.dict(os.environ, NCBI_API_KEY="short"), self.assertRaisesRegex(ValueError, "shorter"):
+            dp.secret("NCBI_API_KEY")
+
+
+# ------------------------------------------------------------------------------------------------ claims
+def approve(run: Path, design: dict | None = None, fixture=False) -> dict:
+    """A Gate A approval that genuinely verifies, over the synthetic run's real files."""
+    (run / "01_download/counts.csv").write_text("feature_id,S0\n100,1\n")
+    (run / "02_qc_and_prep").mkdir(exist_ok=True)
+    (run / "02_qc_and_prep/qc_thresholds.json").write_text('{"min_count": 10}\n')
+    vg.tier_a_report(run, "01_download/design_gate.json", "design",
+                     {"counts": "01_download/counts.csv", "metadata": "01_download/samples.csv"}, contrast_estimable=True,
+                     residual_df=3, numerator="lactating", denominator="pregnant")
+    vg.tier_a_report(run, "02_qc_and_prep/threshold_gate.json", "thresholds",
+                     {"thresholds": "02_qc_and_prep/qc_thresholds.json"})
+    (run / "05_review/stage2_proposal.md").write_text("# Proposal\n")
+    rels = ["01_download/design_gate.json", "01_download/samples.csv", "04_results/differential_expression.csv"]
+    if design is not None:
+        (run / ac.REL["study"]).write_text(json.dumps(design))
+        rels.append(ac.REL["study"])
+    files = [{"path": f"run/{r}", "sha256": vg.sha256_file(run / r), "bytes": 1, "copied": True} for r in rels]
+    vg.write_json(run / "05_review/evidence_manifest_stage2_r1.json", {"files": files})
+    gate = {"stage": "stage2", "round": 1, "fixture": fixture, "gate_status": "TEST_PASS" if fixture else "PASS",
+            "bundle_sha256": vg.canonical_sha256(files),
+            "reviewers": {n: {"adapter": "mock" if fixture else "codex", "effective_status": "PASS"}
+                          for n in ("gemini", "codex")}}
+    vg.write_json(run / "05_review/critic_gate_stage2_r1.json", gate)
+    return gate
+
+
+class ClaimBase(Base):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="dbprov_base_")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name).resolve() / "runs" / "2026-01-01_DEMO"
+        ac.build_synthetic(cls.template)                # receipts come from fixtures
+        cls.live_template = cls.template.parent.parent / "live" / cls.template.name
+        shutil.copytree(cls.template, cls.live_template)
+        db = cls.live_template / dp.DB_REL
+        shutil.rmtree(db / dp.LEDGER)
+        (db / "query_log.json").unlink()
+        get(db)
+        for run in (cls.template, cls.live_template):
+            approve(run, fixture=run is cls.template)
+
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(self.live_template, self.run_dir)
+
+    def fails(self, run=None, fixture=False):
+        return {(r["check"], r["claim_id"]) for r in ac.compute_audit(run or self.run_dir, fixture)[0].fails()}
+
+    def checks(self, **kw):
+        return {check for check, _ in self.fails(**kw)}
+
+    def bib(self, text):
+        path = self.run_dir / ac.REL["bib"]
+        path.write_text(path.read_text() + text)
+
+    def claim(self, cid="C1", **changes):
+        ac._mutate_claims(self.run_dir, cid, **changes)
+
+
+class Claims(ClaimBase):
+    def test_clean_live_run_passes(self):
+        self.assertEqual(self.fails(), set())
+
+    def test_fixture_receipts_only_support_fixture_runs(self):
+        run = self.tmp / "fx" / self.run_dir.name
+        shutil.copytree(self.template, run)
+        self.assertEqual(self.fails(run=run, fixture=True), set())
+        self.assertLessEqual({"db_receipt_mode", "bib_pmid_traceable", "citation_traceable", "db_lookup_receipted"},
+                             self.checks(run=run))
+
+    def test_fixture_plan_cannot_be_audited_as_live(self):
+        (self.run_dir / "execution_plan.json").write_text('{"fixture": true}')
+        self.assertIn("run_mode", self.checks())
+
+    def test_fabricated_pmid(self):
+        self.bib("@article{ghost,\n title={Invented},\n year={2020},\n pmid={99999999}\n}\n")
+        self.claim(citation_keys="ghost")
+        self.assertLessEqual({("bib_pmid_traceable", ""), ("citation_traceable", "C1")}, self.fails())
+
+    def test_pmid_echoes_are_not_evidence(self):
+        """The digits 99999999 reach saved responses in many ways that do not show the paper exists."""
+        self.bib("@article{ghost,\n title={Invented},\n year={2020},\n pmid={99999999}\n}\n")
+        db = self.run_dir / dp.DB_REL
+        pm = "99999999"
+        get(db, pm, body={"result": {"uids": [pm], pm: {"uid": pm, "error": "cannot get document summary"}}})
+        get(db, pm, db="gds", body=summary(pm, "Invented"))
+        get(db, pm, url="https://echo.example.org/get", body=summary(pm, "Invented"))
+        get(db, pm, url=ESUMMARY.replace("https", "http"), body=summary(pm, "Invented"))
+        get(db, pm, url=ESUMMARY.replace("esummary", "esearch"), body={"esearchresult": {"idlist": [pm]}})
+        (db / "notes.json").write_text(json.dumps(summary(pm, "Invented")))         # saved by hand, no receipt
+        self.assertIn("bib_pmid_traceable", self.checks())
+        get(db, pm, body=summary(pm, "Invented"))
+        self.assertEqual(self.checks(), set())
+
+    def test_other_literature_shapes(self):
+        db = self.run_dir / dp.DB_REL
+        self.bib("@article{epmc,\n title={A {Title} of <i>Csn2</i>.},\n year={2020},\n doi={10.1/ABC}, pmid={7}\n}\n"
+                 "@article{pre,\n title={Preprint},\n year={2020},\n doi={https://doi.org/10.1/pre}\n}\n"
+                 "@article{xml,\n title={XML paper},\n year={2020},\n pmid={8}\n}\n")
+        self.assertIn("bib_pmid_traceable", self.checks())
+        get(db, "q", url=EPMC, body={"resultList": {"result": [{"pmid": "7", "title": "A Title of Csn2", "doi": "10.1/abc"},
+                                                               {"title": "Preprint", "doi": "10.1/PRE"}]}})
+        get(db, "8", url=ESUMMARY.replace("esummary", "efetch"), body=b"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>"
+            b"8</PMID><Article><ArticleTitle>XML <i>paper</i></ArticleTitle></Article></MedlineCitation></PubmedArticle>"
+            b"</PubmedArticleSet>")
+        self.assertEqual(self.checks(), set())
+
+    def test_bib_must_match_the_record(self):
+        path = self.run_dir / ac.REL["bib"]
+        path.write_text(path.read_text().replace("Mammary biology", "A different paper"))
+        self.assertLessEqual({"bib_matches_record", "citation_traceable"}, self.checks())
+
+    def test_paper_without_identifier(self):
+        self.bib("@article{anon,\n title={No identifier},\n year={2020}\n}\n")
+        self.assertIn("bib_pmid_traceable", self.checks())
+
+    def test_inline_pmids(self):
+        self.claim(caveats="n = 2 per group; see PMID: 55555555")
+        self.assertIn(("inline_pmid_receipted", "C1"), self.fails())
+        self.claim(caveats="n = 2 per group; see PMID 12345678")
+        self.assertEqual(self.checks(), set())
+        (self.run_dir / ac.REL["interp"]).write_text("As shown (https://pubmed.ncbi.nlm.nih.gov/55555555/).\n")
+        self.assertIn("inline_pmid_receipted", self.checks())
+
+    def test_unreceipted_or_truncated_lookups(self):
+        log = self.run_dir / ac.REL["qlog"]
+        entries = json.loads(log.read_text())
+        log.write_text(json.dumps([*entries, {"url": "https://string-db.org/x", "status": 200}]))
+        self.assertIn("db_lookup_receipted", self.checks())
+        # Dropping the newest receipt and rebuilding the checkpoint still leaves its log entry without a receipt.
+        log.write_text(json.dumps(entries))
+        get(self.run_dir / dp.DB_REL, "2")
+        ledger = self.run_dir / dp.DB_REL / dp.LEDGER
+        (ledger / "rec_000002.json").unlink()
+        edit_json(ledger / dp.HEAD_NAME, count=2,
+                  head_sha256=json.loads((ledger / "rec_000001.json").read_text())["receipt_sha256"])
+        self.assertEqual(dp.verify_ledger(ledger.parent)["errors"], [])
+        self.assertIn("db_lookup_receipted", self.checks())
+
+    def test_missing_or_tampered_ledger(self):
+        shutil.rmtree(self.run_dir / dp.DB_REL / dp.LEDGER)
+        self.assertLessEqual({"db_lookup_receipted", "bib_pmid_traceable", "db_source_receipted"}, self.checks())
+        shutil.copytree(self.live_template / dp.DB_REL / dp.LEDGER, self.run_dir / dp.DB_REL / dp.LEDGER)
+        self.assertEqual(self.checks(), set())
+        edit_json(self.run_dir / dp.DB_REL / dp.LEDGER / "rec_000001.json", http_status=500)
+        self.assertLessEqual({"db_receipt_ledger", "bib_pmid_traceable", "db_source_receipted"}, self.checks())
+
+    def test_contradictory_direction(self):
+        text = "Csn2 is {} (log2 fold change 8.59; n = 2)."
+        for phrase, agrees in (("higher in lactating than pregnant samples", True), ("lower in lactating than pregnant", False),
+                               ("lower in pregnant than lactating samples", True), ("higher in pregnant samples", None),
+                               ("increased relative to pregnant samples", None), ("decreased", False), ("increased", True)):
+            with self.subTest(phrase):
+                self.claim(statement=text.format(phrase))
+                rows = [r for r in ac.compute_audit(self.run_dir)[0].rows
+                        if (r["claim_id"], r["check"]) == ("C1", "direction_consistent")]
+                want = {True: {"PASS"}, False: {"FAIL"}, None: {"PASS", "WARN"}}[agrees]
+                self.assertIn(rows[0]["status"], want)
+
+    def test_non_bulk_tables_are_not_row_checked(self):
+        path = self.run_dir / "04_results/claims_table.csv"
+        path.write_text("cell_type,feature_id,logFC\nB,100,1\nT,100,2\n")
+        self.assertIn("stage2_required_columns", self.checks())
+        (self.run_dir / ac.REL["registry"]).write_text('{"modality": "scrna"}')
+        self.assertEqual(self.checks(), set())
+
+
+class Design(ClaimBase):
+    def causal(self, statement, design=None, fixture=False, **changes):
+        if design is not None:
+            approve(self.run_dir, design)
+        self.claim(statement=statement, **changes)
+        return ("causal_language", "C1") in self.fails(fixture=fixture)
+
+    def test_observational_designs_cannot_assert_causes(self):
+        approve(self.run_dir, OBSERVATIONAL)
+        self.assertEqual(self.fails(), set())
+        for text in ("Prolactin induces Csn2.", "Csn2 caused lactation.", "Prolactin led to higher Csn2.",
+                     "Csn2 is induced by Prolactin.", "Csn2 is a driver of lactation.", "Csn2 has a causal role in lactation.",
+                     "Csn2 is required for lactation.", "Prolactin represses Csn2.", "Prolactin in\u200bduces Csn2.",
+                     "Prolactin \uff49nduces Csn2."):
+            for design in (None, OBSERVATIONAL, {**OBSERVATIONAL, "design_class": "single_cohort"},
+                           {**OBSERVATIONAL, "design_class": "correlational"}):
+                with self.subTest(text=text, design=design and design["design_class"]):
+                    self.assertTrue(self.causal(text, design))
+
+    def test_reviewed_intervention_supports_its_own_effect(self):
+        for text in ("Prolactin induces Csn2.", "Csn2 is induced by prolactin.", "In this contrast, PRL treatment induces Csn2."):
+            self.assertFalse(self.causal(text, INTERVENTION), text)
+        self.assertEqual(self.fails(), set())
+        for text in ("Csn2 drives lactation.", "Csn2 in prolactin samples drives lactation.", "Prolactin induces lactation.",
+                     "Prolactin induces Csn2 and Csn2 drives lactation.", "Prolactin-like signalling induces Csn2."):
+            self.assertTrue(self.causal(text, INTERVENTION), text)
+
+    def test_contradicted_causal_claim(self):
+        self.assertFalse(self.causal("Prolactin represses Csn2.", INTERVENTION))
+        self.assertIn(("direction_consistent", "C1"), self.fails())
+        # When the treated level is the denominator, a positive fold change means the treatment lowers expression.
+        item = {**INTERVENTION["interventions"][0], "condition_level": "pregnant"}
+        approve(self.run_dir, {**INTERVENTION, "interventions": [item]})
+        self.assertEqual(self.fails(), set())
+
+    def test_weak_result_cannot_be_causal(self):
+        approve(self.run_dir, INTERVENTION)
+        path = self.run_dir / ac.REL["claims4"]
+        cols, rows = ac.read_csv(path)
+        rows.append({**rows[0], "claim_id": "C9", "feature_id": "300", "symbol": "Xyz", "effect_size": "0.1", "fdr": "0.9",
+                     "statement": "Prolactin induces Xyz."})
+        ac._write_csv(path, cols, rows)
+        self.assertIn(("causal_language", "C9"), self.fails())
+
+    def test_design_must_be_reviewed_and_unchanged(self):
+        text = "Prolactin induces Csn2."
+        approve(self.run_dir, OBSERVATIONAL)
+        (self.run_dir / ac.REL["study"]).write_text(json.dumps(INTERVENTION))       # upgraded after Gate A
+        self.assertTrue(self.causal(text))
+        approve(self.run_dir, INTERVENTION, fixture=True)                           # only a mock review
+        self.assertTrue(self.causal(text))
+        approve(self.run_dir, {**INTERVENTION, "assignment": "none"})               # invalid record
+        self.assertTrue(self.causal(text))
+        approve(self.run_dir, INTERVENTION)
+        self.assertFalse(self.causal(text))
+        edit_json(self.run_dir / "05_review/evidence_manifest_stage2_r1.json", files=[])
+        self.assertTrue(self.causal(text))
+
+    def test_integration_needs_every_parent(self):
+        parents = []
+        for i, design in enumerate((INTERVENTION, INTERVENTION)):
+            parent = self.run_dir.parent / f"2026-01-0{i + 2}_P{i}"
+            shutil.copytree(self.run_dir, parent)
+            approve(parent, design)
+            parents.append(parent)
+        (self.run_dir / ac.REL["harm"]).write_text(json.dumps({"upstream_runs": [{"run_dir": str(p)} for p in parents]}))
+        self.assertFalse(self.causal("Prolactin induces Csn2."))
+        approve(parents[1], OBSERVATIONAL)
+        self.assertTrue(self.causal("Prolactin induces Csn2."))
+
+    def test_cited_title_exemption_needs_a_receipt(self):
+        path = self.run_dir / ac.REL["bib"]
+        path.write_text(path.read_text().replace("Mammary biology", "Csn2 drives lactation"))
+        self.assertTrue(self.causal("We retrieved 'Csn2 drives lactation'."))       # invented title
+
+
+# ------------------------------------------------------------------------------------------------ release
+class Release(ClaimBase):
+    def package(self, run, fixture=False):
+        """A sealed, hashed package over the run's real gate, claims and audit (see visual_gate.make_demo_package)."""
+        def gate_and_claims(target, *, fixture=False, stage="stage2"):
+            gate = json.loads((target / "05_review/critic_gate_stage2_r1.json").read_text())
+            (target / "final_handoff").mkdir()
+            gv.freeze_claims(target, target / "final_handoff", fixture=fixture)
+            return gate
+        with mock.patch.object(vg, "demo_gate", gate_and_claims):
+            vg.make_demo_package(run, fixture=fixture)
+        vg.add_inspections(run, [vg.vision_pass(run)])
+        return vg.apply(run)
+
+    def blocked(self, run, needle):
+        state = vg.evaluate(run)
+        self.assertNotIn(state["release_status"], vg.RELEASED)
+        self.assertIn(needle, " ".join(state["visual_receipt"]["reasons"]))
+
+    def test_audited_claims_release_and_every_change_blocks(self):
+        run = self.run_dir
+        ac.run_audit(run)
+        self.assertEqual(self.package(run)["release_status"], vg.APPROVED)
+        edit_json(run / "final_handoff/HANDOFF.json", approved_scientific_claims=["C1", {"claim_id": "C2"}])
+        self.assertEqual(vg.evaluate(run)["release_status"], vg.APPROVED)
+
+        def receipt(r):
+            return r / gv.CLAIM_RECEIPT_REL
+
+        def reaudit(r):
+            ac._mutate_claims(r, "C2", caveats="n = 2 per group; reworded")
+            ac.run_audit(r)
+
+        def relink(r):
+            receipt(r).rename(r / "moved.json")
+            receipt(r).symlink_to(r / "moved.json")
+
+        def ledger(r):
+            edit_json(r / dp.DB_REL / dp.LEDGER / "rec_000001.json", record_count=7)
+
+        attacks = {
+            "claim_edited": (lambda r: ac._mutate_claims(r, "C1", effect_size="9"), "claim audit: C1"),
+            "claim_reworded": (lambda r: ac._mutate_claims(r, "C1", caveats="n = 2; x"), "stale"),
+            "claims_deleted": (lambda r: (r / gv.CLAIMS_REL).unlink(), "is missing"),
+            "receipt_deleted": (lambda r: receipt(r).unlink(), "no audit receipt"),
+            "receipt_edited": (lambda r: edit_json(receipt(r), claim_ids=[]), "edited"),
+            "receipt_symlinked": (relink, "symlink"),
+            "audit_table_edited": (lambda r: (r / gv.CLAIM_AUDIT_DIR / "claim_audit.csv").write_text("x"), "changed since"),
+            "db_receipt_tampered": (ledger, "db_receipt_ledger"),
+            "db_ledger_missing": (lambda r: shutil.rmtree(r / dp.DB_REL / dp.LEDGER), "unreceipted lookup"),
+            "source_changed": (lambda r: (r / dp.DB_REL / "hits.csv").write_text("query_key\n"), "claim audit"),
+            "reaudited_not_repackaged": (reaudit, "re-package"),
+            "unknown_approved_claim": (lambda r: edit_json(r / "final_handoff/HANDOFF.json",
+                                                           approved_scientific_claims=["C99"]), "C99"),
+        }
+        for name, (attack, needle) in attacks.items():
+            with self.subTest(name):
+                clone = vg.clone_run(run, self.tmp, name)
+                attack(clone)
+                self.blocked(clone, needle)
+        self.assertEqual(vg.evaluate(run)["release_status"], vg.APPROVED)
+
+    def test_claims_added_after_packaging(self):
+        claims = self.run_dir / gv.CLAIMS_REL
+        saved = claims.read_bytes()
+        claims.unlink()
+        self.assertEqual(gv.verify_claims(self.run_dir), [])
+        self.assertEqual(self.package(self.run_dir)["release_status"], vg.APPROVED)     # no Stage 4: unaffected
+        claims.write_bytes(saved)
+        self.blocked(self.run_dir, "no audit receipt")
+        ac.run_audit(self.run_dir)
+        self.blocked(self.run_dir, "re-package")
+
+    def test_failing_or_fixture_audits_cannot_be_packaged(self):
+        with self.assertRaisesRegex(ValueError, "no audit receipt"):
+            self.package(self.copy("unaudited"))
+        run = self.copy("failed")
+        ac._mutate_claims(run, "C1", statement="Csn2 drives lactation.")
+        ac.run_audit(run)
+        with self.assertRaisesRegex(ValueError, "unsupported causal assertion"):
+            self.package(run)
+        run = self.copy("fixture_audit")
+        ac.run_audit(run, fixture=True)
+        with self.assertRaisesRegex(ValueError, "fixture claim audit cannot support a live release"):
+            self.package(run)
+
+    def test_fixture_run_stays_fixture_only(self):
+        run = self.tmp / "fx" / "runs" / self.run_dir.name
+        shutil.copytree(self.template, run)
+        ac.run_audit(run, fixture=True)
+        self.assertEqual(self.package(run, fixture=True)["release_status"], vg.FIXTURE_ONLY)
+        # The same receipts relabelled as a live audit are refused.
+        ac.run_audit(run)
+        self.assertIn("db_receipt_mode", " ".join(gv.verify_claims(run)))
+
+    def test_seal_handoff_refuses_unverified_claims(self):
+        folder = self.run_dir / "building"
+        folder.mkdir()
+        (folder / "r.pdf").write_bytes(b"%PDF-1.4\n")
+        gate = json.loads((self.run_dir / "05_review/critic_gate_stage2_r1.json").read_text())
+        with mock.patch.object(vg, "freeze_instructions", lambda *a, **k: {"CLAUDE.md": "0" * 64}), \
+                self.assertRaisesRegex(ValueError, "Interpreted claims do not verify"):
+            vg.seal_handoff(self.run_dir, folder, gate=gate, figures=[{"figure_id": "f"}], handoff_fields={},
+                            reports=[{"report_id": "r", "file": "r.pdf", "media_type": "pdf"}])
+        self.assertFalse((self.run_dir / "final_handoff").exists())
+
+    def test_verify_approved_cli(self):
+        cmd = [sys.executable, "-W", "error", "-B", str(ROOT / "scripts/run_critic.py"), "--run-dir", str(self.run_dir),
+               "--stage", "stage2", "--verify-approved"]
+        before = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(before.returncode, 2, before.stdout)
+        self.assertIn("no audit receipt", before.stderr)
+        audit = subprocess.run([sys.executable, "-W", "error", "-B", str(ROOT / "scripts/audit_claims.py"), "--run-dir",
+                                str(self.run_dir)], capture_output=True, text=True)
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        after = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(after.returncode, 0, after.stderr)
+
+    def test_audit_never_breaks_a_seal(self):
+        ac.run_audit(self.run_dir)
+        self.package(self.run_dir)
+        with self.assertRaisesRegex(ValueError, "break its seal"):
+            ac.run_audit(self.run_dir, self.run_dir / "final_handoff")
+        self.assertEqual(vg.evaluate(self.run_dir)["release_status"], vg.APPROVED)
+
+
+if __name__ == "__main__":
+    unittest.main()

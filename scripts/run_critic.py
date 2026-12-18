@@ -34,11 +34,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+import db_proxy  # noqa: E402  (stdlib only; owns credentials and redaction)
 import visual_gate  # noqa: E402  (stdlib only; owns the vision-adapter list and the release receipts)
 from gate_verify import (  # noqa: E402,F401  (shared with visual_gate.py; re-exported for existing callers)
     AIRWAY_AUDIT_INPUTS, HARMONIZATION_REL, MAX_ROUNDS, POLICY_FILES, UPSTREAM_FILES, check_upstream, latest_round,
     load_tier_a_blockers, policy_snapshot_dir, sha256_file, upstream_dir, upstream_evidence, upstream_runs,
-    verify_gate)
+    verify_claims, verify_gate)
 
 EVIDENCE_SUBDIRS = ("01_download", "02_qc_and_prep", "03_confounders", "04_results")
 ALLOWED_EXTENSIONS = {".md", ".json", ".csv", ".tsv", ".py", ".r", ".sh", ".yml", ".yaml", ".txt"}
@@ -334,7 +335,7 @@ def build_prompt(reviewer_name: str, stage: str, round_num: int, bundle_sha256: 
 
 def call_gemini_api(prompt: str, snapshot_dir: Path, schema_path: Path | None, model: str, timeout: int,
                     images: list[Path] = ()) -> tuple[int, str, str]:
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = db_proxy.secret("GEMINI_API_KEY")
     if not api_key:
         return 2, "", "GEMINI_API_KEY environment variable is not set."
     context_parts = []
@@ -351,7 +352,7 @@ def call_gemini_api(prompt: str, snapshot_dir: Path, schema_path: Path | None, m
         schema.pop("title", None)
         gen_cfg["responseJsonSchema"] = schema
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     parts: list[dict] = [{"text": full_prompt}]
     for image in images:
         parts.append({"text": f"=== IMAGE: {image.relative_to(snapshot_dir).as_posix()} ==="})
@@ -361,7 +362,7 @@ def call_gemini_api(prompt: str, snapshot_dir: Path, schema_path: Path | None, m
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},   # never in the URL
         method="POST",
     )
     try:
@@ -370,12 +371,12 @@ def call_gemini_api(prompt: str, snapshot_dir: Path, schema_path: Path | None, m
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             return 0, text, ""
     except Exception as exc:
-        return 1, "", f"Gemini API error: {exc}"
+        return 1, "", db_proxy.redact(f"Gemini API error: {exc}")
 
 
 def call_subprocess_adapter(cmd: list[str], cwd: Path, out_file: Path | None = None, timeout: int = 300) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL,
+        proc = subprocess.run(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, env=db_proxy.scrubbed_env(),
                               capture_output=True, text=True, timeout=timeout)
         if proc.returncode != 0:
             return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
@@ -1408,6 +1409,7 @@ def run_self_test(schema_path: Path) -> int:
 
         def fake_urlopen(req, timeout=None):
             seen["body"] = json.loads(req.data.decode())
+            assert "test-key" not in req.full_url and req.get_header("X-goog-api-key") == "test-key"
             return Reply()
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
                 patch(f"{__name__}.urllib.request.urlopen", side_effect=fake_urlopen):
@@ -1572,6 +1574,9 @@ def main() -> int:
                 vg.verify_numeric_package(run, package, record)
             for message in warnings_out:
                 print(f"WARNING: {message}", file=sys.stderr)
+            claim_errors = verify_claims(Path(args.run_dir), fixture=args.fixture)
+            if claim_errors:
+                raise ValueError(f"Interpreted claims do not verify: {claim_errors}")
             print(f"Verified {record['gate_status']} evidence for {args.stage}")
             return 0
         rc, record = evaluate_gate(Path(args.run_dir).resolve(), Path.cwd(), schema_path, args)

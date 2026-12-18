@@ -42,6 +42,9 @@ import visual_gate  # noqa: E402  (stdlib only)
 
 CLAIMS_HEADER = ["claim_id", "statement", "evidence_tier", "source_table", "feature_id", "effect_size", "fdr",
                  "loso_stable", "caveats"]
+# The columns scripts/audit_claims.py needs (S4_COLS). Release requires a passing claim audit, so new runs use these.
+AUDIT_HEADER = ["claim_id", "statement", "evidence_tier", "source_table", "feature_id", "symbol", "effect_column",
+                "effect_size", "fdr_column", "fdr", "metric_key", "metric_value", "loso_stable", "citation_keys", "caveats"]
 RELEASE_FIELDS = ("scientific_gate", "render_status", "visual_inspection", "release_status")
 FIGURE_FIELDS = ("figure_id", "source_table", "source_sha256", "plot_script_sha256", "output_sha256",
                  "biological_unit", "n_independent_donors", "uncertainty", "synthetic", "export_dpi",
@@ -155,8 +158,8 @@ def check_bio_interpreter(run, problems):
     if _nonempty(run, "04_results/scientific_claims.csv", problems):
         with open(run / "04_results/scientific_claims.csv", encoding="utf-8-sig", newline="") as fh:
             header = fh.readline().rstrip("\r\n").split(",")
-        if header != CLAIMS_HEADER:
-            problems.append("04_results/scientific_claims.csv header must be exactly " + ",".join(CLAIMS_HEADER))
+        if header not in (AUDIT_HEADER, CLAIMS_HEADER):
+            problems.append("04_results/scientific_claims.csv header must be exactly " + ",".join(AUDIT_HEADER))
 
 
 def check_qc_analyst(run, problems):

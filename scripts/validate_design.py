@@ -372,6 +372,44 @@ def check_thresholds(data):
             raise ValueError(f"Invalid QC threshold {name!r}: expected a finite nonnegative number.")
 
 
+# Study design record (01_download/study_design.json). It decides whether any causal wording can be backed:
+# scripts/audit_claims.py accepts causal claims only for an "interventional" design frozen in an approved Gate A.
+STUDY_DESIGN_SCHEMA = "study_design/1"
+DESIGN_CLASSES = ("observational", "correlational", "single_cohort", "quasi_experimental", "interventional")
+ASSIGNMENTS = ("randomized", "investigator_assigned")
+_GENERIC_TERMS = {"treatment", "treated", "condition", "expression", "gene", "genes", "group", "samples", "this", "that",
+                  "these", "they", "it", "which", "effect"}
+
+
+def study_design_errors(doc, levels=()):
+    """Problems in a study design record; levels are the two contrast levels when known."""
+    if not isinstance(doc, dict) or doc.get("schema") != STUDY_DESIGN_SCHEMA:
+        return [f"study design must be a {STUDY_DESIGN_SCHEMA} object"]
+    errors = []
+    if doc.get("design_class") not in DESIGN_CLASSES:
+        errors.append(f"design_class must be one of {', '.join(DESIGN_CLASSES)}")
+    if len(str(doc.get("rationale") or "").strip()) < 20:
+        errors.append("rationale must state how the design class was established")
+    if doc.get("design_class") != "interventional":
+        if doc.get("interventions"):
+            errors.append("only an interventional design may list interventions")
+        return errors
+    if doc.get("assignment") not in ASSIGNMENTS:
+        errors.append(f"an interventional design needs assignment: {' or '.join(ASSIGNMENTS)}")
+    if not str(doc.get("control") or "").strip():
+        errors.append("an interventional design must name its control")
+    items = doc.get("interventions")
+    if not isinstance(items, list) or not items:
+        return errors + ["an interventional design must list its interventions"]
+    for item in items:
+        names = [item.get("name"), *(item.get("aliases") or [])] if isinstance(item, dict) else [None]
+        if not all(isinstance(n, str) and len(n.strip()) >= 3 and n.strip().lower() not in _GENERIC_TERMS for n in names):
+            errors.append("each intervention needs a specific name and aliases (3 or more characters, not a generic word)")
+        elif levels and item.get("condition_level") not in levels:
+            errors.append(f"intervention {item['name']!r}: condition_level must be a level of the contrast {list(levels)}")
+    return errors
+
+
 def validate(counts, metadata, sample_col, condition_col, batch_col, thresholds=None,
              donor_col=None, numerator=None, denominator=None, modality="bulk_rnaseq",
              unit_col=None, cell_col="cell_id"):
@@ -443,6 +481,16 @@ def run_self_test():
         for value in ('{"min_counts": "NA"}', '{"min_counts": -1}', '{"min_counts": true}'):
             thresholds.write_text(value)
             assert validate(None, None, "sample_id", "condition", None, thresholds)[0] == 1
+
+        study = {"schema": STUDY_DESIGN_SCHEMA, "design_class": "observational", "rationale": "Tissue states sampled as found."}
+        drug = {**study, "design_class": "interventional", "assignment": "randomized", "control": "vehicle",
+                "interventions": [{"name": "dexamethasone", "aliases": ["dex"], "condition_level": "dex"}]}
+        assert study_design_errors(study) == [] and study_design_errors(drug, ["dex", "untreated"]) == []
+        for bad in ({}, {**study, "design_class": "causal"}, {**study, "rationale": ""}, {**drug, "assignment": None},
+                    {**drug, "interventions": []}, {**drug, "interventions": [{"name": "treatment"}]},
+                    {**study, "interventions": drug["interventions"]}):
+            assert study_design_errors(bad), bad
+        assert study_design_errors(drug, ["a", "b"])
 
         # Sequencing lane tokens in library names: an undeclared lane aliased with the contrast blocks.
         assert lane_token("MCL1-LA_BC2CTUACXX_GATCAG_L001_R1") == "1" and lane_token("Lane2") == "2"
@@ -573,6 +621,8 @@ def main():
     parser.add_argument("--numerator")
     parser.add_argument("--denominator")
     parser.add_argument("--thresholds-json", type=Path)
+    parser.add_argument("--study-design-json", type=Path,
+                        help="study_design/1 record: validated against the contrast and bound into the design gate.")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -585,13 +635,23 @@ def main():
                           None if args.no_batch else args.batch_col, args.thresholds_json,
                           args.donor_col, args.numerator, args.denominator, args.modality,
                           args.unit_col, args.cell_col)
+    if args.study_design_json:
+        try:
+            study = json.loads(args.study_design_json.read_text())
+            problems = study_design_errors(study, [v for v in (report.get("numerator"), report.get("denominator")) if v])
+        except (OSError, ValueError) as error:
+            study, problems = {}, [f"study design is unreadable: {error}"]
+        report["study_design"] = {"design_class": study.get("design_class") if isinstance(study, dict) else None}
+        if problems:
+            report["errors"] += problems
+            report["status"], rc = "BLOCK", 1
     if args.out:
         directory = args.out.resolve().parent
         report["inputs"] = {
             label: {"path": os.path.relpath(path.resolve(), directory),
                     "sha256": sha256(path)}
             for label, path in (("counts", args.counts), ("metadata", args.meta),
-                                ("thresholds", args.thresholds_json))
+                                ("thresholds", args.thresholds_json), ("study_design", args.study_design_json))
             if path and path.is_file()
         }
         args.out.parent.mkdir(parents=True, exist_ok=True)

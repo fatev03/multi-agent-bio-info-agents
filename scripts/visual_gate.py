@@ -58,7 +58,9 @@ clear anything. A qualifying FAIL blocks release until a later qualifying PASS n
 
 Release also re-verifies the complete scientific gate (gate_verify.verify_gate, shared with run_critic.py): the
 latest canonical gate record, both reviewers, the fixture flag, evidence bytes, Tier A reports and, for Stage 3,
-every parent's Gate A. execution_plan.json["fixture"] is checked centrally: a fixture-marked run never seals or
+every parent's Gate A. A run with Stage 4 claims also needs a claim audit that still verifies
+(gate_verify.release_claim_errors); seal_handoff() copies the claims and their audit into final_handoff/claim_audit/,
+and a run without Stage 4 claims is unaffected. execution_plan.json["fixture"] is checked centrally: a fixture-marked run never seals or
 releases as live. Every path must stay inside the run directory without symlinks.
 
 Packaging: every modality reporter (sc, proteomics, geo, airway, epigenomics, integration, multiome) calls
@@ -1341,9 +1343,10 @@ def verify_numeric_package(run, package, gate):
     verify_reports(run, run/"final_handoff", specs)
 
 
-def scientific_errors(run: Path, package: dict) -> list[str]:
+def scientific_errors(run: Path, package: dict, approved=()) -> list[str]:
     """Re-run the complete scientific gate verification (gate_verify.verify_gate) at release time: canonical latest
-    round, both reviewers, explicit fixture flags, reviewed evidence bytes, Tier A reports and Stage 3 parents."""
+    round, both reviewers, explicit fixture flags, reviewed evidence bytes, Tier A reports and Stage 3 parents. Then
+    re-run the Stage 4 claim audit; approved is HANDOFF.json's approved_scientific_claims."""
     import gate_verify
     record = package["scientific_gate_record"]
     try:
@@ -1365,6 +1368,10 @@ def scientific_errors(run: Path, package: dict) -> list[str]:
             errors.append(f"numeric disclosure verification failed: {exc}")
     if gate.get("bundle_sha256") != package.get("bundle_sha256"):
         errors.append("bundle_sha256 differs from the verified scientific gate")
+    try:
+        errors += gate_verify.release_claim_errors(run, fixture=package.get("fixture") is True, approved=approved or ())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        errors.append(f"interpreted claims cannot be verified: {exc}")
     return errors
 
 
@@ -1405,7 +1412,7 @@ def _evaluate(run: Path) -> dict:
         drift = artifact_drift(run, package)
         if drift:
             reasons.append(f"packaged artifacts changed or appeared since packaging: {drift}")
-        science = scientific_errors(run, package)
+        science = scientific_errors(run, package, handoff.get("approved_scientific_claims"))
         reasons += science
         known = (handoff.get("visual_receipt") or {}).get("revisions")
         if guard:
@@ -1853,6 +1860,8 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
                         "packaging; the live visual and release state is in HANDOFF.json (scripts/visual_gate.py)."}
     (folder / FIGURE_MANIFEST_REL).write_text(json.dumps(manifest, indent=2) + "\n")
     agents = freeze_instructions(run, gate, folder / "agent_instructions", required_instructions)
+    import gate_verify
+    gate_verify.freeze_claims(run, folder, fixture=fixture)  # no-op without Stage 4 claims; refuses unverified ones
     specs, unrendered = [], []
     with tempfile.TemporaryDirectory(prefix="visual_gate_render_") as tmp:
         renders = {}

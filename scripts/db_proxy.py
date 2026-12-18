@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""Database provenance proxy: the only place that attaches credentials and the only writer of query receipts.
+
+scripts/db_query.py sends every external database request through fetch(). Each request appends one receipt to an
+append-only, hash-chained ledger next to the saved responses:
+
+    <run>/04_results/db_queries/provenance/rec_000000.json   genesis: ledger_id, run_id, mode
+    <run>/04_results/db_queries/provenance/rec_000001.json   one request: database, endpoint, redacted query,
+                                                             HTTP status, response file, SHA-256, record_count
+    <run>/04_results/db_queries/provenance/LEDGER_HEAD.json  checkpoint (count, head hash)
+    <run>/04_results/db_queries/provenance/LEDGER_TAMPERED.json   permanent marker, written on chain corruption
+
+(An out_dir outside 04_results/db_queries/ keeps its own ledger in <out_dir>/provenance/.) The chain, checkpoint,
+marker, strict JSON and symlink rules are those of scripts/visual_gate.py, whose helpers are reused. A saved response
+is never overwritten: a different answer to the same query gets its own file. The chain makes edits evident; it is not
+a signature, so a process that can rewrite the whole run folder could still forge a complete ledger.
+
+Modes (argument, else DB_PROXY_MODE, else live). One ledger holds one mode:
+    live      network request; receipts marked "live"
+    fixture   answers come from a db_fixture/1 JSON file (DB_PROXY_FIXTURES) or an injected opener; no network;
+              receipts marked "fixture", which can never support a live claim
+    replay    re-serves the recorded response of an identical earlier query after verifying it; no network, no receipt
+
+Credentials are read from the environment at request time (secret()) and attached in memory only. Callers may not
+pass credentials in URLs, parameters, bodies or headers, and every stored string is redacted.
+
+    python3 scripts/db_proxy.py verify --run-dir runs/<run>
+    python3 scripts/db_proxy.py --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from visual_gate import (HEX64, canonical_sha256, load_json_strict, load_receipt_file, now_utc,  # noqa: E402
+                         parse_utc, safe_path, sha256_file, write_json, write_new_json)
+
+USER_AGENT = "bioinfo-agent-stage4/1.0 (research pipeline; generic client)"
+DEFAULT_MIN_INTERVAL = 0.4  # seconds between calls to the same host
+_LAST_CALL: dict[str, float] = {}
+
+RECEIPT_SCHEMA = "db_receipt/1"
+HEAD_SCHEMA = "db_ledger_head/1"
+FIXTURE_SCHEMA = "db_fixture/1"
+DB_REL = "04_results/db_queries"
+LEDGER = "provenance"
+HEAD_NAME = "LEDGER_HEAD.json"
+TAMPER_MARKER = "LEDGER_TAMPERED.json"
+REC_NAME = re.compile(r"rec_(\d{6})\.json")
+MODES = ("live", "fixture", "replay")
+
+# ------------------------------------------------------------------------------------------------ credentials
+NCBI_HOSTS = ("ncbi.nlm.nih.gov", "eutils.ncbi.nlm.nih.gov")
+# Environment variables that hold secrets here. .claude/hooks/pretool_guard.py keeps the same list and pattern
+# (scripts/test_hooks.py checks they agree).
+SECRET_ENV = ("NCBI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+SECRET_NAME = re.compile(r"[A-Z][A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD|_PAT)")
+CREDENTIAL_FIELD = re.compile(r"(?:x[-_])?(?:goog[-_])?api[-_]?key|access[-_]?(?:key|token)|(?:auth|bearer|refresh)[-_]?"
+                              r"token|client[-_]?secret|secret|passw(?:or)?d|(?:proxy-)?authorization|cookie", re.I)
+MASKED_FIELD = re.compile(r"key|token|email", re.I)     # legitimate parameter names whose values are not stored
+REDACTED = "[REDACTED]"
+MIN_SECRET = 8
+
+
+# env variable -> (hosts that may receive it, query parameter that carries it)
+CREDENTIALS = {"NCBI_API_KEY": (NCBI_HOSTS, "api_key")}
+
+
+def secret(name: str) -> str | None:
+    """The value of a registered secret, read from the environment now and never cached."""
+    if name not in SECRET_ENV:
+        raise ValueError(f"{name} is not a registered credential")
+    value = os.environ.get(name)
+    if value and len(value) < MIN_SECRET:
+        raise ValueError(f"{name} is shorter than {MIN_SECRET} characters: not a usable credential")
+    return value or None
+
+
+def _secret_values() -> list[str]:
+    values = {v for k, v in os.environ.items()
+              if len(v) >= MIN_SECRET and (k in SECRET_ENV or SECRET_NAME.fullmatch(k))}
+    forms = set()
+    for v in values:
+        forms |= {v, urllib.parse.quote(v, safe=""), urllib.parse.quote_plus(v), json.dumps(v)[1:-1],
+                  base64.b64encode(v.encode()).decode()}
+    return sorted(forms, key=len, reverse=True)
+
+
+def redact(text: str) -> str:
+    """text without the value of any secret environment variable (plain, URL-encoded, JSON-escaped or base64)."""
+    for value in _secret_values():
+        text = text.replace(value, REDACTED)
+    return text
+
+
+def scrubbed_env() -> dict:
+    """Environment for a child process that has no business with the database credentials."""
+    return {k: v for k, v in os.environ.items() if k not in CREDENTIALS}
+
+
+def _credentials_for(parsed) -> dict[str, str]:
+    """{query parameter: value} for this endpoint. Sent over TLS only (or to loopback, for tests)."""
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" and host not in ("127.0.0.1", "localhost", "::1"):
+        return {}
+    out = {}
+    for name, (hosts, param) in CREDENTIALS.items():
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            value = secret(name)
+            if value:
+                out[param] = value
+    return out
+
+
+def _names(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield str(k)
+            yield from _names(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _names(v)
+
+
+def _refuse_credentials(url, query_pairs, params, json_body, form, text_body, headers) -> None:
+    """Callers never handle credentials. The message names the field, never its value."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("credentials in the URL are refused: db_proxy reads them from the environment")
+    for name in [k for k, _ in query_pairs] + list(_names([params, json_body, form, headers])):
+        if CREDENTIAL_FIELD.fullmatch(name.strip()):
+            raise ValueError(f"credential field {name!r} is refused: set it in the environment, db_proxy attaches it")
+    blob = "\n".join([url, json.dumps([params, json_body, form, headers], default=str), text_body or ""])
+    if redact(blob) != blob:
+        raise ValueError("the request carries the value of a secret environment variable: refused")
+
+
+# ------------------------------------------------------------------------------------------------ queries
+_DATABASES = (("eutils.ncbi.nlm.nih.gov", "/", "NCBI E-utilities"), ("www.ebi.ac.uk", "/europepmc/", "Europe PMC"),
+              ("rest.ensembl.org", "/", "Ensembl"), ("string-db.org", "/", "STRING"), ("reactome.org", "/", "Reactome"),
+              ("biit.cs.ut.ee", "/gprofiler", "g:Profiler"), ("mygene.info", "/", "MyGene.info"),
+              ("rest.uniprot.org", "/", "UniProt"), ("rest.kegg.jp", "/", "KEGG"))
+
+
+def database_name(endpoint: str, params) -> str:
+    parsed = urllib.parse.urlsplit(endpoint)
+    host = (parsed.hostname or "").lower()
+    for known, prefix, name in _DATABASES:
+        if host == known and parsed.path.startswith(prefix):
+            db = dict(map(tuple, params)).get("db") if name == "NCBI E-utilities" else None
+            return f"{name}:{db}" if db else name
+    return host
+
+
+def _mask(name, value) -> str:
+    """Masked values keep a short digest, so two queries that differ only there never share a query hash."""
+    if MASKED_FIELD.fullmatch(str(name)):
+        return f"{REDACTED} sha256:{hashlib.sha256(str(value).encode()).hexdigest()[:12]}"
+    return redact(str(value))
+
+
+def canonical_query(method, url, params=None, json_body=None, form=None, text_body=None) -> dict:
+    """The redacted, order-independent description of a request that receipts store and hash."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("only http(s) URLs with a host can be queried")
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) + [(k, v) for k, v in (params or {}).items()]
+    body = None
+    if json_body is not None:
+        body = {"kind": "json", "value": json.loads(redact(json.dumps(json_body, default=str)))}
+    elif text_body is not None:
+        body = {"kind": "text", "value": redact(text_body)}
+    elif form is not None:
+        body = {"kind": "form", "value": sorted([str(k), _mask(k, v)] for k, v in form.items())}
+    if body is not None:
+        body["sha256"] = canonical_sha256(body["value"])
+        if len(json.dumps(body["value"])) > 20_000:
+            body["value"] = "[omitted: over 20000 characters, see sha256]"
+    endpoint = redact(urllib.parse.urlunsplit((parsed.scheme, parsed.netloc.lower(), parsed.path, "", "")))
+    query = {"method": method.upper(), "endpoint": endpoint,
+             "params": sorted([str(k), _mask(k, v)] for k, v in pairs), "body": body}
+    return {"database": database_name(endpoint, query["params"]), **query}
+
+
+def _xml_root(body: bytes):
+    if b"<!ENTITY" in body:
+        return None                                     # untrusted: no entity expansion
+    try:
+        return ET.fromstring(body)
+    except ET.ParseError:
+        return None
+
+
+def count_records(body: bytes, ok: bool = True) -> int | None:
+    """Canonical number of records in a response, recomputable from the saved bytes (None when unknown)."""
+    text = body.strip()
+    if not ok or not text:
+        return 0
+    if text[:1] in (b"{", b"["):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        if isinstance(data, list):
+            return len(data)
+        search, result = data.get("esearchresult"), data.get("result")
+        if isinstance(search, dict):
+            return len(search.get("idlist") or [])
+        if isinstance(result, dict) and isinstance(result.get("uids"), list):
+            return sum(isinstance(result.get(str(u)), dict) and "error" not in result[str(u)] for u in result["uids"])
+        for holder in (data.get("resultList"), data.get("hits"), data):
+            for key in ("result", "results", "data", "hits", "docs", "items", "records", "entries"):
+                if isinstance(holder, dict) and isinstance(holder.get(key), list):
+                    return len(holder[key])
+        return 1 if data else 0
+    if text[:1] == b"<":
+        root = _xml_root(text)
+        if root is None:
+            return None
+        if root.tag == "eSearchResult":
+            return len(root.findall("IdList/Id"))
+        return len(list(root))
+    return sum(1 for line in text.splitlines() if line.strip())
+
+
+def literature_records(receipt: dict, body: bytes) -> dict[str, dict]:
+    """{pmid: {"title", "doi"}} for real bibliographic records in a receipted PubMed or Europe PMC response
+    (key "doi:<doi>" for a record without a PMID, such as a preprint).
+
+    Only a record with a title counts. NCBI echoes unknown IDs back with an error, other NCBI databases number their
+    own records, and search hits are bare IDs: none of these shows that a paper exists."""
+    query = receipt["query"]
+    parsed = urllib.parse.urlsplit(query["endpoint"])
+    host, params = (parsed.hostname or "").lower(), dict(map(tuple, query["params"]))
+    form = (query.get("body") or {}).get("value")
+    if (query.get("body") or {}).get("kind") == "form" and isinstance(form, list):
+        params.update(map(tuple, form))
+    ncbi = host == "eutils.ncbi.nlm.nih.gov" and params.get("db") == "pubmed"
+    epmc = host == "www.ebi.ac.uk" and parsed.path.startswith("/europepmc/")
+    if parsed.scheme != "https" or not (ncbi or epmc) or not receipt.get("ok"):
+        return {}
+    out, text = {}, body.strip()
+
+    def add(pmid, title, doi):
+        doi = str(doi or "").strip().lower()
+        key = str(int(pmid)) if str(pmid or "").isdigit() else f"doi:{doi}" if doi else None
+        if key and isinstance(title, str) and title.strip():
+            out[key] = {"title": title.strip(), "doi": doi}
+
+    if text[:1] == b"{":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return {}
+        if ncbi:
+            result = data.get("result")
+            for uid, rec in (result.items() if isinstance(result, dict) else ()):
+                if isinstance(rec, dict) and "error" not in rec and str(rec.get("uid", uid)) == uid:
+                    ids = rec.get("articleids") if isinstance(rec.get("articleids"), list) else []
+                    add(uid, rec.get("title"), next((i.get("value") for i in ids if i.get("idtype") == "doi"), ""))
+        else:
+            results = (data.get("resultList") or {}).get("result")
+            single = data.get("result")
+            for rec in [*(results if isinstance(results, list) else []), *([single] if isinstance(single, dict) else [])]:
+                if isinstance(rec, dict):
+                    add(rec.get("pmid"), rec.get("title"), rec.get("doi"))
+    elif text[:1] == b"<" and ncbi:
+        root = _xml_root(text)
+        for art in (root.iter("PubmedArticle") if root is not None else ()):
+            title = art.find("MedlineCitation/Article/ArticleTitle")
+            doi = next((i.text for i in art.findall("PubmedData/ArticleIdList/ArticleId")
+                        if i.get("IdType") == "doi"), "")
+            add(art.findtext("MedlineCitation/PMID"), "".join(title.itertext()) if title is not None else "", doi)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ ledger
+class LedgerError(ValueError):
+    """The receipt ledger cannot be trusted or extended."""
+
+
+def ledger_home(out_dir) -> tuple[Path, Path, str]:
+    """(root, folder that holds provenance/, run_id). Every path below root is checked for symlinks."""
+    out = Path(os.path.abspath(out_dir))
+    for folder in (out, *out.parents):
+        if folder.name == "db_queries" and folder.parent.name == "04_results":
+            root = folder.parent.parent
+            return root, folder, root.resolve().name
+    return out, out, out.resolve().name
+
+
+def _safe_below(root: Path, path: Path) -> Path:
+    """path, refusing a symlink at any level below root."""
+    rel = path.relative_to(root).as_posix()
+    return root.resolve() if rel == "." else safe_path(root, rel)
+
+
+@contextlib.contextmanager
+def _ledger_lock(home: Path):
+    fd = os.open(home / f"{LEDGER}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _close(folder: Path, reasons: list[str]) -> None:
+    """Persist corruption: restoring the bytes later does not reopen this ledger."""
+    with contextlib.suppress(FileExistsError):
+        write_new_json(folder / TAMPER_MARKER, {"detected_utc": now_utc(), "reasons": reasons})
+
+
+def _seal(body: dict) -> dict:
+    return {**body, "receipt_sha256": canonical_sha256(body)}
+
+
+def _sealed(rec) -> bool:
+    return isinstance(rec, dict) and rec.get("schema") == RECEIPT_SCHEMA and \
+        canonical_sha256({k: v for k, v in rec.items() if k != "receipt_sha256"}) == rec.get("receipt_sha256")
+
+
+def _head(folder: Path) -> dict:
+    head = load_receipt_file(folder / HEAD_NAME)
+    if not isinstance(head, dict) or head.get("schema") != HEAD_SCHEMA or type(head.get("count")) is not int or \
+            head["count"] < 1 or not HEX64.fullmatch(str(head.get("head_sha256"))):
+        raise ValueError(f"{HEAD_NAME}: malformed checkpoint")
+    return head
+
+
+def _tail(folder: Path, mode: str) -> dict:
+    """The last receipt, after the cheap checks made before every append. Caller holds the lock."""
+    if (folder / TAMPER_MARKER).exists():
+        raise LedgerError("receipt ledger was tampered with earlier and is closed: archive this db_queries folder and "
+                          "repeat the queries")
+    try:
+        head = _head(folder)
+        names = sorted(p.name for p in folder.iterdir())
+        if names != [HEAD_NAME, *(f"rec_{i:06d}.json" for i in range(head["count"]))]:
+            raise ValueError(f"the ledger files do not match the checkpoint of {head['count']} receipts")
+        last = load_receipt_file(folder / names[-1])
+        if not _sealed(last) or last["receipt_sha256"] != head["head_sha256"] or last["seq"] != head["count"] - 1:
+            raise ValueError("the last receipt diverges from the checkpoint")
+    except (OSError, ValueError) as exc:
+        _close(folder, [str(exc)])
+        raise LedgerError(f"receipt ledger is corrupt: {exc}") from exc
+    if last["mode"] != mode:
+        raise LedgerError(f"this ledger holds {last['mode']} receipts; a {mode} receipt may not be added")
+    return last
+
+
+def _open_ledger(root: Path, home: Path, mode: str) -> None:
+    """Fail before any request is sent when the ledger cannot take its receipt."""
+    _safe_below(root, home)
+    if not (home / LEDGER).exists() and not (home / LEDGER).is_symlink():
+        return
+    folder = _safe_below(root, home / LEDGER)
+    with _ledger_lock(home):
+        _tail(folder, mode)
+
+
+def _write(folder: Path, rec: dict) -> dict:
+    rec = _seal(rec)
+    write_new_json(folder / f"rec_{rec['seq']:06d}.json", rec)
+    write_json(folder / HEAD_NAME, {"schema": HEAD_SCHEMA, "ledger_id": rec["ledger_id"], "count": rec["seq"] + 1,
+                                    "head_sha256": rec["receipt_sha256"]})
+    return rec
+
+
+def _append(root: Path, home: Path, run_id: str, mode: str, stamp: str | None, body: dict) -> dict:
+    """Append one receipt. Caller holds the lock. stamp fixes the time of fixture receipts (byte-identical reruns)."""
+    folder = home / LEDGER
+    if not folder.exists() and not folder.is_symlink():
+        folder.mkdir()
+        ledger_id = uuid.uuid4().hex if mode == "live" else hashlib.sha256(f"fixture:{run_id}".encode()).hexdigest()[:32]
+        _write(folder, {"schema": RECEIPT_SCHEMA, "kind": "genesis", "seq": 0, "previous_receipt_sha256": None,
+                        "ledger_id": ledger_id, "run_id": run_id, "mode": mode, "recorded_utc": stamp or now_utc()})
+    last = _tail(_safe_below(root, folder), mode)
+    when = stamp or now_utc()
+    if parse_utc(when) < parse_utc(last["recorded_utc"]):
+        when = last["recorded_utc"]                     # a clock step must not look like tampering
+    return _write(folder, {"schema": RECEIPT_SCHEMA, "kind": "query", "seq": last["seq"] + 1,
+                           "previous_receipt_sha256": last["receipt_sha256"], "ledger_id": last["ledger_id"],
+                           "run_id": run_id, "mode": mode, "recorded_utc": when, **body})
+
+
+QUERY_KEYS = frozenset({"schema", "kind", "seq", "previous_receipt_sha256", "ledger_id", "run_id", "mode", "recorded_utc",
+                        "query", "query_sha256", "http_status", "ok", "error", "credentials_used", "response_file",
+                        "response_sha256", "response_bytes", "response_redacted", "record_count", "receipt_sha256"})
+
+
+def _walk(folder: Path, run_id: str) -> tuple[list[dict], list[str]]:
+    names = sorted(p.name for p in folder.iterdir())
+    if TAMPER_MARKER in names:
+        return [], ["receipt ledger was tampered with earlier and is closed"]
+    receipts, previous, genesis, last_time = [], None, None, None
+    try:
+        head = _head(folder)
+        expected = [f"rec_{i:06d}.json" for i in range(head["count"])]
+        if names != [HEAD_NAME, *expected]:
+            raise ValueError(f"receipts are missing, added or renamed: the checkpoint records {head['count']}, found "
+                             f"{[n for n in names if n != HEAD_NAME][-3:]} at the end")
+        for seq, name in enumerate(expected):
+            rec = load_receipt_file(folder / name)
+            if not _sealed(rec):
+                raise ValueError(f"{name} fails its hash check")
+            genesis = genesis or rec
+            if rec.get("seq") != seq or rec.get("previous_receipt_sha256") != previous:
+                raise ValueError(f"{name} breaks the hash chain")
+            if rec.get("kind") != ("query" if seq else "genesis") or (seq and set(rec) != QUERY_KEYS):
+                raise ValueError(f"{name} is not a valid receipt")
+            if rec.get("mode") not in ("live", "fixture") or \
+                    any(rec.get(k) != genesis.get(k) for k in ("ledger_id", "run_id", "mode")):
+                raise ValueError(f"{name} belongs to a different ledger")
+            when = parse_utc(rec.get("recorded_utc"))
+            if when is None or (last_time and when < last_time):
+                raise ValueError(f"{name} has a missing or non-monotonic recorded_utc")
+            previous, last_time = rec["receipt_sha256"], when
+            receipts.append(rec)
+        if previous != head["head_sha256"] or head.get("ledger_id") != genesis["ledger_id"]:
+            raise ValueError("the last receipt diverges from the checkpoint")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _close(folder, [str(exc)])
+        return [], [f"receipt ledger is corrupt: {exc}"]
+    if genesis["run_id"] != run_id:
+        return [], [f"the ledger belongs to run {genesis['run_id']!r}, not {run_id!r}"]
+    return receipts, []
+
+
+def response_errors(home: Path, rec: dict) -> list[str]:
+    """The saved response must still be the receipted bytes, reached without a symlink."""
+    name = f"receipt {rec['seq']}"
+    try:
+        path = safe_path(home, rec["response_file"])
+        if not path.is_file():
+            return [f"{name}: response file {rec['response_file']} is missing"]
+        body = path.read_bytes()
+    except (OSError, ValueError) as exc:
+        return [f"{name}: {exc}"]
+    if hashlib.sha256(body).hexdigest() != rec["response_sha256"]:
+        return [f"{name}: response file {rec['response_file']} changed since it was receipted"]
+    if count_records(body, rec["ok"]) != rec["record_count"]:
+        return [f"{name}: record_count does not match the saved response"]
+    return []
+
+
+def verify_ledger(out_dir) -> dict:
+    """Re-derive the whole ledger: {"present", "mode", "ledger_id", "head_sha256", "receipts" (queries), "errors"}.
+    Any error means no receipt may be relied on."""
+    root, home, run_id = ledger_home(out_dir)
+    state = {"present": False, "mode": None, "ledger_id": None, "head_sha256": None, "receipts": [], "errors": []}
+    if not (home / LEDGER).exists() and not (home / LEDGER).is_symlink():
+        return state
+    state["present"] = True
+    try:
+        folder = _safe_below(root, home / LEDGER)
+        if not folder.is_dir():
+            raise ValueError(f"{LEDGER} is not a folder")
+        with _ledger_lock(home):
+            receipts, errors = _walk(folder, run_id)
+    except (OSError, ValueError) as exc:
+        receipts, errors = [], [str(exc)]
+    if receipts:
+        state.update(mode=receipts[0]["mode"], ledger_id=receipts[0]["ledger_id"],
+                     head_sha256=receipts[-1]["receipt_sha256"])
+    queries = receipts[1:]
+    state["errors"] = errors + [e for rec in queries for e in response_errors(home, rec)]
+    state["receipts"] = [] if state["errors"] else queries
+    return state
+
+
+# ------------------------------------------------------------------------------------------------ transport
+def _ssl_context():
+    """Verified TLS context. Prefer certifi, then common OS bundles; never disables verification."""
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    for cand in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"):
+        if os.path.exists(cand):
+            return ssl.create_default_context(cafile=cand)
+    return ssl.create_default_context()
+
+
+def _open_live(req, timeout=None):
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+
+
+def _send(open_fn, url, data, headers, method, host, min_interval, retries, backoff, timeout):
+    """(status, body, content type, error) with rate limiting and bounded retries."""
+    status, body, ctype, err = None, b"", "", None
+    for attempt in range(retries + 1):
+        wait = min_interval - (time.monotonic() - _LAST_CALL.get(host, 0.0))
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_CALL[host] = time.monotonic()
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with open_fn(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                body = resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+            err = None
+            break
+        except urllib.error.HTTPError as e:
+            status, err = e.code, f"HTTPError {e.code}"
+            body = e.read() if hasattr(e, "read") else b""
+            ctype = e.headers.get("Content-Type", "") if e.headers else ""
+            ra = e.headers.get("Retry-After") if e.headers else None
+            e.close()
+            if e.code not in (429, 500, 502, 503, 504):
+                break
+            delay = float(ra) if ra and ra.isdigit() else backoff ** (attempt + 1)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            status, body, err = None, b"", redact(f"{type(e).__name__}: {e}")
+            if "CERTIFICATE_VERIFY_FAILED" in str(e):
+                break  # deterministic TLS failure; do not retry
+            delay = backoff ** (attempt + 1)
+        if attempt < retries:
+            time.sleep(delay)
+    return status, body, ctype, err
+
+
+def _fixture_answer(fixtures, query_sha256: str, label: str):
+    """(status, body, content type, error, stamp) for a query recorded in a db_fixture/1 file."""
+    path = fixtures or os.environ.get("DB_PROXY_FIXTURES")
+    if not path:
+        raise ValueError("fixture mode needs a fixture file (DB_PROXY_FIXTURES or fixtures=): the network is never used")
+    doc = load_json_strict(Path(path))
+    if not isinstance(doc, dict) or doc.get("schema") != FIXTURE_SCHEMA or parse_utc(doc.get("recorded_utc")) is None:
+        raise ValueError(f"{Path(path).name} is not a {FIXTURE_SCHEMA} file with a recorded_utc")
+    for item in doc.get("responses") or []:
+        q = canonical_query(item.get("method", "GET"), item["url"], item.get("params"), item.get("json_body"),
+                            item.get("form"), item.get("text_body"))
+        if canonical_sha256(q) == query_sha256:
+            body, status = item.get("body", ""), item.get("status", 200)
+            raw = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+            return status, raw, item.get("content_type", "application/json"), \
+                None if 200 <= status < 300 else f"HTTPError {status}", doc["recorded_utc"]
+    raise ValueError(f"no fixture response for {label}: the network is never used in fixture mode")
+
+
+def _digest(method: str, url: str, params, body, form) -> str:
+    payload = json.dumps({"m": method, "u": url, "p": params, "j": body, "f": form}, sort_keys=True,
+                         separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _ext_for(content_type: str, body: bytes) -> str:
+    ct = (content_type or "").lower()
+    if "json" in ct or body[:1] in (b"{", b"["):
+        return "json"
+    if "xml" in ct:
+        return "xml"
+    if "tab-separated" in ct or "tsv" in ct:
+        return "tsv"
+    return "txt"
+
+
+def _store(folder: Path, stem: str, ext: str, body: bytes) -> str:
+    """Save a response without ever replacing an earlier, different one (its receipt still names those bytes)."""
+    sha = hashlib.sha256(body).hexdigest()
+    for name in (f"{stem}.{ext}", f"{stem}_{sha[:12]}.{ext}"):
+        path = folder / name
+        if path.is_symlink():
+            raise ValueError(f"symlink in place of response file {name}")
+        if not path.exists():
+            with open(path, "xb") as fh:
+                fh.write(body)
+            return name
+        if path.is_file() and sha256_file(path) == sha:
+            return name
+    raise ValueError(f"response file {stem}.{ext} cannot be stored")
+
+
+def _read_log(path: Path) -> list:
+    if path.is_symlink():
+        raise ValueError("query_log.json is a symlink")
+    if not path.exists():
+        return []
+    entries = load_json_strict(path)
+    if not isinstance(entries, list):
+        raise ValueError("query_log.json is not a list")
+    return entries
+
+
+def fetch(url: str, out_dir, *, method: str = "GET", params: dict | None = None, json_body=None,
+          form: dict | None = None, text_body: str | None = None, tag: str = "q",
+          min_interval: float = DEFAULT_MIN_INTERVAL, retries: int = 4, backoff: float = 1.5, timeout: float = 120.0,
+          headers: dict | None = None, opener=None, mode: str | None = None, fixtures=None) -> dict:
+    """One receipted request. Returns the query_log.json record plus "ok" and "path".
+
+    Network and HTTP failures are receipted and returned with ok=False. A refused credential, an untrustworthy
+    ledger or a missing fixture raises ValueError before anything is sent."""
+    method = method.upper()
+    mode = mode or ("fixture" if opener is not None else os.environ.get("DB_PROXY_MODE") or "live")
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}: expected one of {MODES}")
+    if opener is not None and mode != "fixture":
+        raise ValueError("an injected opener can only produce fixture receipts")
+    parsed = urllib.parse.urlsplit(url)
+    _refuse_credentials(url, urllib.parse.parse_qsl(parsed.query, keep_blank_values=True), params, json_body, form,
+                        text_body, headers)
+    query = canonical_query(method, url, params, json_body, form, text_body)
+    query_sha = canonical_sha256(query)
+    out_dir = Path(os.path.abspath(out_dir))
+    root, home, run_id = ledger_home(out_dir)
+    if LEDGER in out_dir.relative_to(home).parts:
+        raise ValueError(f"{LEDGER}/ holds receipts only")
+    if mode == "replay":
+        return _replay(home, query_sha, f"{method} {query['endpoint']}")
+    root.mkdir(parents=True, exist_ok=True)
+    _safe_below(root, out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _open_ledger(root, home, mode)
+    _read_log(out_dir / "query_log.json")
+
+    digest = _digest(method, url, params, json_body,
+                     form if text_body is None else {"text_sha256": hashlib.sha256(text_body.encode()).hexdigest()})
+    safe_tag = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag)
+    used, stamp = [], None
+    if mode == "fixture" and opener is None:
+        status, body, ctype, err, stamp = _fixture_answer(fixtures, query_sha, f"{method} {query['endpoint']}")
+    else:
+        creds = _credentials_for(parsed) if opener is None else {}
+        used = sorted(name for name, (_, param) in CREDENTIALS.items() if param in creds)
+        send = {**(params or {}), **creds}             # in memory only
+        full_url = url + (("&" if "?" in url else "?") + urllib.parse.urlencode(send) if send else "")
+        data, hdrs = None, {"User-Agent": USER_AGENT, "Accept": "application/json, */*;q=0.5"}
+        if json_body is not None:
+            data, hdrs["Content-Type"] = json.dumps(json_body).encode(), "application/json"
+        elif text_body is not None:
+            data, hdrs["Content-Type"] = text_body.encode(), "text/plain"
+        elif form is not None:
+            data, hdrs["Content-Type"] = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
+        if method == "POST" and data is None:
+            data = b""
+        hdrs.update(headers or {})
+        status, body, ctype, err = _send(_open_live if opener is None else opener.open, full_url, data, hdrs, method,
+                                         parsed.netloc.lower(), min_interval, retries, backoff, timeout)
+    clean = body
+    for value in _secret_values():                      # a server may echo the request URL
+        clean = clean.replace(value.encode(), REDACTED.encode())
+    ok = err is None and status is not None and 200 <= status < 300
+    count = count_records(clean, ok)
+    with _ledger_lock(home):
+        fname = _store(out_dir, f"{safe_tag}_{digest[:12]}{'' if ok else '_FAILED'}", _ext_for(ctype, clean), clean)
+        sha = hashlib.sha256(clean).hexdigest()
+        receipt = _append(root, home, run_id, mode, stamp, {
+            "query": query, "query_sha256": query_sha, "http_status": status, "ok": ok, "error": err,
+            "credentials_used": used, "response_file": (out_dir / fname).relative_to(home).as_posix(),
+            "response_sha256": sha, "response_bytes": len(clean), "response_redacted": clean != body,
+            "record_count": count})
+        rec = {"url": redact(url), "method": method, "params_digest": digest,
+               "params_keys": sorted([*(params or {}), *(form or {}),
+                                      *(json_body if isinstance(json_body, dict) else [])]),
+               "status": status, "utc_timestamp": receipt["recorded_utc"][:19] + "Z", "response_file": fname,
+               "response_sha256": sha, "bytes": len(clean), "database": query["database"], "record_count": count,
+               "mode": mode, "receipt_seq": receipt["seq"], "receipt_sha256": receipt["receipt_sha256"]}
+        if err:
+            rec["error"] = err
+        write_json(out_dir / "query_log.json", [*_read_log(out_dir / "query_log.json"), rec])
+    return dict(rec, ok=ok, path=str(out_dir / fname))
+
+
+def _replay(home: Path, query_sha: str, label: str) -> dict:
+    state = verify_ledger(home)
+    if state["errors"]:
+        raise LedgerError(f"cannot replay: {state['errors'][0]}")
+    hit = next((r for r in reversed(state["receipts"]) if r["query_sha256"] == query_sha and r["ok"]), None)
+    if hit is None:
+        raise ValueError(f"no receipted response to replay for {label}")
+    return {"url": hit["query"]["endpoint"], "method": hit["query"]["method"], "status": hit["http_status"],
+            "utc_timestamp": hit["recorded_utc"][:19] + "Z", "response_file": hit["response_file"],
+            "response_sha256": hit["response_sha256"], "bytes": hit["response_bytes"],
+            "database": hit["query"]["database"], "record_count": hit["record_count"], "mode": hit["mode"],
+            "receipt_seq": hit["seq"], "receipt_sha256": hit["receipt_sha256"], "replayed": True, "ok": True,
+            "path": str(home / hit["response_file"])}
+
+
+# ------------------------------------------------------------------------------------------------ self-test
+def self_test() -> int:
+    """Offline smoke test; the full regressions are in scripts/test_db_provenance.py."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+        doc = {"schema": FIXTURE_SCHEMA, "recorded_utc": "2026-01-01T00:00:00+00:00", "responses": [
+            {"url": url, "params": {"db": "pubmed", "id": "1"},
+             "body": {"result": {"uids": ["1"], "1": {"uid": "1", "title": "T"}}}}]}
+        (tmp / "fx.json").write_text(json.dumps(doc))
+        out = tmp / "2026-01-01_X" / DB_REL
+        rec = fetch(url, out, params={"db": "pubmed", "id": "1"}, mode="fixture", fixtures=tmp / "fx.json")
+        state = verify_ledger(out)
+        assert rec["ok"] and rec["record_count"] == 1 and not state["errors"] and state["mode"] == "fixture", state
+        assert literature_records(state["receipts"][0], Path(rec["path"]).read_bytes()) == {"1": {"title": "T", "doi": ""}}
+        assert fetch(url, out, params={"db": "pubmed", "id": "1"}, mode="replay")["replayed"]
+        path = out / LEDGER / "rec_000001.json"
+        path.write_text(path.read_text().replace('"http_status": 200', '"http_status": 201'))
+        assert verify_ledger(out)["errors"] and (out / LEDGER / TAMPER_MARKER).is_file()
+    print("db_proxy self-test passed")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", nargs="?", choices=["verify"])
+    ap.add_argument("--run-dir")
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args(argv)
+    if a.self_test:
+        return self_test()
+    if a.command != "verify" or not a.run_dir:
+        ap.error("use: verify --run-dir <run>, or --self-test")
+    state = verify_ledger(Path(a.run_dir) / DB_REL)
+    for error in state["errors"][:8]:
+        print(f"FAIL {error}")
+    if not state["present"]:
+        print("no receipt ledger")
+        return 1
+    print(f"ledger {'FAIL' if state['errors'] else 'PASS'}: mode {state['mode']}, {len(state['receipts'])} receipts")
+    return 1 if state["errors"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

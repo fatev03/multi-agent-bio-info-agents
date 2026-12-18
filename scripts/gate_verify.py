@@ -6,6 +6,9 @@ verify_gate() re-checks the latest Gate A / Gate B record and everything it appr
 fixtures, with an explicit Boolean fixture flag), the evidence manifest hash, the bytes of every reviewed evidence
 file, the Tier A deterministic reports and, for a Stage 3 integration run, every parent's Gate A approval.
 
+verify_claims() does the same for Stage 4: once a run holds interpreted claims, release needs a passing claim audit
+receipt (scripts/audit_claims.py) that still matches every input, and the audit itself is run again from the files.
+
 scripts/run_critic.py (which writes the records) and scripts/visual_gate.py (which re-checks them at final visual
 release) both import it, so neither imports the other's heavier dependencies.
 """
@@ -13,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -139,6 +143,110 @@ def upstream_evidence(entry: dict, project_root: Path) -> list[tuple[Path, str]]
     if gate_file.startswith("05_review/critic_gate_"):
         rels.append(gate_file.replace("critic_gate_", "evidence_manifest_"))
     return [(parent / rel, f"upstream/{aid}/{rel}") for rel in dict.fromkeys(rels) if rel]
+
+
+def reviewed_evidence(run_dir: Path, stage: str, *, fixture=False) -> dict[str, str]:
+    """{bundle path: sha256} approved by the latest passing gate of a stage; empty when there is no such approval."""
+    review = run_dir / "05_review"
+    try:
+        n = latest_round(review, stage)
+        gate = json.loads((review / f"critic_gate_{stage}_r{n}.json").read_text(encoding="utf-8"))
+        files = json.loads((review / f"evidence_manifest_{stage}_r{n}.json").read_text(encoding="utf-8"))["files"]
+        canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+        if gate.get("gate_status") != ("TEST_PASS" if fixture else "PASS") or gate.get("fixture") is not fixture or \
+                hashlib.sha256(canonical).hexdigest() != gate.get("bundle_sha256"):
+            return {}
+        return {item["path"]: item["sha256"] for item in files}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+CLAIMS_REL = "04_results/scientific_claims.csv"
+INTERPRETATION_REL = "04_results/scientific_interpretation.md"
+CLAIM_AUDIT_DIR = "05_review/claim_audit"
+CLAIM_RECEIPT_REL = f"{CLAIM_AUDIT_DIR}/claim_audit_receipt.json"
+CLAIM_RECEIPT_SCHEMA = "claim_audit_receipt/1"
+PACKAGED_CLAIMS = "claim_audit"                          # folder inside final_handoff/
+
+
+def has_claims(run_dir: Path) -> bool:
+    """True once Stage 4 left anything behind. A leftover receipt counts, so deleting the claims does not pass."""
+    return any((run_dir / rel).exists() or (run_dir / rel).is_symlink()
+               for rel in (CLAIMS_REL, INTERPRETATION_REL, CLAIM_RECEIPT_REL))
+
+
+def verify_claims(run_dir: Path, *, fixture=False) -> list[str]:
+    """Why the interpreted claims of this run may not be released (empty when they may, or when there are none)."""
+    import audit_claims
+    import visual_gate
+
+    run_dir = run_dir.resolve()
+    if not has_claims(run_dir):
+        return []
+    try:
+        if not visual_gate.safe_path(run_dir, CLAIMS_REL).is_file():
+            return [f"{CLAIMS_REL} is missing, but this run has an interpretation or a claim audit"]
+        path = visual_gate.safe_path(run_dir, CLAIM_RECEIPT_REL)
+        if not path.is_file():
+            return ["interpreted claims have no audit receipt: run scripts/audit_claims.py --run-dir <run>"]
+        receipt = visual_gate.load_receipt_file(path)
+        body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+        if receipt.get("schema") != CLAIM_RECEIPT_SCHEMA or \
+                visual_gate.canonical_sha256(body) != receipt.get("receipt_sha256"):
+            return ["the claim audit receipt is malformed or was edited"]
+        if receipt["run_id"] != run_dir.name:
+            return [f"the claim audit receipt belongs to run {receipt['run_id']!r}"]
+        if receipt["fixture"] is not fixture:
+            return [f"a {'fixture' if receipt['fixture'] else 'live'} claim audit cannot support a "
+                    f"{'fixture' if fixture else 'live'} release"]
+        for name, digest in receipt["outputs_sha256"].items():
+            if sha256_file(visual_gate.safe_path(run_dir, f"{CLAIM_AUDIT_DIR}/{name}")) != digest:
+                return [f"{CLAIM_AUDIT_DIR}/{name} changed since the claim audit"]
+        audit, summary = audit_claims.compute_audit(run_dir, fixture)[:2]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return [f"claim audit cannot be verified: {exc}"]
+    errors = [f"claim audit: {r['claim_id'] or r['source_file']} {r['check']}: {r['detail'] or r['observed']}"
+              for r in audit.fails()[:8]]
+    if receipt["status"] != "PASS" and not errors:
+        errors.append("the recorded claim audit did not pass")
+    for key in ("inputs_sha256", "ledger", "claim_ids"):
+        if receipt.get(key) != summary[key]:
+            errors.append(f"the claim audit is stale ({key} changed): run scripts/audit_claims.py again")
+    return errors
+
+
+def freeze_claims(run_dir: Path, folder: Path, *, fixture=False) -> None:
+    """Copy the verified claims and their audit into a package under construction, so the package hashes bind them."""
+    errors = verify_claims(run_dir, fixture=fixture)
+    if errors:
+        raise ValueError(f"Interpreted claims do not verify: {errors}")
+    if not has_claims(run_dir):
+        return
+    dest = folder / PACKAGED_CLAIMS
+    dest.mkdir()
+    for rel in (CLAIMS_REL, CLAIM_RECEIPT_REL, f"{CLAIM_AUDIT_DIR}/claim_audit.csv"):
+        shutil.copyfile(run_dir / rel, dest / Path(rel).name)
+
+
+def release_claim_errors(run_dir: Path, *, fixture=False, approved=()) -> list[str]:
+    """verify_claims() plus the packaged copy: the released claims are exactly the audited ones."""
+    errors = verify_claims(run_dir, fixture=fixture)
+    if errors:
+        return errors
+    packaged = run_dir / "final_handoff" / PACKAGED_CLAIMS
+    if has_claims(run_dir) != packaged.is_dir():
+        return ["interpreted claims were added or removed since packaging: re-package"]
+    audited = set()
+    if packaged.is_dir():
+        for rel in (CLAIMS_REL, CLAIM_RECEIPT_REL):
+            if sha256_file(run_dir / rel) != sha256_file(packaged / Path(rel).name):
+                return [f"{rel} differs from the packaged copy: re-package"]
+        audited = set(json.loads((run_dir / CLAIM_RECEIPT_REL).read_text(encoding="utf-8"))["claim_ids"])
+    for item in approved if isinstance(approved, (list, tuple)) else [approved]:
+        cid = item.get("claim_id") if isinstance(item, dict) else item
+        if fixture or not isinstance(cid, str) or cid not in audited:
+            errors.append(f"HANDOFF.json approves claim {cid!r}, which has no live audited claim behind it")
+    return errors
 
 
 def check_upstream(run_dir: Path, project_root: Path, fixture: bool) -> list[str]:

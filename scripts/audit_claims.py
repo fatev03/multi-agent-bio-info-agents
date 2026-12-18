@@ -2,7 +2,7 @@
 """Deterministic claim-vs-table auditor and trace writer for Stage 5.
 
 Usage:
-  audit_claims.py --run-dir <run> [--out-dir <dir>]
+  audit_claims.py --run-dir <run> [--fixture] [--out-dir <dir>]
   audit_claims.py --self-test
 
 CSV metric_key forms (Stage 4 summary/database claims):
@@ -15,9 +15,21 @@ When several rows are selected, every selected value of <column> must be identic
 A quoted phrase ('...' or "...") that is exactly the title of a cited bib entry is ignored by the
 causal-language check (it is a retrieved title, not our wording).
 
-Writes claim_audit.csv, claim_audit_summary.json and trace.md into --out-dir
-(default <run>/final_handoff). Exit 0 only if no check FAILs. Nothing large is
-printed: one summary line plus at most 8 failure lines.
+Only titles confirmed by a receipted literature record get that exemption.
+
+Citations and database lookups are checked against the receipt ledger written by scripts/db_proxy.py: a PMID counts
+only when a receipted PubMed or Europe PMC response holds its record and the bib title matches. A live audit refuses
+fixture receipts; --fixture (offline test runs) accepts them.
+
+Causal wording FAILs unless 01_download/study_design.json (study_design/1, see validate_design.py) was frozen in the
+approved Gate A, declares an interventional design, and the claim is a gene-level result (FDR <= 0.05) of the contrast
+whose stated cause is that intervention. No record means no causal claims. Direction words must agree with the sign of
+the effect.
+
+Writes claim_audit.csv, claim_audit_summary.json and trace.md into --out-dir (default <run>/05_review/claim_audit) and
+always the hash-bound 05_review/claim_audit/claim_audit_receipt.json that release re-verifies
+(gate_verify.verify_claims). Exit 0 only if no check FAILs. Nothing large is printed: one summary line plus at most 8
+failure lines.
 """
 from __future__ import annotations
 
@@ -31,11 +43,17 @@ import re
 import shutil
 import sys
 import tempfile
+import unicodedata
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
-import count_claims
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import count_claims  # noqa: E402
+import db_proxy  # noqa: E402
+import gate_verify  # noqa: E402
+import visual_gate  # noqa: E402
+from validate_design import study_design_errors  # noqa: E402
 
 TIERS = {"REPLICATED_CONSISTENT", "HETEROGENEOUS_MIXED", "SINGLE_STUDY_ONLY", "EXPLORATORY_HYPOTHESIS"}
 INTEGRATION_TIERS = {"REPLICATED_CONSISTENT", "HETEROGENEOUS_MIXED"}
@@ -43,10 +61,24 @@ S4_COLS = ["claim_id", "statement", "evidence_tier", "source_table", "feature_id
            "effect_size", "fdr_column", "fdr", "metric_key", "metric_value", "loso_stable", "citation_keys", "caveats"]
 AUDIT_COLS = ["source_file", "claim_id", "feature_id", "symbol", "check", "expected", "observed", "status", "detail"]
 CONSTANTS = [0.05, 1.0, 10.0]
-CAUSAL_FAIL = re.compile(r"\b(causes|drives|leads?\s+to|results?\s+in|induces|regulates|controls)\b", re.I)
-CAUSAL_WARN = re.compile(r"\b(cause|caused|causing|drive|driven|driving|led\s+to|leading\s+to|resulted\s+in|induce|"
-                         r"induced|regulate|regulated|mediates?|triggers?|responsible\s+for|underlies|promotes|"
-                         r"required\s+for|essential\s+for)\b", re.I)
+# Wording that asserts cause and effect: FAIL unless the reviewed design supports it.
+CAUSAL_FAIL = re.compile(
+    r"\b(?:(?:caused|driven|induced|activated|regulated|controlled|triggered|mediated|repressed|suppressed|inhibited)"
+    r"\s+by|causes|caused|causing|drives|drove|"
+    r"leads?\s+to|led\s+to|leading\s+to|results?\s+in|resulted\s+in|resulting\s+in|induces|regulates|controls|mediates|"
+    r"triggers|triggered|promotes|promoted|activates|represses|suppresses|inhibits|underl(?:ies|ie)|responsible\s+for|"
+    r"(?:required|essential|necessary|sufficient)\s+for|causal(?:ly)?\s+(?:role|effect|driver|link\w*|relationship)|"
+    r"causative|drivers?\s+of)\b", re.I)
+# Words that are often descriptive ("induced genes"): WARN.
+CAUSAL_WARN = re.compile(r"\b(cause|drive|driven|driving|induce|induced|regulate|regulated|mediate|trigger|"
+                         r"due\s+to|attributable\s+to)\b", re.I)
+PMID_TEXT = re.compile(r"(?:\bPMIDs?\b[:#\s]*|pubmed\.ncbi\.nlm\.nih\.gov/|/pubmed/)(\d+)", re.I)
+UP = re.compile(r"\b(?:higher|increased|increases|elevated|greater|enriched|up-?regulated)\b", re.I)
+DOWN = re.compile(r"\b(?:lower|decreased|decreases|reduced|depleted|down-?regulated)\b", re.I)
+CAUSAL_UP = re.compile(r"\b(?:(?:induced|activated)\s+by|induces|activates|promotes)\b", re.I)
+CAUSAL_DOWN = re.compile(r"\b(?:(?:repressed|suppressed|inhibited)\s+by|represses|suppresses|inhibits)\b", re.I)
+FOLD_COLUMN = re.compile(r"log2?_?(?:fc|fold)|lfc", re.I)
+VERSUS = re.compile(r"\b(?:than|versus|vs\.?|over|against|(?:compared|relative)\s+(?:to|with))\s+(?:in\s+|the\s+)*$", re.I)
 SMALL_N = re.compile(r"n\s*=\s*2\b|residual[_ ]?df", re.I)
 
 REL = {
@@ -56,6 +88,10 @@ REL = {
     "mc": "04_results/method_comparison.csv",
     "idmap": "04_results/db_queries/id_map.csv",
     "bib": "04_results/citation.bib",
+    "bib_ref": "references/citation.bib",
+    "interp": "04_results/scientific_interpretation.md",
+    "study": "01_download/study_design.json",
+    "registry": "02_qc_and_prep/matrix_registry.json",
     "qlog": "04_results/db_queries/query_log.json",
     "dbdir": "04_results/db_queries",
     "design": "01_download/design_gate.json",
@@ -363,22 +399,195 @@ def parse_bib(text: str):
     return entries
 
 
-def raw_response_text(run: Path):
-    d = safe_path(run, REL["dbdir"])
-    chunks = []
-    if d.is_dir():
-        for p in sorted(d.rglob("*")):
-            if p.is_file() and p.name not in ("query_log.json", "id_map.csv") and not p.is_symlink():
-                try:
-                    chunks.append(p.read_bytes()[:50_000_000].decode("utf-8", "replace"))
-                except OSError:
-                    pass
-    return "\n".join(chunks)
+def norm_title(text: str) -> str:
+    """Titles compare without markup, braces, accents, case or punctuation."""
+    text = re.sub(r"<[^>]*>", "", str(text))
+    text = unicodedata.normalize("NFKD", re.sub(r"\\[a-zA-Z]+|[\\{}]", "", text))
+    return "".join(c for c in text.casefold() if c.isalnum())
+
+
+def plain_text(text: str) -> str:
+    """Statement text with look-alike and zero-width characters normalised, so wording checks cannot be dodged."""
+    return "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+
+
+def check_provenance(run, ctx, A):
+    """Verify the db_proxy ledger, match every logged lookup to a receipt and index receipted literature records."""
+    src = f"{REL['dbdir']}/{db_proxy.LEDGER}"
+    home, fixture = run / REL["dbdir"], ctx["fixture"]
+    state = db_proxy.verify_ledger(home)
+    ctx["ledger"] = {k: state[k] for k in ("mode", "ledger_id", "head_sha256")}
+    ctx["ledger"]["receipts"] = len(state["receipts"])
+    ctx["literature"] = {}
+    for error in state["errors"][:10]:
+        A.add(src, "", "", "", "db_receipt_ledger", "verifiable receipt ledger", "corrupt", "FAIL", error)
+    receipts = state["receipts"]
+    if state["mode"] == "fixture" and not fixture:
+        A.add(src, "", "", "", "db_receipt_mode", "live receipts", "fixture", "FAIL",
+              "fixture receipts cannot support a live run")
+        receipts = []
+    elif state["present"] and not state["errors"]:
+        A.add(src, "", "", "", "db_receipt_ledger", "verifiable receipt ledger",
+              f"{len(receipts)} {state['mode']} receipts", "PASS")
+    by_sha = {r["receipt_sha256"]: r for r in receipts}
+    for log in sorted(home.rglob("query_log.json")) if home.is_dir() else []:
+        rel = log.relative_to(run).as_posix()
+        ctx["used"].add(rel)
+        try:
+            entries = visual_gate.load_json_strict(visual_gate.safe_path(run, rel))
+            if not isinstance(entries, list):
+                raise ValueError("not a list")
+        except (OSError, ValueError) as exc:
+            A.add(rel, "", "", "", "db_lookup_receipted", "readable query log", "unreadable", "FAIL", str(exc))
+            continue
+        bad = []
+        for e in entries:
+            r = by_sha.get(e.get("receipt_sha256")) if isinstance(e, dict) else None
+            if r is None or (r["response_sha256"], r["http_status"]) != (e.get("response_sha256"), e.get("status")):
+                bad.append(str(e.get("url", "?"))[:80] if isinstance(e, dict) else "?")
+        A.add(rel, "", "", "", "db_lookup_receipted", f"{len(entries)} lookups with a receipt",
+              f"{len(entries) - len(bad)} receipted", "FAIL" if bad else "PASS",
+              f"unreceipted lookup: {bad[0]}" if bad else "")
+    for r in receipts:
+        if r["ok"]:
+            records = db_proxy.literature_records(r, (home / r["response_file"]).read_bytes())
+            for key, rec in records.items():
+                ctx["literature"].setdefault(key, []).append(rec)
+                if rec["doi"]:
+                    ctx["literature"].setdefault(f"doi:{rec['doi']}", []).append(rec)
+    ctx["receipted"] = bool(receipts)
+
+
+def check_pmids(ctx, text, add):
+    """PMIDs written in prose need a receipted record, like those in the bibliography."""
+    found = sorted({str(int(p)) for p in PMID_TEXT.findall(plain_text(text))})
+    missing = [p for p in found if p not in ctx["literature"]]
+    if found:
+        add("inline_pmid_receipted", f"{len(found)} PMIDs with a receipted record", f"missing {missing}" if missing else "all",
+            "FAIL" if missing else "PASS", f"PMID {missing[0]} has no receipted literature record" if missing else "")
+
+
+def load_study_design(run, ctx, A):
+    """Set ctx["causal"] = {"terms": [...]} when a reviewed interventional design backs causal wording, else a reason."""
+    fixture = ctx["fixture"]
+    parents = gate_verify.upstream_runs(run)
+    if parents:
+        root = visual_gate.project_root_of(run)
+        folders = [gate_verify.upstream_dir(e, root) for e in parents if isinstance(e, dict)]
+    else:
+        folders = [run]
+    terms, reasons, classes, levels = None, [], [], set()
+    for folder in folders:
+        tag = "" if folder == run else f"{folder.name}: "
+        found, reason, label = set(), None, "undeclared"
+        try:
+            path = visual_gate.safe_path(folder, REL["study"])
+            if not path.is_file():
+                reason = f"no {REL['study']}: the design is treated as observational"
+            else:
+                doc = visual_gate.load_json_strict(path)
+                gate = read_json(visual_gate.safe_path(folder, REL["design"]))
+                problems = study_design_errors(doc, [v for v in (gate.get("numerator"), gate.get("denominator")) if v])
+                if problems:
+                    reason, label = f"invalid study design: {problems[0]}", "invalid"
+                elif gate_verify.reviewed_evidence(folder, "stage2", fixture=fixture).get(
+                        f"run/{REL['study']}") != sha256_file(path):
+                    reason, label = "the study design record was not reviewed in an approved Gate A", "unreviewed"
+                else:
+                    label = doc["design_class"]
+                    if label == "interventional":
+                        levels |= {i["condition_level"] for i in doc["interventions"] if i.get("condition_level")}
+                        found = {n.strip().casefold() for i in doc["interventions"] for n in [i["name"], *(i.get("aliases") or [])]}
+                    else:
+                        reason = f"a reviewed {label} design supports association only"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            reason, label = f"study design cannot be read: {exc}", "invalid"
+        classes.append(tag + label)
+        if reason:
+            reasons.append(tag + reason)
+        terms = found if terms is None else terms & found
+    if not reasons and not terms:
+        reasons.append("the integrated studies share no intervention")
+    ctx["causal"] = {"terms": sorted(terms) if terms and not reasons else [], "reason": "; ".join(reasons[:3]), "levels": levels,
+                     "design": "; ".join(classes)}
+    bad = any("invalid" in c or "unreviewed" in c for c in classes)
+    A.add(REL["study"], "", "", "", "study_design_reviewed", "reviewed study design", ctx["causal"]["design"],
+          "WARN" if reasons and (bad or "undeclared" in ctx["causal"]["design"]) else "PASS", ctx["causal"]["reason"])
+
+
+def causal_support(own, m, ctx, gene, fdr, names):
+    """None when the reviewed design backs this causal assertion, else why not."""
+    terms = ctx["causal"]["terms"]
+    if not terms:
+        return ctx["causal"]["reason"]
+    alt = "(?:" + "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)) + ")"
+    noun = r"(?:[\s-]+(?:treatment|exposure|stimulation|knockdown|knockout|overexpression|inhibition|administration))?"
+    adverb = r"(?:\s+(?:significantly|strongly|directly|acutely))?"
+    subject = re.search(rf"(?:^|[.;:,]\s*|\b(?:that|and)\s+){alt}{noun}{adverb}\s+$", own[:m.start()], re.I)
+    agent = m.group(0).lower().endswith("by") and re.match(rf"\s+{alt}{noun}(?![\w-])", own[m.end():], re.I)
+    if not (subject or agent):
+        return "the stated cause is not the reviewed intervention (" + ", ".join(terms[:4]) + ")"
+    if not gene or fdr is None or fdr > 0.05 or not any(re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", own, re.I)
+                                                       for n in names if n):
+        return "a causal claim must name one measured feature with FDR <= 0.05 in the source table"
+    return None
+
+
+def check_causal(ctx, own, gene, fdr, names, add):
+    problem, hits = None, list(CAUSAL_FAIL.finditer(own))
+    for m in hits:
+        problem = causal_support(own, m, ctx, gene, fdr, names)
+        if problem:
+            add("causal_language", f"association wording ({ctx['causal']['design']} design)", m.group(0), "FAIL",
+                f"unsupported causal assertion: {problem}")
+            return
+    if hits:
+        add("causal_language", "backed by a reviewed interventional design", hits[0].group(0), "PASS")
+        return
+    w = CAUSAL_WARN.search(own)
+    add("causal_language", "no causal verbs", w.group(0) if w else "none", "WARN" if w else "PASS",
+        "possible causal wording" if w else "")
+
+
+def check_direction(ctx, own, effect, primary, add):
+    """The stated direction must agree with the sign of the stored fold change of the contrast."""
+    num, den = (str(ctx["design"].get(k) or "") for k in ("numerator", "denominator"))
+    up, down = UP.search(own), DOWN.search(own)
+    verb_up, verb_down = CAUSAL_UP.search(own), CAUSAL_DOWN.search(own)
+    if not up and not down and bool(verb_up) != bool(verb_down) and effect:
+        # "X induces Y" is relative to the treated level, whichever side of the contrast it is on.
+        treated = -1 if den in ctx["causal"]["levels"] and num not in ctx["causal"]["levels"] else 1
+        agrees = (effect * treated > 0) == bool(verb_up)
+        add("direction_consistent", "stated direction matches the effect sign",
+            f"{(verb_up or verb_down).group(0)}; effect {effect:g}", "PASS" if agrees else "FAIL" if primary else "WARN",
+            "" if agrees else "the statement contradicts the sign of the effect")
+        return
+    if bool(up) == bool(down) or not effect:
+        return                                          # no single direction stated
+    word = up or down
+
+    def where(level):
+        return re.search(rf"(?<![\w-]){re.escape(level)}(?![\w-])", own[word.end():], re.I) if level else None
+
+    n, d = where(num), where(den)
+    tail = own[word.end():]
+    if n and d:
+        flip = d.start() < n.start()
+    elif d:
+        flip = not VERSUS.search(tail[:d.start()])
+    else:
+        flip = bool(n and VERSUS.search(tail[:n.start()]))
+    stated = (1 if up else -1) * (-1 if flip else 1)
+    agrees = (effect > 0) == (stated > 0)
+    certain = primary and (bool(n) and bool(d) or not n and not d)
+    add("direction_consistent", "stated direction matches the effect sign", f"{word.group(0)}; effect {effect:g}",
+        "PASS" if agrees else "FAIL" if certain else "WARN",
+        "" if agrees else f"the statement contradicts the sign of the effect ({num or '?'} vs {den or '?'})")
 
 
 # ------------------------------------------------------------------- audit
-def load_context(run: Path):
-    ctx = {"missing": []}
+def load_context(run: Path, fixture=False):
+    ctx = {"missing": [], "fixture": fixture, "used": set()}
 
     def j(key):
         try:
@@ -394,6 +603,7 @@ def load_context(run: Path):
     ctx["thr"] = j("thr") or {}
     ctx["thrgate"] = j("thrgate") or {}
     ctx["manifest"] = j("manifest") or {}
+    ctx["modality"] = (j("registry") or {}).get("modality") or ctx["design"].get("modality") or "bulk_rnaseq"
     ctx["samples"] = []
     sp = run / REL["samples"]
     if sp.is_file():
@@ -431,6 +641,11 @@ def row_numbers(row):
 
 def check_stage2(run, ctx, A, de, mc, idmap):
     src = REL["claims2"]
+    if ctx["integration"] or ctx["modality"] not in ("bulk_rnaseq", "proteomics"):
+        # Several rows per feature (cell types, contrasts) or parent runs: those tables are hash-locked by Gate A.
+        A.add(src, "", "", "", "stage2_claims_table_present", "bulk claims table",
+              "integration" if ctx["integration"] else ctx["modality"], "WARN", "row check applies to bulk tables only")
+        return 0
     p = safe_path(run, src)
     if not p.is_file():
         A.add(src, "", "", "", "stage2_claims_table_present", "exists", "missing", "FAIL", "Stage 2 claims table not found")
@@ -477,34 +692,48 @@ def check_stage2(run, ctx, A, de, mc, idmap):
     return len(rows)
 
 
-def check_bib(run, A):
-    src = REL["bib"]
-    try:
-        p = safe_path(run, src)
-    except ValueError:
-        return {}, ""
-    if not p.is_file():
-        A.add(src, "", "", "", "bib_present", "exists", "missing", "WARN", "citation.bib not found")
-        return {}, ""
-    bib = parse_bib(p.read_text(encoding="utf-8", errors="replace"))
-    raw = raw_response_text(run)
+def check_bib(run, ctx, A):
+    """Parse the bibliography and confirm each paper in a receipted literature record. Returns (bib, confirmed keys)."""
+    found = {}
+    for k in ("bib", "bib_ref"):
+        p = safe_path(run, REL[k])
+        if p.is_file():
+            found[REL[k]] = p.read_text(encoding="utf-8", errors="replace")
+            ctx["used"].add(REL[k])
+    if not found:
+        A.add(REL["bib"], "", "", "", "bib_present", "exists", "missing", "WARN", "citation.bib not found")
+        return {}, set()
+    src = next(iter(found))
+    if len(set(found.values())) > 1:
+        A.add(src, "", "", "", "bib_present", "one bibliography", "two different files", "FAIL",
+              f"{REL['bib']} and {REL['bib_ref']} differ")
+    bib, confirmed = parse_bib(found[src]), set()
     for key, e in bib.items():
         has_year = bool(e.get("year"))
         ok = bool(e.get("title")) and (has_year or (e["type"] == "misc" and (e.get("note") or e.get("urldate"))))
         A.add(src, "", "", "", "bib_entry_fields", "title and year (or misc note/urldate)",
               f"{key}:{'ok' if ok else 'incomplete'}", "PASS" if ok else "FAIL", "" if ok else f"{key} lacks required fields")
-        if "pmid" in e:
-            pm = e["pmid"].strip()
-            if not pm.isdigit():
-                A.add(src, "", "", "", "bib_pmid_traceable", "numeric pmid", pm, "FAIL", f"{key}: non-numeric pmid")
-            else:
-                found = re.search(rf"(?<!\d){pm}(?!\d)", raw) is not None
-                A.add(src, "", "", "", "bib_pmid_traceable", f"PMID {pm} in saved db_queries response", "found" if found else "absent",
-                      "PASS" if found else "FAIL", "" if found else "citation not traceable to a saved query response")
-    return bib, raw
+        pm, doi = e.get("pmid", "").strip(), re.sub(r"^https?://(?:dx\.)?doi\.org/", "", e.get("doi", "").strip().lower())
+        if "pmid" not in e and e["type"] == "misc":
+            continue                                    # a database, not a paper
+        if "pmid" in e and not pm.isdigit():
+            A.add(src, "", "", "", "bib_pmid_traceable", "numeric pmid", pm, "FAIL", f"{key}: non-numeric pmid")
+            continue
+        label = f"PMID {pm}" if pm else f"DOI {doi}" if doi else "PMID or DOI"
+        records = ctx["literature"].get(str(int(pm)) if pm else f"doi:{doi}", [])
+        A.add(src, "", "", "", "bib_pmid_traceable", f"{label} in a receipted literature record", "found" if records else "absent",
+              "PASS" if records else "FAIL", "" if records else f"{key}: {label} has no receipted literature record")
+        if records:
+            same = [r for r in records if norm_title(r["title"]) == norm_title(e.get("title", ""))]
+            good = bool(same) and (not doi or any(not r["doi"] or r["doi"] == doi for r in same))
+            A.add(src, "", "", "", "bib_matches_record", records[-1]["title"][:80], e.get("title", "")[:80],
+                  "PASS" if good else "FAIL", "" if good else f"{key}: title or DOI differs from the receipted record of {label}")
+            if good:
+                confirmed.add(key)
+    return bib, confirmed
 
 
-def check_stage4(run, ctx, A, de, idmap, bib, raw):
+def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
     src = REL["claims4"]
     p = safe_path(run, src)
     if not p.is_file():
@@ -537,6 +766,8 @@ def check_stage4(run, ctx, A, de, idmap, bib, raw):
         try:
             sp = safe_path(run, stbl)
             ok = sp.is_file()
+            if ok:
+                ctx["used"].add(sp.relative_to(os.path.realpath(run)).as_posix())
             add("source_table_in_run", "existing file inside run", stbl, "PASS" if ok else "FAIL", "" if ok else "file not found")
         except ValueError as e:
             sp, ok = None, False
@@ -550,6 +781,10 @@ def check_stage4(run, ctx, A, de, idmap, bib, raw):
             except Exception as e:  # noqa: BLE001
                 ok = False
                 add("source_table_readable", "parseable", stbl, "FAIL", str(e)[:120])
+            if sp.is_relative_to(os.path.realpath(run / REL["dbdir"])):
+                add("db_source_receipted", "verified query receipts", "present" if ctx["receipted"] else "absent",
+                    "PASS" if ctx["receipted"] else "FAIL",
+                    "" if ctx["receipted"] else "database-derived table without any usable query receipt")
         cands = [fnum(r["effect_size"]), fnum(r["fdr"]), fnum(r["metric_value"]), fnum(fid)] + [float(x) for x in ctx["numbers"]] \
             + CONSTANTS
         gene = bool(fid and (r["effect_column"].strip() or r["fdr_column"].strip()))
@@ -626,23 +861,19 @@ def check_stage4(run, ctx, A, de, idmap, bib, raw):
                 "FAIL" if miss else "PASS")
             for k in keys:
                 e = bib.get(k)
-                if not e or "pmid" not in e:
+                if not e or ("pmid" not in e and e["type"] == "misc"):
                     continue
-                pm = e["pmid"].strip()
-                found = pm.isdigit() and re.search(rf"(?<!\d){pm}(?!\d)", raw) is not None
-                add("citation_traceable", f"PMID {pm} in saved response", "found" if found else "absent",
-                    "PASS" if found else "FAIL", "" if found else "citation not traceable to a saved query response")
+                good = k in confirmed
+                add("citation_traceable", f"{k} in a receipted record", "found" if good else "absent",
+                    "PASS" if good else "FAIL", "" if good else "citation not confirmed by a receipted literature record")
         else:
             add("citation_keys_in_bib", "none cited", "none", "PASS")
-        # causal language
-        own = strip_cited_titles(r["statement"], keys, bib)
-        m = CAUSAL_FAIL.search(own)
-        if m:
-            add("causal_language", "no causal verbs", m.group(0), "FAIL", "causal verb in statement")
-        else:
-            w = CAUSAL_WARN.search(own)
-            add("causal_language", "no causal verbs", w.group(0) if w else "none", "WARN" if w else "PASS",
-                "possible causal wording" if w else "")
+        check_pmids(ctx, f"{r['statement']} {r['caveats']}", add)
+        # causal language and direction, judged on our own wording
+        own = plain_text(strip_cited_titles(r["statement"], [k for k in keys if k in confirmed], bib))
+        check_causal(ctx, own, gene, fnum(r["fdr"]), (sym, fid), add)
+        if gene and FOLD_COLUMN.search(r["effect_column"]):
+            check_direction(ctx, own, fnum(r["effect_size"]), stbl == REL["de"], add)
         # small-sample caveat
         if tier == "SINGLE_STUDY_ONLY" and gene:
             ok_c = bool(SMALL_N.search(r["caveats"]))
@@ -1418,16 +1649,37 @@ def numeric_errors(run, embedded=(), *, staging=None):
     return errors
 
 
-def run_audit(run: Path, out_dir: Path):
-    _TABLES.clear()
+def check_interpretation(run, ctx, A):
+    p = safe_path(run, REL["interp"])
+    if not p.is_file():
+        return
+    text = p.read_text(encoding="utf-8", errors="replace")
+
+    def add(check, exp, obs, st, detail=""):
+        A.add(REL["interp"], "", "", "", check, exp, obs, st, detail)
+
+    check_pmids(ctx, text, add)
+    hits = [] if ctx["causal"]["terms"] else CAUSAL_FAIL.findall(plain_text(text))
+    if hits:
+        add("causal_language", "association wording", f"{len(hits)} phrases, first: {hits[0]}", "WARN",
+            "possible causal wording in prose; only the structured claims are gated")
+
+
+def compute_audit(run: Path, fixture=False):
+    """Run every check on the files as they are now and write nothing except a ledger tamper marker.
+    Returns (Audit, summary, context, Stage 4 rows)."""
+    run = Path(run).resolve()
+    _TABLES.clear()                                     # never judge a table cached from earlier bytes
     A = Audit()
     import data_forensics as df
     if any((run/k).exists() for k in (df.RECEIPT, df.LOCK, df.LEDGER)):
         try:
-            df.check(run, fixture=df.read(run, df.PLAN).get("fixture", False))
+            df.check(run, fixture=fixture)
         except df.ERRORS as exc:
             A.add(df.RECEIPT, "", "", "", "numeric_integrity", "grounded", str(exc), "FAIL")
-    ctx = load_context(run)
+    ctx = load_context(run, fixture)
+    for error in visual_gate.plan_fixture_errors(run, fixture):
+        A.add(REL["plan"], "", "", "", "run_mode", "live run", "fixture", "FAIL", error)
     for lab, k in (("design_gate", "design"), ("samples", "samples"), ("analysis_summary", "summary")):
         ok = (run / REL[k]).is_file()
         A.add(REL[k], "", "", "", f"context_{lab}", "exists", "present" if ok else "missing", "PASS" if ok else "WARN")
@@ -1448,17 +1700,16 @@ def run_audit(run: Path, out_dir: Path):
             else:
                 idmap = t
         else:
-            A.add(REL[k], "", "", "", f"input_{k}_present", "exists", "missing", "FAIL" if k == "de" else "WARN")
+            A.add(REL[k], "", "", "", f"input_{k}_present", "exists", "missing",
+                  "FAIL" if k == "de" and not ctx["integration"] else "WARN")
+    check_provenance(run, ctx, A)
+    load_study_design(run, ctx, A)
     n2 = check_stage2(run, ctx, A, de, mc, idmap)
-    bib, raw = check_bib(run, A)
-    rows4 = check_stage4(run, ctx, A, de, idmap, bib, raw)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    with open(out_dir / "claim_audit.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=AUDIT_COLS)
-        w.writeheader()
-        w.writerows(A.rows)
+    bib, confirmed = check_bib(run, ctx, A)
+    rows4 = check_stage4(run, ctx, A, de, idmap, bib, confirmed)
+    check_interpretation(run, ctx, A)
     inputs = {}
-    for k, rel in REL.items():
+    for rel in sorted({*REL.values(), *ctx["used"]}):
         pth = run / rel
         if pth.is_file() and not pth.is_symlink():
             inputs[rel] = sha256_file(pth)
@@ -1471,11 +1722,40 @@ def run_audit(run: Path, out_dir: Path):
         ("stage2_claims", n2), ("stage4_claims", len(rows4)),
         ("stage4_tiers", dict(Counter(r["evidence_tier"] for r in rows4))),
         ("integration_present", ctx["integration"]),
+        ("fixture", fixture), ("study_design", ctx["causal"]["design"]), ("ledger", ctx["ledger"]),
+        ("claim_ids", [r["claim_id"].strip() for r in rows4]),
         ("inputs_sha256", inputs),
-        ("checked_at_utc", datetime.now(timezone.utc).isoformat(timespec="seconds")),
     ])
-    (out_dir / "claim_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    write_trace(run, out_dir, ctx, A, rows4)
+    return A, summary, ctx, rows4
+
+
+def run_audit(run: Path, out_dir: Path | None = None, fixture=False):
+    """compute_audit, then write the audit files and the receipt that release re-verifies."""
+    run = Path(run).resolve()
+    home = visual_gate.safe_path(run, gate_verify.CLAIM_AUDIT_DIR)
+    out_dir = home if out_dir is None else Path(out_dir).resolve()
+    sealed = run / "final_handoff"
+    if (sealed / "HANDOFF.json").exists() and out_dir.is_relative_to(sealed):
+        raise ValueError("final_handoff/ is already packaged: writing into it would break its seal")
+    A, summary, ctx, rows4 = compute_audit(run, fixture)
+    summary["checked_at_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for folder in dict.fromkeys((home, out_dir)):
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / "claim_audit.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=AUDIT_COLS)
+            w.writeheader()
+            w.writerows(A.rows)
+        (folder / "claim_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        write_trace(run, folder, ctx, A, rows4)
+    receipt = {"schema": gate_verify.CLAIM_RECEIPT_SCHEMA, "run_id": run.name, "fixture": fixture is True,
+               **{k: summary[k] for k in ("status", "checks_total", "warn", "fail", "study_design", "ledger", "claim_ids",
+                                          "inputs_sha256", "checked_at_utc")},
+               "auditor_sha256": {n: sha256_file(Path(__file__).resolve().parent / n)
+                                  for n in ("audit_claims.py", "db_proxy.py", "gate_verify.py")},
+               "outputs_sha256": {n: sha256_file(home / n) for n in ("claim_audit.csv", "claim_audit_summary.json",
+                                                                     "trace.md")}}
+    visual_gate.write_json(run / gate_verify.CLAIM_RECEIPT_REL,
+                           {**receipt, "receipt_sha256": visual_gate.canonical_sha256(receipt)})
     return A, summary
 
 
@@ -1612,6 +1892,17 @@ def _write_csv(p: Path, cols, rows):
         w.writerows(rows)
 
 
+def fetch_summary(run: Path, pmid: str, title: str):
+    """Receipt one PubMed summary from a fixture answer (no network). Returns the query log record."""
+    url, params = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi", {"db": "pubmed", "id": pmid}
+    with tempfile.TemporaryDirectory() as tmp:
+        fixtures = Path(tmp) / "fixtures.json"
+        fixtures.write_text(json.dumps({"schema": db_proxy.FIXTURE_SCHEMA, "recorded_utc": "2026-12-11T01:00:00+00:00",
+                                        "responses": [{"url": url, "params": params, "body": {"result": {
+                                            "uids": [pmid], pmid: {"uid": pmid, "title": title}}}}]}))
+        return db_proxy.fetch(url, run / REL["dbdir"], params=params, tag="pubmed", mode="fixture", fixtures=fixtures)
+
+
 def build_synthetic(run: Path):
     d = run / "04_results"
     _write_csv(d / "differential_expression.csv", ["feature_id", "baseMean", "log2FoldChange", "lfcSE", "stat", "pvalue", "padj"], [
@@ -1634,10 +1925,7 @@ def build_synthetic(run: Path):
              source_version="v", query_date_utc="2026-12-11", status="mapped"),
         dict(entrez_id="200", symbol="Wap", ensembl_gene_id="ENSMUSG2", name="whey acidic protein", taxid="10090", source="ncbi",
              source_version="v", query_date_utc="2026-12-11", status="mapped")])
-    _w(d / "db_queries" / "pubmed_1.json", '{"result": {"12345678": {"title": "Example"}}}')
-    _w(d / "db_queries" / "query_log.json", json.dumps([{"url": "https://eutils.ncbi.nlm.nih.gov/x", "status": 200,
-                                                         "utc_timestamp": "2026-12-11T01:00:00+00:00",
-                                                         "response_file": "pubmed_1.json"}]))
+    fetch_summary(run, "12345678", "Mammary biology")
     _w(d / "citation.bib", "@article{smith2015,\n title={Mammary biology},\n author={Smith, A},\n year={2015},\n pmid={12345678}\n}\n"
        "@misc{ncbigene,\n title={NCBI Gene},\n note={Accessed 2026-12-11},\n urldate={2026-12-11}\n}\n")
     _w(d / "analysis_summary.json", json.dumps({"features_tested": 14631, "edgeR_sensitivity": {"lfc_spearman": 0.9991804567976142,
@@ -1696,20 +1984,17 @@ def self_test():
         build_synthetic(base)
 
         def audit(run):
-            _TABLES.clear()
-            A, s = run_audit(run, run / "final_handoff")
-            return A
+            return run_audit(run, fixture=True)[0]
 
         A = audit(base)
         assert not A.fails(), [(r["claim_id"], r["check"], r["detail"]) for r in A.fails()][:5]
-        assert (base / "final_handoff" / "trace.md").is_file()
-        assert (base / "final_handoff" / "claim_audit.csv").is_file()
+        assert (base / "05_review" / "claim_audit" / "trace.md").is_file()
+        assert (base / "05_review" / "claim_audit" / "claim_audit.csv").is_file()
         assert eq(float("0.0"), 0.0) and not eq(float("nan"), float("nan")) and not eq(1e-300, 0.0)
 
         def case(name, fn, check):
-            run = td / name
+            run = td / name / "base"                    # the ledger names its run folder
             shutil.copytree(base, run)
-            shutil.rmtree(run / "final_handoff")
             fn(run)
             Ax = audit(run)
             assert any(r["status"] == "FAIL" and r["check"] == check for r in Ax.fails()), \
@@ -1720,8 +2005,8 @@ def self_test():
         case("nofeature", lambda r: _mutate_claims(r, "C2", feature_id="999"), "gene_feature_exists")
         case("symbol", lambda r: _mutate_claims(r, "C2", symbol="Xyz"), "symbol_match")
         case("bibkey", lambda r: _mutate_claims(r, "C1", citation_keys="smith2015;nokey"), "citation_keys_in_bib")
-        case("pmid", lambda r: _w(r / "04_results" / "db_queries" / "pubmed_1.json", '{"x": 1}'), "bib_pmid_traceable")
-        case("pmid_claim", lambda r: _w(r / "04_results" / "db_queries" / "pubmed_1.json", '{"x": 1}'), "citation_traceable")
+        case("pmid", lambda r: _w(next((r / REL["dbdir"]).glob("pubmed_*.json")), '{"x": 1}'), "bib_pmid_traceable")
+        case("pmid_claim", lambda r: _w(next((r / REL["dbdir"]).glob("pubmed_*.json")), '{"x": 1}'), "citation_traceable")
         case("number", lambda r: _mutate_claims(r, "C1", statement="Csn2 is higher (log2 fold change 8.59) in 42 transcripts; n = 2."),
              "statement_numbers")
         case("causal", lambda r: _mutate_claims(r, "C1", statement="Csn2 drives lactation (log2 fold change 8.59)."), "causal_language")
@@ -1741,8 +2026,11 @@ def self_test():
         # a cited title is exempt from the causal check, but only when it is exactly a cited bib title
         case("causal_title", lambda r: _mutate_claims(r, "C5", statement="The query returned 22 records, including 'Mammary biology "
                                                      "results in milk'.", citation_keys="smith2015"), "causal_language")
-        tt = td / "title_ok"
-        shutil.copytree(base, tt); shutil.rmtree(tt / "final_handoff")
+        tt = td / "title_ok" / "base"
+        shutil.copytree(base, tt)
+        shutil.rmtree(tt / REL["dbdir"] / db_proxy.LEDGER)
+        (tt / REL["qlog"]).unlink()
+        fetch_summary(tt, "12345678", "Prolactin loss results in impaired lactation")
         _w(tt / "04_results" / "citation.bib", (tt / "04_results" / "citation.bib").read_text()
            .replace("Mammary biology", "Prolactin loss results in impaired lactation"))
         _mutate_claims(tt, "C5", statement="The query returned 22 records, including 'Prolactin loss results in impaired lactation'.")
@@ -1765,6 +2053,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir")
     ap.add_argument("--out-dir")
+    ap.add_argument("--fixture", action="store_true", help="offline test run: accept fixture receipts and TEST_PASS gates")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
@@ -1775,8 +2064,12 @@ def main():
     if not a.run_dir:
         ap.error("--run-dir required")
     run = Path(a.run_dir).resolve()
-    out = Path(a.out_dir).resolve() if a.out_dir else run / "final_handoff"
-    A, s = run_audit(run, out)
+    out = Path(a.out_dir).resolve() if a.out_dir else run / gate_verify.CLAIM_AUDIT_DIR
+    try:
+        A, s = run_audit(run, out, a.fixture)
+    except (OSError, ValueError) as exc:
+        print(f"claim audit ERROR: {exc}", file=sys.stderr)
+        return 2
     print(f"claim audit {s['status']}: {s['checks_total']} checks, {s['pass']} pass, {s['warn']} warn, {s['fail']} fail "
           f"(stage2 claims {s['stage2_claims']}, stage4 claims {s['stage4_claims']}); out: {out}")
     for r in A.fails()[:8]:
