@@ -11,6 +11,7 @@ from xml.sax.saxutils import escape
 import pandas as pd
 from validate_design import sha256
 import visual_gate
+import numeric_report
 
 PLOT_SCRIPT = "04_results/scripts/sc_report.py"
 FIGURES = {
@@ -144,6 +145,7 @@ def report(out, cfg, gate):
         text(f"{emp['empty_droplets']} empty droplets and {len(emp['isotypes'])} isotype controls. "
              + summary["adt"], 10)
         story.append(Image(str(q / "adt_qc.png"), 450, 180))
+    story.extend(numeric_report.flowables(out))
     doc.build(story, onFirstPage=page, onLaterPages=page)
 
 

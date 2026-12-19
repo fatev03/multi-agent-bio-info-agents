@@ -18,6 +18,7 @@ import pandas as pd
 
 from validate_design import sha256
 import visual_gate
+import numeric_report
 
 ROOT = Path(__file__).resolve().parents[1]
 INK, TEAL, ORANGE = "#153047", "#087970", "#bb501c"
@@ -336,6 +337,7 @@ def pdf(run, cfg, info, folder):
         para(141, "PyDESeq2 Wald tests use positive-count size factors and a mean dispersion trend. "
              "See differential_expression.csv for primary estimates and edgeR QL sensitivity results.")
         c.showPage()
+    numeric_report.canvas_pages(c, numeric_report.report(run))
     c.save()
 
 
@@ -353,7 +355,7 @@ def package(run, cfg, gate):
         entries = figures(run, cfg, info, folder / "figures")
         pdf(run, cfg, info, folder)
         html = folder / "multiome_schematic.html"
-        html.write_text(schematic(info["flow"], fixture))
+        html.write_text(numeric_report.schematic(run, schematic(info["flow"], fixture)))
         for name in ["claims_table.csv", "differential_accessibility.csv", "model_attrition.json", "runtime.json",
                      "lsi_depth.csv"] + (["differential_expression.csv", "cis_peak_gene_links.csv",
                                           "wnn_weights.csv"] if cfg["modality"] == "multiome" else []):

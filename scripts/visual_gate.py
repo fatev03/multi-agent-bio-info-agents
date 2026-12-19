@@ -585,8 +585,14 @@ def receipts_lock(run: Path, exclusive: bool = True):
     """Per-run interprocess lock (fcntl.flock) serialising every receipt read-modify-write. Every entry point that
     reads receipt history takes it exclusively, because the generation guard may have to write a marker."""
     path = safe_path(run.resolve(), RECEIPTS_LOCK, under="05_review")
+    with file_lock(path, exclusive):
+        yield
+
+
+@contextlib.contextmanager
+def file_lock(path, exclusive=True):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         yield
@@ -1331,6 +1337,8 @@ def scientific_errors(run: Path, package: dict) -> list[str]:
     canonical = f"05_review/critic_gate_{record.get('stage')}_r{gate['round']}.json"
     if record.get("path") != canonical or record.get("round") != gate["round"]:
         errors.append(f"the package was sealed against {record.get('path')}, not the latest gate record {canonical}")
+    if gate.get("numeric_integrity") != read_json(run / HANDOFF_REL).get("numeric_integrity"):
+        errors.append("numeric integrity binding changed in HANDOFF.json")
     if gate.get("bundle_sha256") != package.get("bundle_sha256"):
         errors.append("bundle_sha256 differs from the verified scientific gate")
     return errors
@@ -1804,7 +1812,17 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
     if not reports:
         raise ValueError("A package needs at least one report")
     (folder / "figures").mkdir(exist_ok=True)
-    manifest = {"schema": "figure_manifest/2", "figures": figures,
+    import data_forensics as df
+    if not fixture and not gate.get("numeric_integrity"):
+        raise ValueError("SANITY_FAIL missing live numeric integrity record")
+    if gate.get("numeric_integrity"):
+        df.check(run, fixture=fixture, expected=gate["numeric_integrity"])
+        disclosure = df.report(run)
+        (folder / "numeric_integrity.txt").write_text(disclosure)
+        handoff_fields = dict(handoff_fields, numeric_integrity=gate["numeric_integrity"])
+    else:
+        disclosure = None
+    manifest = {"schema": "figure_manifest/2", "figures": figures, "numeric_disclosure": disclosure,
                 "note": "Immutable packaging provenance, read from run files. visual_inspection records the state at "
                         "packaging; the live visual and release state is in HANDOFF.json (scripts/visual_gate.py)."}
     (folder / FIGURE_MANIFEST_REL).write_text(json.dumps(manifest, indent=2) + "\n")
@@ -1898,9 +1916,11 @@ def demo_gate(run: Path, *, fixture: bool = False, stage: str = "stage2") -> dic
     for rel in ("01_download/counts.csv", "01_download/samples.csv", "01_download/design_gate.json",
                 "02_qc_and_prep/threshold_gate.json"):
         files.append({"path": f"run/{rel}", "sha256": sha256_file(run / rel), "bytes": 1, "copied": True})
+    from test_numeric_support import freeze_numeric
+    numeric = freeze_numeric(run, files, fixture)
     write_json(review / f"evidence_manifest_{stage}_r1.json", {"files": files})
     status, adapter = ("TEST_PASS", "mock") if fixture else ("PASS", "codex")
-    gate = {"stage": stage, "round": 1, "fixture": fixture, "gate_status": status,
+    gate = {"numeric_integrity": numeric, "stage": stage, "round": 1, "fixture": fixture, "gate_status": status,
             "bundle_sha256": canonical_sha256(files),
             "reviewers": {name: {"adapter": adapter, "effective_status": "PASS"} for name in ("gemini", "codex")}}
     write_json(review / f"critic_gate_{stage}_r1.json", gate)
@@ -1912,7 +1932,7 @@ def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "
     and the receipt genesis) under run. For tests only: every value is synthetic."""
     run.mkdir(parents=True, exist_ok=True)
     review, out = run / "05_review", run / "final_handoff"
-    demo_gate(run, fixture=fixture)
+    gate = demo_gate(run, fixture=fixture)
     status = "TEST_PASS" if fixture else "PASS"
     (out / "figures").mkdir(parents=True, exist_ok=True)
     write_json(out / FIGURE_MANIFEST_REL, {"schema": "figure_manifest/1", "figures": [{"figure_id": "demo"}]})
@@ -1931,7 +1951,7 @@ def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "
                       "pages_dir": f"05_review/{rid}_pages", "render": render})
     package = build_package(run, out, gate_record_rel="05_review/critic_gate_stage2_r1.json", fixture=fixture,
                             reports=specs, agent_instructions={"CLAUDE.md": "2" * 64})
-    handoff = {"status": FIXTURE_ONLY if fixture else BLOCKED, "scientific_gate": status, "render_status": "COMPLETE",
+    handoff = {"numeric_integrity": gate["numeric_integrity"], "status": FIXTURE_ONLY if fixture else BLOCKED, "scientific_gate": status, "render_status": "COMPLETE",
                "visual_inspection": PENDING, "release_status": BLOCKED, "package": package,
                "package_sha256": canonical_sha256(package)}
     write_json(out / "HANDOFF.json", handoff)

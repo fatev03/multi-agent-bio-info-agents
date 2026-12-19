@@ -22,6 +22,8 @@ from stage_preflight import run_preflight, small_sample_reasons, mtime
 from stats_diagnostics import acquisition_audit
 from validate_design import validate
 
+import data_forensics as integrity
+
 ROOT = Path(__file__).resolve().parents[1]
 D, Q, OUT, REV = "01_download", "02_qc_and_prep", "04_results", "05_review"
 RAW = "raw_intensities.csv"
@@ -614,6 +616,7 @@ def approve(run):
     code, report = design_check(cfg, q / MODEL, q / "retained_samples.csv")
     require(code == 0, f"Retained design blocked: {report['errors']}")
     publish_cohort(run, cfg, meta, removed)
+    integrity.declare_bulk(run, d / RAW, q / MODEL, removed)
     register(run, cfg, approved=True)
     inputs = {p.name: p for p in (q / "qc_decision.json", q / "qc_empirical.json", q / "matrix_registry.json",
                                    q / "retained_samples.csv", q / "model_config.json", d / "intake_manifest.json",
@@ -654,6 +657,19 @@ def attrition(path, fitted):
 
 
 def model(run):
+    with integrity.attempt(run):
+        _model(run)
+    q, out, rev = run / Q, run / OUT, run / REV
+    cfg = load(q / "model_config.json")
+    integrity.disclose(run, rev / "stage2_proposal.md")
+    # Bind the actual results to the existing Tier A report so stale results stop before reviewer dispatch.
+    refs = {f"model/{p.relative_to(out)}": p for p in out.rglob("*") if p.is_file()}
+    refs["proposal"] = rev / "stage2_proposal.md"
+    gate(run, cfg, q / MODEL, refs)
+    preflight(run, "gate_a")
+
+
+def _model(run):
     from proteomics_report import attrition_text, imputation_text, order_text, scope_text, sensitivity_text
 
     d, q, out, rev = (run / name for name in (D, Q, OUT, REV))
@@ -763,11 +779,6 @@ def model(run):
         f"See run/04_results/runtime.json for warnings.\n\n{caveat}\n")
     save(out / "proteomics_audit.json", {"BH_recalculated": True, "matching_feature_ids": len(de),
          "source_hash": digest(d / cfg["source_file"]), "model_hash": digest(q / MODEL), "results_hash": digest(out / DE)})
-    # Bind the actual results to the existing Tier A report so stale results stop before reviewer dispatch.
-    refs = {f"model/{p.relative_to(out)}": p for p in out.rglob("*") if p.is_file()}
-    refs["proposal"] = rev / "stage2_proposal.md"
-    gate(run, cfg, q / MODEL, refs)
-    preflight(run, "gate_a")
 
 
 def critic(run, *args):

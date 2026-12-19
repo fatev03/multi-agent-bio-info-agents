@@ -17,6 +17,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import false_discovery_control, spearmanr
 
+import data_forensics as integrity
+
 from agent_events import append as event
 from run_critic import verify_gate
 from stage_preflight import mtime, run_preflight
@@ -527,6 +529,8 @@ def approve(run, fixture):
     # Gate B hashes 04_results but not 02_harmonization. Freeze the reviewed lock and audit there too.
     for name in (LOCK, AUDIT, "integration_audit.md", "variance.png", "leverage.png"):
         shutil.copyfile(h/name, out/name)
+    views = diagnostic_views(doc, fixture)[0] if doc["regime"] in PAIRED else []
+    integrity.declare_integration(run, doc, plan, fixture, views)
 
 
 def locked(run, fixture):
@@ -583,6 +587,13 @@ def latent_results(folder, out):
 
 
 def model(run, fixture):
+    with integrity.attempt(run):
+        _model(run, fixture)
+    for name in ("stage3_proposal.md", "gate_b_proposal.md"):
+        integrity.disclose(run, run/V/name)
+
+
+def _model(run, fixture):
     from integration_report import proposal, model_plot
     out, review, folder = run/O, run/V, run/H/"model_inputs"
     require(not (review/"stage3_proposal.md").exists(), "Already modeled")

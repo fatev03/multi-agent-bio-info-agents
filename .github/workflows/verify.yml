@@ -77,3 +77,6 @@ jobs:
         run: |
           set -euo pipefail
           python -W error -B scripts/test_sc_donor_integration.py Exports RequiredNegatives FurtherNegatives
+
+      - name: Run numeric integrity regressions without R
+        run: python -W error -B scripts/test_data_forensics_integrity.py

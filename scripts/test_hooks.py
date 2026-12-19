@@ -254,7 +254,7 @@ def test_contract(h: Harness) -> None:
     (r / "04_results/scientific_claims.csv").write_text("claim_id,statement,fdr\nC1,x,0.01\n")
     blocked, out = stop(h, "bio-interpreter", done)
     assert blocked and "header" in out["reason"]
-    (r / "04_results/scientific_claims.csv").write_text(CLAIMS_HEADER + "\nC1,x,T1,t.csv,G1,1.2,0.01,True,none\n")
+    (r / "04_results/scientific_claims.csv").write_text(CLAIMS_HEADER + "\nC1,x,T1,04_results/t.csv,G1,1.2,0.01,True,none\n")
     assert not stop(h, "bio-interpreter", done)[0]
     assert stop(h, "bio-interpreter", "Finished, see files")[0]               # no STATUS line
     assert stop(h, "bio-interpreter", "STATUS: DONE all outputs written")[0]  # no compact fields
@@ -317,6 +317,7 @@ def test_contract(h: Harness) -> None:
     blocked, out = stop(h, "handoff-compiler", "STATUS: DONE packaged", active=True)
     assert not blocked and "contract" in out.get("systemMessage", "")
     assert stop(h, "handoff-compiler", "STATUS: DONE packaged")[0]
+    (r / "04_results/t.csv").write_text("feature_id,log2FoldChange,padj\nG1,1.2,0.01\n")
     test_handoff_release(h, lambda: compact(h, "handoff-compiler", "stage5", "final_handoff/HANDOFF.json"))
     # Unresolvable run: skipped with a note, never blocked.
     blocked, out = stop(h, "bio-interpreter", done, prompt="No run named here.")

@@ -258,7 +258,10 @@ def build_frozen_bundle(
         include_file(run_dir / "05_review" / f"critic_gate_{stage}_r1.json",
                      f"proposal/critic_gate_{stage}_r1.json")
 
-    for sub in EVIDENCE_SUBDIRS:
+    import data_forensics as df
+    for name in (df.PLAN, df.LOCK, df.CHECKPOINT):
+        include_file(run_dir/name, f"run/{name}")
+    for sub in (*EVIDENCE_SUBDIRS, df.ATTEMPTS, "attempt_starts"):
         sub_path = run_dir / sub
         if not sub_path.is_dir():
             continue
@@ -931,6 +934,11 @@ def evaluate_gate(run_dir: Path, project_root: Path, schema_path: Path, args) ->
 def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
     start_ts = time.monotonic()
     tier_a_blockers = load_tier_a_blockers(run_dir, args.stage, args.tier_a_report or [])
+    import data_forensics as df
+    try:
+        integrity = df.review(run_dir, fixture)
+    except df.ERRORS as exc:
+        tier_a_blockers.append(dict(tier="A", verified=True, source=df.RECEIPT, issue=f"SANITY_FAIL {str(exc).removeprefix('SANITY_FAIL ')}"))
     if args.stage == "stage3" and upstream_runs(run_dir):
         # Multi-parent integration run: every declared parent needs its own verified Gate A.
         try:
@@ -1036,6 +1044,10 @@ def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
         if "inline_evidence_paths" in res:
             summary_reviewers[name]["inline_evidence_paths"] = res["inline_evidence_paths"]
 
+    try:
+        df.review(run_dir, fixture, {"numeric_integrity": integrity}, manifest["files"])
+    except df.ERRORS as exc:
+        tier_a_blockers.append(dict(tier="A", verified=True, source=df.RECEIPT, issue=f"SANITY_FAIL {str(exc).removeprefix('SANITY_FAIL ')}"))
     # Tier A [verified] deterministic blockers can NEVER be downgraded by LLM reviewers
     if tier_a_blockers or "BLOCK" in statuses:
         gate_status = "BLOCK"
@@ -1051,6 +1063,7 @@ def evaluate_locked_gate(run_dir, project_root, schema_path, args, fixture):
         "elapsed_seconds": round(time.monotonic() - start_ts, 2),
         "fixture": fixture,
         "bundle_sha256": bundle_hash,
+        "numeric_integrity": integrity,
         "script_hashes": manifest["script_hashes"],
         "gate_status": gate_status,
         "tier_a_blocking_count": len(tier_a_blockers),

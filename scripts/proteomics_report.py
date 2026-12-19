@@ -13,6 +13,7 @@ import pandas as pd
 
 from run_critic import sha256_file as digest
 import visual_gate
+import numeric_report
 
 PLOT_SCRIPT = "04_results/scripts/proteomics_report.py"
 FIGURES = {
@@ -267,6 +268,7 @@ def report(output, cfg, gate):
         canvas.drawString(48, 32, status)
         canvas.drawRightString(545, 32, f"BULK PROTEOMICS     /     {doc.page:02d}")
 
+    flow.extend(numeric_report.flowables(output))
     SimpleDocTemplate(str(output / "QC_Report.pdf"), leftMargin=48, rightMargin=48, topMargin=40,
                       bottomMargin=52, title="Bulk proteomics QC").build(flow, onFirstPage=footer, onLaterPages=footer)
 

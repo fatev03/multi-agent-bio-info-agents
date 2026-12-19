@@ -560,10 +560,22 @@ def stage_views(directory, project, fixture=False):
     return views, weights, manifest["regime"] in ("B1", "B2", "B3", "B3_unpaired")
 
 
+def forensic_scan(views, args, report):
+    import data_forensics as df
+    for view in views:
+        report["findings"].extend(df.scan(view.x, view.name, view.meta.get("condition"), fixture=args.fixture))
+    if any(f["severity"] == "SANITY_FAIL" for f in report["findings"]):
+        report["status"] = "BLOCK"
+        return True
+    return False
+
+
 def analyze(args):
     report = {"audit": args.command, "scale": args.scale, "views": {}, "findings": []}
     if args.command == "raw-qc":
         views = read_views(args.matrix.stem, args.matrix, args.metadata, args.unit_col)
+        if forensic_scan(views, args, report):
+            return report
         for view in views:
             report["views"][view.name] = raw(view, args.scale, lambda *a: finding(report, view.name, *a))
     else:
@@ -580,6 +592,8 @@ def analyze(args):
             require(not any(v.donor_level for v in views), NO_CELL_WEIGHTS)
             weights["provided"] = args.wnn_weights
         ids([v.name for v in views], "view names")
+        if forensic_scan(views, args, report):
+            return report
         integrate(views, args.scale, paired, weights, report)
     status = {f["severity"] for f in report["findings"]}
     report["status"] = "BLOCK" if "BLOCK" in status else "WARN" if status else "PASS"
@@ -639,6 +653,8 @@ def main(argv=None):
     audit.add_argument("--metadata", "--meta", action="append", help="Shared CSV or repeat NAME=FILE")
     audit.add_argument("--independent", action="store_true", help="Do not match donors across independent cohorts")
     audit.add_argument("--wnn-weights", type=Path)
+    raw_cmd.add_argument("--fixture", action="store_true")
+    raw_cmd.add_argument("--run-dir", type=Path)
     audit.add_argument("--fixture", action="store_true", help="Accept mock TEST_PASS parents of donor views")
     for cmd in (raw_cmd, audit):
         cmd.add_argument("--scale", choices=["linear", "log2"], default="linear")
@@ -653,9 +669,28 @@ def main(argv=None):
         report = analyze(args)
     except (ValueError, KeyError, OSError, StopIteration, IndexError) as exc:
         report = dict(audit=args.command, status="BLOCK", views={}, findings=[])
-        finding(report, "input", "INVALID_INPUT", "BLOCK", str(exc) or "Empty input")
+        finding(report, "input", "INVALID_INPUT", "SANITY_FAIL", str(exc) or "Empty input")
+    import data_forensics as df
+    run = getattr(args, "run_dir", None)
+    if args.command == "raw-qc" and not run and args.matrix.parent.name in ("00_raw", df.D, df.Q):
+        run = args.matrix.parent.parent
+    if run and (run/df.LOCK).exists():
+        try:
+            plan, _ = df.locked(run)
+            if df.read(run, df.CHECKPOINT)["count"] or (run/df.LEDGER).exists():
+                df.check(run, fixture=plan.get("fixture", False))
+        except df.ERRORS as exc:
+            finding(report, "run", "CONSERVATION", "SANITY_FAIL", str(exc))
+            report["status"] = "BLOCK"
+    if run and report["status"] == "BLOCK":
+        df.vg._mark(run, "SANITY_FAIL.json", report["findings"], {})
+    if run and not (run/df.LOCK).exists():
+        df.receipt(run, report["findings"], attempts=0, fixture=args.fixture,
+                   raw=df.raw_hashes(run), **df.provenance())
     content = json.dumps(report, indent=2, allow_nan=False)
     args.out.mkdir(parents=True, exist_ok=False)
+    if not run or (run/df.LOCK).exists():
+        df.receipt(args.out, report["findings"], attempts=0, fixture=args.fixture)
     (args.out / "report.json").write_text(content+"\n")
     (args.out / "report.md").write_text(markdown(report))
     print(f"{args.command} {report['status']} / {len(report['findings'])} findings / {args.out}")
@@ -776,7 +811,7 @@ def self_test():
             obs = meta.loc[meta.index.repeat(n), ["condition", "donor", "batch"]].copy()
             obs.index = [f"c{i}" for i in range(len(obs))]
             obs["cell_type"] = "T"
-            a = ad.AnnData(sparse.csr_matrix(np.tile(np.arange(1, 21), (len(obs), 1))), obs=obs)
+            a = ad.AnnData(sparse.csr_matrix(np.arange(1, 21) * rng.integers(80, 120, (len(obs), 20))), obs=obs)
             a.write_h5ad(root / "cells.h5ad")
             check("cells"+str(stress), ["raw-qc", "--matrix", root / "cells.h5ad"],
                   ["DONOR_IMBALANCE"] if stress else [])

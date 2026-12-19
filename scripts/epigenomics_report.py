@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 import visual_gate
+import numeric_report
 
 INK, TEAL, ALERT, BLUE = "#132E46", "#007D79", "#B74429", "#406AB3"
 Q, OUT = "02_qc_and_prep", "04_results"
@@ -298,6 +299,7 @@ def report(run, folder, cfg, record):
     line("Numerical results only. Region coordinates alone do not assign target genes.", 9)
     doc = SimpleDocTemplate(str(folder / "QC_Report.pdf"), pagesize=A4, topMargin=60, bottomMargin=45,
                             leftMargin=35, rightMargin=35)
+    story.extend(numeric_report.flowables(run))
     doc.build(story, onFirstPage=footer, onLaterPages=footer)
 
 

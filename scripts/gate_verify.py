@@ -174,6 +174,11 @@ def verify_gate(run_dir: Path, stage: str, *, fixture=False, project_root=None,
         raise ValueError("Required reviewers did not pass")
     manifest = json.loads((review_dir / f"evidence_manifest_{stage}_r{round_num}.json").read_text())
     files = manifest["files"]
+    import data_forensics
+    try:
+        data_forensics.review(run_dir, fixture, gate, files)
+    except data_forensics.ERRORS as exc:
+        raise ValueError(f"Numeric gate blocked (SANITY_FAIL) {exc}") from exc
     canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
     if hashlib.sha256(canonical).hexdigest() != gate["bundle_sha256"]:
         raise ValueError("Approved evidence manifest changed")

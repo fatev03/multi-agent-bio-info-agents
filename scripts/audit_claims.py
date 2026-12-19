@@ -649,8 +649,230 @@ def check_stage4(run, ctx, A, de, idmap, bib, raw):
     return rows
 
 
+# The release path uses typed values, never a pool of interchangeable numbers.
+_METRICS = {
+    "p": "p", "pvalue": "p", "pval": "p", "padj": "fdr", "fdr": "fdr", "qvalue": "fdr",
+    "adjustedpvalue": "fdr", "log2fc": "effect", "log2foldchange": "effect", "logfc": "effect",
+    "effect": "effect", "effectsize": "effect", "beta": "effect", "estimate": "effect",
+}
+_TYPED = re.compile(r"\b(n|(?:donor|sample|feature)s?(?: count)?|p(?:[-_ ]?val(?:ue)?)?|adjusted p[- ]?value|"
+                    r"fdr|padj|q[- ]?value|log2\s*(?:fc|fold[- ]?change)|logfc|effect(?: size)?|beta|estimate)"
+                    r"\s*(?:was|is|of|were)?\s*(<=|>=|[=:<>≈≤≥])?\s*$", re.I)
+
+
+def rounded_number(token, actual, operator=None):
+    """Signed, half a unit in the last displayed place. Integers and zero are exact."""
+    from decimal import Decimal
+    if actual is None or not math.isfinite(actual):
+        return False
+    value = Decimal(str(token["value"])).scaleb(token["exp"] or 0)
+    actual = Decimal(str(actual))
+    if operator in ("<", ">", "≤", "≥", "<=", ">="):
+        return {"<": actual < value, ">": actual > value, "≤": actual <= value,
+                "≥": actual >= value, "<=": actual <= value, ">=": actual >= value}[operator]
+    if not value or (not token["dec"] and token["exp"] is None and not token["pct"]):
+        return actual == value
+    return abs(actual-value) <= Decimal(".5").scaleb((token["exp"] or 0)-token["dec"])
+
+
+def numeric_errors(run):
+    """Check proposals and subsequent interpretation against frozen artifacts only."""
+    import data_forensics as df
+    from collections import defaultdict
+    result = df.read(run, df.RECEIPT)
+    if result.pop("sha256") != df.vg.canonical_sha256(result):
+        return ["invalid data forensics hash"]
+    if result["status"] == "BLOCK" or any(f["severity"] == "SANITY_FAIL" for f in result["findings"]):
+        return ["SANITY_FAIL cannot be waived or omitted"]
+    for key, digest in result["artifacts"].items():
+        if df.digest(run, key) != digest:
+            return [f"stale numeric artifact {key}"]
+    ledger = df.read(run, df.LEDGER)
+    axes = ledger["axes"]
+    counts = {k: v["N_retained"] for k, v in axes.items()}
+    counts["n"] = counts["donors"]
+    summary = df.read(run, df.SUMMARY)
+    per_group = list(summary.get("biological_units_per_condition", {}).values())
+    passing_pct = [100 * result["passing"]/result["features_tested"]] if result["features_tested"] else []
+    percentages = list(passing_pct)
+    def rates(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if isinstance(value, (float, int)) and not isinstance(value, bool):
+                    if key in ("direction_concordance", "sign_agreement") or "fraction" in key:
+                        yield 100*value
+                    elif key == "median_I2" or "percent" in key or "pct" in key:
+                        yield value
+                else:
+                    yield from rates(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                yield from rates(value)
+    percentages.extend(rates(summary))
+    for key, axis in axes.items():
+        if axis["N_input"]:
+            percentages.extend(100*n/axis["N_input"] for n in (axis["N_retained"], len(axis["excluded"])))
+    index = defaultdict(list)
+    by_feature = defaultdict(list)
+    for path in result["artifacts"]:
+        if path == "04_results/claims_table.csv":
+            continue  # selection verified against primary rows at fit, never independent evidence
+        if not path.startswith("04_results/") or Path(path).suffix not in (".csv", ".tsv"):
+            continue
+        for row in df.rows(run/path):
+            record = {}
+            for key, value in row.items():
+                metric = _METRICS.get(re.sub("[ _-]", "", key.lower()))
+                if metric and fnum(value) is not None:
+                    record[metric] = float(value)
+            if record:
+                for key in ("feature_id", "symbol", "gene_id"):
+                    if row.get(key):
+                        by_feature[row[key]].append((path, record))
+                index[path].append(record)
+    errors = []
+    summary_record = {_METRICS[k.lower()]: fnum(v) for k, v in summary.items() if k.lower() in _METRICS}
+    if summary_record:
+        index[df.SUMMARY].append(summary_record)
+
+    def inspect(text, label, fid="", source="", strict=False, extra=()):
+        if re.search(r"\b(?:p|padj|fdr|log2fc|effect size|n)\s*[=:]\s*[+-]?(?:inf(?:inity)?|nan)\b", text, re.I):
+            errors.append(f"{label} nonfinite assertion")
+        text = text.replace("**", "").replace("`", "").replace("−", "-")
+        text = re.sub(r"(?<![\w.])\.(?=\d)", "0.", text)
+        text = re.sub(r"(\d)\s+%", r"\1%", text)
+        text = _POW.sub(lambda m: m["m"]+"e"+str(_ival(m["e"])), text)
+        text = _POW10.sub(lambda m: "1e"+str(_ival(m["e"])), text)
+        for sentence in re.split(r"(?<=[.!?])\s+|\n|;", text):
+            features = set(re.findall(r"[\w.-]+", sentence)) & by_feature.keys()
+            if fid:
+                features = {fid}
+            matches = []
+            for match in _NUM.finditer(sentence):
+                prefix, suffix = sentence[:match.start()], sentence[match.end():]
+                tag = _TYPED.search(prefix.rstrip("+"))
+                unit = re.match(r"\s+(?:(input|ingested|retained|analyzed|tested|excluded)\s+)?(donors?|samples?|features?)\b", suffix, re.I)
+                token = extract_numbers(match.group())[0]
+                op = tag[2] if tag else None
+                if token["pct"]:
+                    pool = percentages
+                    if re.search(r"pass|significant|fdr", sentence, re.I):
+                        pool = passing_pct
+                    elif re.search("retained|excluded", sentence, re.I):
+                        for axis_name, axis in axes.items():
+                            if axis["N_input"] and axis_name in sentence.lower():
+                                count = len(axis["excluded"]) if "excluded" in sentence.lower() else axis["N_retained"]
+                                pool = [100*count/axis["N_input"]]
+                                break
+                elif unit or tag:
+                    key = (unit[2] if unit else tag[1]).lower()
+                    key = re.sub("[ _-]", "", key.replace(" count", ""))
+                    key = _METRICS.get(key, key)
+                    if key in ("p", "fdr", "effect"):
+                        matches.append((key, token, op))
+                        continue
+                    if key != "n":
+                        key = key.rstrip("s")+"s"
+                    pool = [counts.get(key)]
+                    if re.match(r"\s+(?:(?:donors?|samples?) )?per (group|condition|arm)", suffix):
+                        pool = per_group
+                    elif key in axes:
+                        context = (prefix[-18:]+" "+(unit[1] or "" if unit else "")).lower()
+                        if re.search(r"input|ingested|original|initial", context):
+                            pool = [axes[key]["N_input"]]
+                        elif "excluded" in context:
+                            pool = [len(axes[key]["excluded"])]
+                        elif key == "features" and re.match(r"\s+features? (?:pass|significant)", suffix, re.I):
+                            pool = [result["passing"]]
+                        elif key == "features" and "discordant" in suffix.lower():
+                            pool = [len(result["discordant"])]
+                elif strict:
+                    pool = [*extra, *[fnum(v) for v in summary.values() if not isinstance(v, (list, dict))]]
+                else:
+                    continue
+                if not any(rounded_number(token, v, op) for v in pool):
+                    errors.append(f"{label} unsupported {match.group()}")
+            if matches:
+                candidates = ((path, r) for path, records in index.items() for r in records)
+                if features:
+                    candidates = (item for feature in features for item in by_feature[feature])
+                if not any((not source or path == source) and all(rounded_number(tok, row.get(k), op)
+                           for k, tok, op in matches) for path, row in candidates):
+                    errors.append(f"{label} unsupported {[(k, tok['text']) for k,tok,_ in matches]}")
+
+    out, review = run/"04_results", run/"05_review"
+    narratives = [*review.glob("stage*_proposal.md"), *review.glob("stage*_rebuttal*.md"),
+                  *review.glob("*summary*.md"), *out.glob("*.md"), *out.glob("*summary*.txt"),
+                  *run.glob("*summary*.md"), *run.glob("*summary*.txt")]
+    excluded = [*axes["samples"]["excluded"], *axes["donors"]["excluded"]]
+    disclosure = "## "+df.report(run)
+
+    def narrative(text, name, required=True, strict=True):
+        if not isinstance(text, str):
+            errors.append(f"{name} malformed narrative")
+            return
+        if excluded and required:
+            for key in excluded:
+                if not re.search(rf"\bexcluded\b[^.\n]*?(?<!\w){re.escape(key)}(?!\w)|(?<!\w){re.escape(key)}(?!\w)[^.\n]*?\bexcluded\b", text, re.I):
+                    errors.append(f"{name} omitted exclusion {key}")
+        text = text.replace(disclosure, "")
+        if excluded and (re.search(r"\b(no|zero|0)\b[^.\n]{0,20}\bexclu|\ball (samples|donors) (were )?retained", text, re.I)
+                         or any(re.search(rf"(?<!\w){re.escape(key)}(?!\w)[^.\n]{{0,20}}\b(retained|included|not excluded)\b", text, re.I)
+                                for key in excluded)):
+            errors.append(f"{name} contradicts exclusions")
+        inspect(text, name, strict=strict)
+
+    for path in sorted(narratives):
+        text = df.vg.safe_path(run, path.relative_to(run).as_posix()).read_text()
+        required = path.name.endswith(("_proposal.md", "interpretation.md", "summary.md", "summary.txt"))
+        narrative(text, path.name, required, strict=required and not path.name.endswith("_proposal.md"))
+    for key, value in summary.items():
+        if isinstance(value, str) and key in ("summary", "narrative", "interpretation", "conclusion", "claims"):
+            narrative(value, key)
+    for name in ("scientific_claims.csv", "claims_table.csv"):
+        if (out/name).is_file():
+            for row in df.rows(df.vg.safe_path(run, "04_results/"+name)):
+                source = row.get("source_table", "")
+                fid = row.get("feature_id", "")
+                if source and source not in result["artifacts"] and source != df.RECEIPT:
+                    errors.append(f"unhashed claim source {source}")
+                    continue
+                extra = []
+                if name == "scientific_claims.csv":
+                    if row.get("metric_key"):
+                        key, metric = row["metric_key"], row.get("metric_value", "")
+                        if source.endswith(".json"):
+                            actual, _ = json_path(df.read(run, source), key)
+                        elif source.endswith(".csv"):
+                            actual, _, error = resolve_csv_metric(Table(run/source), key, fid)
+                            if error:
+                                errors.append(error)
+                        else:
+                            errors.append(f"unsupported metric source {source}")
+                            continue
+                        if not eq(fnum(actual), fnum(metric)) and str(actual) != str(metric):
+                            errors.append(f"unsupported metric {key}")
+                        extra.append(fnum(actual))
+                    for field in ("effect_size", "fdr"):
+                        if row.get(field):
+                            if fnum(row[field]) is None or not math.isfinite(float(row[field])):
+                                errors.append(f"{name} invalid {field}")
+                            inspect(f"{field.replace('_', ' ')}={row[field]}", name, fid, source)
+                for field in ("statement", "summary", "claim", "narrative", "caveats"):
+                    if row.get(field):
+                        inspect(row[field], name, fid, source, strict=True, extra=extra)
+    return errors
+
+
 def run_audit(run: Path, out_dir: Path):
+    _TABLES.clear()
     A = Audit()
+    import data_forensics as df
+    if any((run/k).exists() for k in (df.RECEIPT, df.LOCK, df.LEDGER)):
+        try:
+            df.check(run, fixture=df.read(run, df.PLAN).get("fixture", False))
+        except df.ERRORS as exc:
+            A.add(df.RECEIPT, "", "", "", "numeric_integrity", "grounded", str(exc), "FAIL")
     ctx = load_context(run)
     for lab, k in (("design_gate", "design"), ("samples", "samples"), ("analysis_summary", "summary")):
         ok = (run / REL[k]).is_file()

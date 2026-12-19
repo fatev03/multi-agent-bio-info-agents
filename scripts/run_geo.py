@@ -28,6 +28,8 @@ from run_critic import verify_gate
 from stage_preflight import run_preflight, small_sample_reasons
 from validate_design import contrast_filter_mask, validate
 
+import data_forensics as integrity
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -490,6 +492,9 @@ def approve_qc(run, reason, inspected=None):
     if len(fitted) < 2 or fitted.sum().le(0).any():
         raise ValueError("The specified filter left insufficient counts for modeling or two-component PCA")
     fitted.to_csv(qc / "counts_qced.csv")
+    excluded = [r for r in cfg["samples"] if not r["include"]]
+    integrity.declare_bulk(run, intake / "raw_selected_counts.csv", qc / "counts_qced.csv",
+                           {r["sample_id"]: r["reason"] for r in excluded}, excluded)
     # Re-bind the Stage 0 design gate to the filtered model matrix (gatekeeper-scout contract).
     run_check("design", cfg, qc / "counts_qced.csv", intake / "samples.csv", None, intake / "design_gate.json")
     registry(run, load(intake / "manifest.json")["archived_path"], cfg, filtered=True)
@@ -499,6 +504,12 @@ def approve_qc(run, reason, inspected=None):
 
 
 def fit_model(run):
+    with integrity.attempt(run):
+        _fit_model(run)
+    integrity.disclose(run, run / "05_review/stage2_proposal.md")
+
+
+def _fit_model(run):
     from pydeseq2.dds import DeseqDataSet
     from pydeseq2.ds import DeseqStats
 

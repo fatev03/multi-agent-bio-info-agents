@@ -25,6 +25,8 @@ from validate_design import check_thresholds, fit_design, sha256
 from validate_integration import (NORMALIZATION, VIEW_ROOT, axis_sha256, check_donor_view, check_ids,
                                   membership_sha256)
 
+import data_forensics as integrity
+
 ROOT = Path(__file__).resolve().parents[1]
 STUDY = ROOT / "studies/single_cell"
 sys.path.insert(0, str(STUDY))
@@ -171,7 +173,8 @@ def approve(run):
     intake = load(d / "design_gate.json")["inputs"]
     require(intake["counts"]["sha256"] == sha256(raw) and intake["metadata"]["sha256"] == sha256(d / "obs.csv"),
             "Stale intake design")
-    rna, prot = filter_pair(q, *read_pair(raw), dec, cfg["isotypes"])
+    original = read_pair(raw)
+    rna, prot = filter_pair(q, *original, dec, cfg["isotypes"])
     rna.obs.to_csv(q / "obs.csv", index=False)
     write_pair(canon, rna, prot)
     gate = d / "filtered_design.json"
@@ -187,6 +190,10 @@ def approve(run):
                                       "matrices": matrices})
     save(q / "qc_thresholds.json", dec["filter"])
     threshold = q / "threshold_gate.json"
+    inputs = q / "model_inputs"
+    inputs.mkdir()
+    groups, skipped = pseudobulk(rna, cfg, inputs)
+    integrity.declare_cell(run, raw, canon, original, rna, groups, skipped, multi=False)
     validate(threshold, "--thresholds-json", q / "qc_thresholds.json")
     paths = [q / name for name in ("matrix_registry.json", "qc_decision.json", "qc_empirical.json",
                                     "filter_audit.csv", "obs.csv")]
@@ -325,6 +332,17 @@ def claims(de):
 
 
 def model(run):
+    with integrity.attempt(run):
+        _model(run)
+    d, out = run / D, run / OUT
+    proposal = run / REV / "stage2_proposal.md"
+    integrity.disclose(run, proposal)
+    refs = {f"model/{p.relative_to(out)}": p for p in sorted(out.rglob("*")) if p.is_file()}
+    bind(d / "design_gate.json", {**refs, "proposal": proposal})
+    preflight(run, "gate_a")
+
+
+def _model(run):
     q, d, out = run / Q, run / D, run / OUT
     preflight(run, "stage2")
     blockers = load_tier_a_blockers(run, "stage2", [])
@@ -354,6 +372,7 @@ def model(run):
     for name in ("sc_qc.py", "model.R"):
         shutil.copy2(STUDY / name, scripts)
     groups, skipped = pseudobulk(rna, cfg, out)
+    integrity.verify_pseudobulk(run)
     notes = run_r(run, cfg, groups, rna, prot)
     frames, fits = [], {}
     for group in groups:
@@ -404,9 +423,6 @@ def model(run):
         "fitted cell type. RNA is log2(1 + CPM) of the pseudobulk sums. ADT, when measured, is the mean normalized "
         "non-control signal per donor. Donors without cells of a type have no profile there.\n\n"
         f"Fitted donor designs {fits}\n\nSkipped {skipped}\n\n{caveat}\n")
-    refs = {f"model/{p.relative_to(out)}": p for p in sorted(out.rglob("*")) if p.is_file()}
-    bind(d / "design_gate.json", {**refs, "proposal": proposal})
-    preflight(run, "gate_a")
 
 
 def critic(run, *args):

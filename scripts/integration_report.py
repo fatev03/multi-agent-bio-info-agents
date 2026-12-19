@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 import visual_gate
+import numeric_report
 
 INK, TEAL, ACCENT, SKY = "#122F46", "#006E67", "#A63D25", "#E6F3F4"
 PLOT_SCRIPT = "04_results/scripts/integration_report.py"
@@ -279,7 +280,7 @@ def report(run, dest, lock, record):
     audit = json.loads((out/"integration_audit.json").read_text())
     counts = json.loads((out/"model_attrition.json").read_text())
     metrics = json.loads((out/"analysis_summary.json").read_text())
-    (dest/"integration_schematic.html").write_text(schematic(lock,counts))
+    (dest/"integration_schematic.html").write_text(numeric_report.schematic(run, schematic(lock,counts)))
     story = []
 
     def line(text, size=11, color=INK, bold=False, before=0):
@@ -339,6 +340,7 @@ def report(run, dest, lock, record):
         line("Simulated measurements and mock review. No scientific claims are authorized.",10,bold=True)
     pdf = SimpleDocTemplate(str(dest/"Integration_Report.pdf"),pagesize=A4,leftMargin=36,rightMargin=36,
                             topMargin=62,bottomMargin=48)
+    story.extend(numeric_report.flowables(run))
     pdf.build(story,onFirstPage=frame,onLaterPages=frame)
 
 

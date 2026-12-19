@@ -10,6 +10,8 @@ import shutil
 import sys
 import tempfile
 
+import data_forensics as integrity
+
 from agent_events import append as event
 from run_critic import load_tier_a_blockers, verify_gate
 # Reuse Wave 2A's read-only Wave 0 adapters, including MuData user-block intake.
@@ -96,7 +98,8 @@ def approve(run):
     intake = load(d / DESIGN)["inputs"]
     require(intake["counts"]["sha256"] == sha256(raw) and intake["metadata"]["sha256"] == sha256(d / "obs.csv"),
             "Stale intake design")
-    a, rna = filter_pair(q, *read_pair(raw), f)
+    original = read_pair(raw)
+    a, rna = filter_pair(q, *original, f)
     a.obs.to_csv(q / "obs.csv", index=False)
     write_pair(canon, a, rna)
     gate = d / "filtered_design.json"
@@ -112,6 +115,10 @@ def approve(run):
             mats[-1]["container_keys"] = ["rna", "atac"]
     save(q / REG, {"modality": mod, "unit_level": "cell", "unit_col": "donor", "matrices": mats})
     save(q / "qc_thresholds.json", f)
+    inputs = q / "model_inputs"
+    inputs.mkdir()
+    groups, skipped = pseudobulk(a, rna, cfg["contrast"]["numerator"], inputs)
+    integrity.declare_cell(run, raw, canon, original, a, groups, skipped, multi=True)
     validate(threshold, "--thresholds-json", q / "qc_thresholds.json")
     paths = [q / name for name in (REG, DEC, EMP, "filter_audit.csv", "obs.csv")]
     paths += [d / "manifest.json", run / "execution_plan.json", canon, d / CONFIG]
@@ -130,6 +137,17 @@ def sources():
 
 
 def model(run):
+    with integrity.attempt(run):
+        _model(run)
+    d, out = run / D, run / OUT
+    proposal = run / REV / "stage2_proposal.md"
+    integrity.disclose(run, proposal)
+    refs = {f"model/{p.relative_to(out)}": p for p in sorted(out.rglob("*")) if p.is_file()}
+    bind(d / DESIGN, {**refs, "proposal": proposal})
+    preflight(run, "gate_a")
+
+
+def _model(run):
     q, d, out = run / Q, run / D, run / OUT
     preflight(run, "stage2")
     blockers = load_tier_a_blockers(run, "stage2", [])
@@ -153,6 +171,7 @@ def model(run):
         shutil.copy2(src, out / "scripts" / src.name)
     excluded = lsi(a, out)
     groups, skipped = pseudobulk(a, rna, design["numerator"], out)
+    integrity.verify_pseudobulk(run)
     wnn = run_r(ROOT, out, groups, a, rna)
     fits = results(out, groups, a, rna)
     if rna is None:
@@ -182,6 +201,7 @@ def model(run):
               f"Weight collapse above 0.95 and mean weights {wnn}. "
               "Within 100 kb of each TSS, donor Spearman correlations are descriptive. Shared condition "
               "or batch effects can drive concordance. No regulatory direction is established.")
+    save(out / "analysis_summary.json", dict(kept, fits=fits, skipped=skipped))
     proposal.write_text(
         f"# {cfg['accession']} | {cfg['modality']}\n\n{cfg['question']}\n\n"
         f"{contrast[0]} versus {contrast[1]}. Filtered donor residual df {design['residual_df']}. {caveat}\n\n"
@@ -192,9 +212,6 @@ def model(run):
         f"{norm} {paired}\n\nBH within assay, cell type and method over available p-values. "
         "The six lowest primary adjusted p-values per assay are numerical examples only. "
         f"See 04_results/runtime.json for warnings.\n\nFits {fits}\n\nSkipped {skipped}\n")
-    refs = {f"model/{p.relative_to(out)}": p for p in sorted(out.rglob("*")) if p.is_file()}
-    bind(d / DESIGN, {**refs, "proposal": proposal})
-    preflight(run, "gate_a")
 
 
 def handoff(run, fixture=False):

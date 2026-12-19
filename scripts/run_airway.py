@@ -18,6 +18,8 @@ import warnings
 from run_critic import verify_gate
 from stage_preflight import small_sample_reasons
 
+import data_forensics as integrity
+
 ROOT = Path(__file__).resolve().parents[1]
 ACCESSION = "GSE52778"
 SOURCE = "https://bioconductor.org/packages/3.18/data/experiment/src/contrib/airway_1.22.0.tar.gz"
@@ -94,7 +96,7 @@ def export_plot(fig, where, name):
     fig.savefig(where / f"{name}.png", dpi=300, bbox_inches="tight")
 
 
-def analyze(run):
+def analyze(run, caught=()):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -148,100 +150,109 @@ def analyze(run):
          "permitted_use": ["exploratory PCA", "exploratory variance partition"]},
     ]})
 
-    dds = DeseqDataSet(counts=filtered.T, metadata=meta, design="~ donor + condition",
-                       n_cpus=1, refit_cooks=False, quiet=True)
-    dds.deseq2()
-    stats = DeseqStats(dds, contrast=["condition", NUMERATOR, DENOMINATOR], n_cpus=1, quiet=True)
-    stats.run_wald_test()
-    raw_wald = stats.p_values.copy()
-    cooks_outliers = pd.Series(dds.cooks_outlier(), index=dds.var_names)
-    stats.summary()
-    de = stats.results_df.rename_axis("feature_id").sort_index()
-    de.to_csv(results / "differential_expression.csv")
-    dds.vst(use_design=False)
-    vst = pd.DataFrame(dds.layers["vst_counts"].T, index=filtered.index, columns=filtered.columns)
-    vst.rename_axis("feature_id").to_csv(qc / "exploratory_vst.csv")
+    integrity.declare_bulk(run, intake_dir / "length_scaled_counts.csv", qc / "counts_qced.csv")
+    with integrity.attempt(run):
+        dds = DeseqDataSet(counts=filtered.T, metadata=meta, design="~ donor + condition",
+                           n_cpus=1, refit_cooks=False, quiet=True)
+        dds.deseq2()
+        stats = DeseqStats(dds, contrast=["condition", NUMERATOR, DENOMINATOR], n_cpus=1, quiet=True)
+        stats.run_wald_test()
+        raw_wald = stats.p_values.copy()
+        cooks_outliers = pd.Series(dds.cooks_outlier(), index=dds.var_names)
+        stats.summary()
+        de = stats.results_df.rename_axis("feature_id").sort_index()
+        de.to_csv(results / "differential_expression.csv")
+        dds.vst(use_design=False)
+        vst = pd.DataFrame(dds.layers["vst_counts"].T, index=filtered.index, columns=filtered.columns)
+        vst.rename_axis("feature_id").to_csv(qc / "exploratory_vst.csv")
 
-    colors = {DENOMINATOR: "#17657b", NUMERATOR: "#bf5a38"}
-    palette = [colors[str(value)] for value in meta["condition"]]
-    donor_dummies = pd.get_dummies(meta["donor"], drop_first=True, dtype=float).to_numpy()
-    condition = meta["condition"].eq(NUMERATOR).to_numpy(dtype=float)
-    intercept = np.ones(len(meta))
-    design = np.column_stack((intercept, condition, donor_dummies))
-    values = vst.T.to_numpy()
-    coeffs = np.linalg.lstsq(design, values, rcond=None)[0]
-    adjusted = values - donor_dummies @ coeffs[2:]
+        colors = {DENOMINATOR: "#17657b", NUMERATOR: "#bf5a38"}
+        palette = [colors[str(value)] for value in meta["condition"]]
+        donor_dummies = pd.get_dummies(meta["donor"], drop_first=True, dtype=float).to_numpy()
+        condition = meta["condition"].eq(NUMERATOR).to_numpy(dtype=float)
+        intercept = np.ones(len(meta))
+        design = np.column_stack((intercept, condition, donor_dummies))
+        values = vst.T.to_numpy()
+        coeffs = np.linalg.lstsq(design, values, rcond=None)[0]
+        adjusted = values - donor_dummies @ coeffs[2:]
 
-    def residual_ss(matrix):
-        fit = matrix @ np.linalg.lstsq(matrix, values, rcond=None)[0]
-        return np.square(values - fit).sum(axis=0)
+        def residual_ss(matrix):
+            fit = matrix @ np.linalg.lstsq(matrix, values, rcond=None)[0]
+            return np.square(values - fit).sum(axis=0)
 
-    full_ss = residual_ss(design)
-    total_ss = residual_ss(intercept[:, None])
-    safe_ss = np.where(total_ss > 0, total_ss, np.nan)
-    fractions = pd.DataFrame({
-        "donor_unique_fraction": (residual_ss(design[:, :2]) - full_ss) / safe_ss,
-        "condition_unique_fraction": (residual_ss(design[:, [0, 2, 3, 4]]) - full_ss) / safe_ss,
-        "residual_fraction": full_ss / safe_ss,
-    }, index=vst.index)
-    fractions.rename_axis("feature_id").to_csv(run / "03_confounders/variance_partition.csv")
+        full_ss = residual_ss(design)
+        total_ss = residual_ss(intercept[:, None])
+        safe_ss = np.where(total_ss > 0, total_ss, np.nan)
+        fractions = pd.DataFrame({
+            "donor_unique_fraction": (residual_ss(design[:, :2]) - full_ss) / safe_ss,
+            "condition_unique_fraction": (residual_ss(design[:, [0, 2, 3, 4]]) - full_ss) / safe_ss,
+            "residual_fraction": full_ss / safe_ss,
+        }, index=vst.index)
+        fractions.rename_axis("feature_id").to_csv(run / "03_confounders/variance_partition.csv")
 
-    fig, axes = plt.subplots(1, 2, figsize=(9.0, 3.35), layout="constrained")
-    axes[0].bar(range(8), sample_qc["sum_estimated_counts"] / 1e6, color=palette)
-    axes[0].set(xticks=range(8), xticklabels=[s[-4:] for s in meta.index],
-                xlabel="Run accession suffix", ylabel="Estimated counts (millions)", title="Library totals")
-    mean = original.mean(axis=1).to_numpy()
-    zeros = original.eq(0).mean(axis=1).to_numpy()
-    axes[1].hexbin(np.log10(1 + mean), zeros, gridsize=42, bins="log", cmap="Blues", mincnt=1)
-    axes[1].set(xlabel="log10(1 + mean estimate)", ylabel="Zero fraction across samples", title="Abundance and zeros")
-    export_plot(fig, figures, "qc_overview")
-    plt.close(fig)
+        fig, axes = plt.subplots(1, 2, figsize=(9.0, 3.35), layout="constrained")
+        axes[0].bar(range(8), sample_qc["sum_estimated_counts"] / 1e6, color=palette)
+        axes[0].set(xticks=range(8), xticklabels=[s[-4:] for s in meta.index],
+                    xlabel="Run accession suffix", ylabel="Estimated counts (millions)", title="Library totals")
+        mean = original.mean(axis=1).to_numpy()
+        zeros = original.eq(0).mean(axis=1).to_numpy()
+        axes[1].hexbin(np.log10(1 + mean), zeros, gridsize=42, bins="log", cmap="Blues", mincnt=1)
+        axes[1].set(xlabel="log10(1 + mean estimate)", ylabel="Zero fraction across samples", title="Abundance and zeros")
+        export_plot(fig, figures, "qc_overview")
+        plt.close(fig)
 
-    fig, axes = plt.subplots(1, 2, figsize=(9.0, 3.5), layout="constrained")
-    pc_tables = []
-    high_var = np.argsort(values.var(axis=0), kind="stable")[-500:]
-    for ax, label, matrix in zip(axes, ("Before donor adjustment", "After donor adjustment"), (values, adjusted)):
-        projection = PCA(n_components=2, svd_solver="full")
-        scores = projection.fit_transform(matrix[:, high_var])
-        for donor in meta["donor"].cat.categories:
-            indices = np.flatnonzero(meta["donor"].eq(donor).to_numpy())
-            ax.plot(*scores[indices].T, color="#a9b5b8", zorder=1, linewidth=1)
-        for group, color in colors.items():
-            selected = meta["condition"].eq(group)
-            ax.scatter(*scores[selected].T, color=color, label=group, s=36, zorder=2)
-        share = projection.explained_variance_ratio_ * 100
-        ax.set(title=label, xlabel=f"PC1 ({share[0]:.1f}%)", ylabel=f"PC2 ({share[1]:.1f}%)")
-        pc_tables.append(pd.DataFrame(scores, columns=["PC1", "PC2"], index=meta.index).assign(view=label))
-    axes[0].legend(frameon=False, loc="best", fontsize=8)
-    export_plot(fig, figures, "donor_pca")
-    plt.close(fig)
-    pd.concat(pc_tables).rename_axis("sample_id").to_csv(run / "03_confounders/pca_scores.csv")
+        fig, axes = plt.subplots(1, 2, figsize=(9.0, 3.5), layout="constrained")
+        pc_tables = []
+        high_var = np.argsort(values.var(axis=0), kind="stable")[-500:]
+        for ax, label, matrix in zip(axes, ("Before donor adjustment", "After donor adjustment"), (values, adjusted)):
+            projection = PCA(n_components=2, svd_solver="full")
+            scores = projection.fit_transform(matrix[:, high_var])
+            for donor in meta["donor"].cat.categories:
+                indices = np.flatnonzero(meta["donor"].eq(donor).to_numpy())
+                ax.plot(*scores[indices].T, color="#a9b5b8", zorder=1, linewidth=1)
+            for group, color in colors.items():
+                selected = meta["condition"].eq(group)
+                ax.scatter(*scores[selected].T, color=color, label=group, s=36, zorder=2)
+            share = projection.explained_variance_ratio_ * 100
+            ax.set(title=label, xlabel=f"PC1 ({share[0]:.1f}%)", ylabel=f"PC2 ({share[1]:.1f}%)")
+            pc_tables.append(pd.DataFrame(scores, columns=["PC1", "PC2"], index=meta.index).assign(view=label))
+        axes[0].legend(frameon=False, loc="best", fontsize=8)
+        export_plot(fig, figures, "donor_pca")
+        plt.close(fig)
+        pd.concat(pc_tables).rename_axis("sample_id").to_csv(run / "03_confounders/pca_scores.csv")
 
-    fig, ax = plt.subplots(figsize=(7.1, 3.25), layout="constrained")
-    hit = de["padj"].lt(.05)
-    ax.scatter(de.loc[~hit, "baseMean"], de.loc[~hit, "log2FoldChange"], color="#849a9b", s=3, alpha=.26)
-    ax.scatter(de.loc[hit, "baseMean"], de.loc[hit, "log2FoldChange"], color="#17657b", s=6, alpha=.7)
-    ax.axhline(0, color="#607176", linewidth=.8)
-    ax.set(xscale="log", xlabel="Mean normalized count", ylabel="log2 fold change", title="Dexamethasone versus untreated")
-    export_plot(fig, figures, "differential_expression")
-    plt.close(fig)
+        fig, ax = plt.subplots(figsize=(7.1, 3.25), layout="constrained")
+        hit = de["padj"].lt(.05)
+        ax.scatter(de.loc[~hit, "baseMean"], de.loc[~hit, "log2FoldChange"], color="#849a9b", s=3, alpha=.26)
+        ax.scatter(de.loc[hit, "baseMean"], de.loc[hit, "log2FoldChange"], color="#17657b", s=6, alpha=.7)
+        ax.axhline(0, color="#607176", linewidth=.8)
+        ax.set(xscale="log", xlabel="Mean normalized count", ylabel="log2 fold change", title="Dexamethasone versus untreated")
+        export_plot(fig, figures, "differential_expression")
+        plt.close(fig)
 
-    ready = de.dropna(subset=["padj", "lfcSE"]).copy()
-    top = ready.assign(abs_effect=ready["log2FoldChange"].abs()).sort_values(
-        ["padj", "abs_effect"], ascending=[True, False], kind="stable").head(6).drop(columns="abs_effect")
-    cols = ["log2FoldChange", "lfcSE", "padj"]
-    top.loc[:, cols].to_csv(results / "claims_table.csv")
-    write_json(results / "analysis_summary.json", {
-        "features_source": len(original), "features_tested": len(filtered), "features_fdr_available": int(de["padj"].notna().sum()),
-        "features_fdr_lt_0_05": int(hit.sum()), "all_zero_source": int(original.eq(0).all(axis=1).sum()),
-        "sample_ids": meta.index.tolist(), "samples": len(meta), "donors": 4,
-        "library_min_millions": float(sample_qc["sum_estimated_counts"].min()/1e6),
-        "library_max_millions": float(sample_qc["sum_estimated_counts"].max()/1e6),
-        "median_donor_unique_fraction": float(fractions["donor_unique_fraction"].median()),
-        "median_condition_unique_fraction": float(fractions["condition_unique_fraction"].median()),
-    })
-    from airway_audit import write_audit
-    write_audit(run, ROOT / "scripts/extract_airway.R", raw_wald, cooks_outliers)
+        ready = de.dropna(subset=["padj", "lfcSE"]).copy()
+        top = ready.assign(abs_effect=ready["log2FoldChange"].abs()).sort_values(
+            ["padj", "abs_effect"], ascending=[True, False], kind="stable").head(6).drop(columns="abs_effect")
+        cols = ["log2FoldChange", "lfcSE", "padj"]
+        top.loc[:, cols].to_csv(results / "claims_table.csv")
+        write_json(results / "analysis_summary.json", {
+            "features_source": len(original), "features_tested": len(filtered), "features_fdr_available": int(de["padj"].notna().sum()),
+            "features_fdr_lt_0_05": int(hit.sum()), "all_zero_source": int(original.eq(0).all(axis=1).sum()),
+            "sample_ids": meta.index.tolist(), "samples": len(meta), "donors": 4,
+            "library_min_millions": float(sample_qc["sum_estimated_counts"].min()/1e6),
+            "library_max_millions": float(sample_qc["sum_estimated_counts"].max()/1e6),
+            "median_donor_unique_fraction": float(fractions["donor_unique_fraction"].median()),
+            "median_condition_unique_fraction": float(fractions["condition_unique_fraction"].median()),
+        })
+        from airway_audit import write_audit
+        write_audit(run, ROOT / "scripts/extract_airway.R", raw_wald, cooks_outliers)
+        version_record = {"python": platform.python_version(), "platform": platform.platform(),
+                          "model_warnings": list(dict.fromkeys(str(item.message) for item in caught
+                                                              if "pydeseq2" in item.filename)),
+                          "packages": {name: version(name) for name in
+                                       ("pydeseq2", "numpy", "pandas", "matplotlib", "reportlab", "jsonschema")}}
+        write_json(run / "04_results/runtime.json", version_record)
+    return version_record
 
 
 def write_proposal(run, model_warnings):
@@ -299,14 +310,9 @@ def main():
         intake(run, archive, args.geo_preflight, fixture=not args.prepare_only)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            analyze(run)
-    version_record = {"python": platform.python_version(), "platform": platform.platform(),
-                      "model_warnings": list(dict.fromkeys(str(item.message) for item in caught
-                                                          if "pydeseq2" in item.filename)),
-                      "packages": {name: version(name) for name in
-                                   ("pydeseq2", "numpy", "pandas", "matplotlib", "reportlab", "jsonschema")}}
-    write_json(run / "04_results/runtime.json", version_record)
+            version_record = analyze(run, caught)
     write_proposal(run, version_record["model_warnings"])
+    integrity.disclose(run, run / "05_review/stage2_proposal.md")
     for filename in ("run_airway.py", "extract_airway.R", "validate_design.py", "run_critic.py", "visual_gate.py",
                      "gate_verify.py", "airway_audit.py", "airway_report.py", "stage_preflight.py"):
         target = run / "04_results/scripts"

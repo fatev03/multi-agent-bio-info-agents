@@ -13,6 +13,7 @@ import tempfile
 import pandas as pd
 
 import visual_gate
+import numeric_report
 
 PALETTE = {"INK": "#15343d", "TEAL": "#156375", "MUTED": "#4a6369", "LIGHT": "#e5f0f0"}
 PLOT_SCRIPT = "04_results/scripts/run_airway.py"
@@ -178,6 +179,7 @@ def make_pdf(destination, figures, summary, claims, gate, geo_preflight):
         "tximport lengthScaledTPM documentation; PyDESeq2 0.5.2.",
     ])
     doc.showPage()
+    numeric_report.canvas_pages(doc, summary.get("disclosure"))
     doc.save()
 
 
@@ -238,6 +240,8 @@ def package(run, project, *, fixture=True):
                 shutil.copy2(path, evidence)
         for path in ("01_download/design_gate.json", "02_qc_and_prep/threshold_gate.json"):
             shutil.copy2(run / path, evidence)
+        if gate.get("numeric_integrity"):
+            analysis = dict(analysis, disclosure=numeric_report.report(run))
         make_pdf(output / "QC_Report.pdf", figures, analysis, claims, gate, bool(intake["geo_preflight"]))
         notes = [
             "# Airway review record", "",

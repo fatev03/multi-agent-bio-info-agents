@@ -24,6 +24,8 @@ from stage_preflight import mtime, run_preflight, small_sample_reasons
 from stats_diagnostics import acquisition_audit
 from validate_design import validate
 
+import data_forensics as integrity
+
 ROOT = Path(__file__).resolve().parents[1]
 D, Q, OUT, REV = "01_download", "02_qc_and_prep", "04_results", "05_review"
 MODEL, DE = "peaks_qced.csv", "differential_expression.csv"
@@ -467,6 +469,7 @@ def approve(run):
                        "permitted_use": "edgeR QL and limma-voom", "format": "csv", "n_obs": len(ids),
                        "n_vars": len(x), "sha256": digest(q / MODEL)}]})
     publish(run, cfg, meta, q / MODEL, gate, excluded)
+    integrity.declare_bulk(run, d / "counts.csv", q / MODEL, excluded)
     thresholds = q / "qc_thresholds.json"
     code, report = validate(None, None, "sample_id", "condition", None, thresholds)
     require(not code, str(report["errors"]))
@@ -487,6 +490,19 @@ def read_fit(path, coords):
 
 
 def model(run):
+    with integrity.attempt(run):
+        _model(run)
+    d, out = run / D, run / OUT
+    gate = load(d / "design_gate.json")
+    path = run / REV / "stage2_proposal.md"
+    integrity.disclose(run, path)
+    refs = {f"model/{p.relative_to(out)}": p for p in out.rglob("*") if p.is_file()}
+    gate["inputs"].update(bind(d / "design_gate.json", {**refs, "proposal": path}))
+    save(d / "design_gate.json", gate)
+    preflight(run, "gate_a")
+
+
+def _model(run):
     from epigenomics_report import proposal
 
     d, q, out, rev = (run / name for name in (D, Q, OUT, REV))
@@ -538,10 +554,6 @@ def model(run):
          "model_sha256": digest(q / MODEL), "residual_df": gate["residual_df"], "BH_recalculated": True})
     path = rev / "stage2_proposal.md"
     path.write_text(proposal(cfg, summary, emp))
-    refs = {f"model/{p.relative_to(out)}": p for p in out.rglob("*") if p.is_file()}
-    gate["inputs"].update(bind(d / "design_gate.json", {**refs, "proposal": path}))
-    save(d / "design_gate.json", gate)
-    preflight(run, "gate_a")
 
 
 def critic(run, *args):

@@ -9,6 +9,7 @@ from xml.sax.saxutils import escape
 from airway_audit import digest
 
 import visual_gate
+import numeric_report
 
 REPORT_SCRIPT, DEEP_SCRIPT = "04_results/scripts/geo_report.py", "04_results/scripts/geo_deep_qc.py"
 QC = "02_qc_and_prep/"
@@ -149,6 +150,7 @@ def report(path, run, cfg, summary, review_notes):
         canvas.drawString(48, 34, f'{cfg["accession"]} / observed data and model results')
         canvas.drawRightString(564, 34, str(doc.page))
 
+    flow.extend(numeric_report.flowables(run))
     SimpleDocTemplate(str(path), leftMargin=48, rightMargin=48, topMargin=44, bottomMargin=52,
                       title=f'{cfg["accession"]} quality control report').build(flow, onFirstPage=footer, onLaterPages=footer)
 
@@ -257,6 +259,7 @@ def deep_report(path, run, cfg, summary, review_notes):
         canvas.drawString(48, 31, f'{cfg["accession"]}  /  evidence and diagnostics')
         canvas.drawRightString(547, 31, str(doc.page))
 
+    flow.extend(numeric_report.flowables(run))
     SimpleDocTemplate(str(path), leftMargin=48, rightMargin=48, topMargin=42, bottomMargin=57,
                       title=f'{cfg["accession"]} deeper RNA-seq QC').build(flow, onFirstPage=footer, onLaterPages=footer)
 

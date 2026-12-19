@@ -34,6 +34,7 @@ from synthetic import CITE_DONORS, CITE_TYPES, H, O, V, cite_parent, decision, m
     parent, read, save
 import run_integration as runner
 import run_sc
+from test_numeric_support import freeze_numeric, rebind_model
 import stats_diagnostics as stats
 import validate_integration as vi
 
@@ -333,11 +334,7 @@ class Mutations(Case):
             d = read(self.folder/f"{assay}.view.json")
             self.descriptor(assay, **{k: {"path": d[k]["path"], "sha256": vi.sha256(self.run_dir/d[k]["path"])}
                                       for k in ("matrix", "metadata", "source", "observations", "canonical")})
-        for gate in (self.run_dir/"01_download/design_gate.json", self.run_dir/"02_qc_and_prep/threshold_gate.json"):
-            report = read(gate)
-            for item in report["inputs"].values():
-                item["sha256"] = vi.sha256(gate.parent/item["path"])
-            save(gate, report)
+        rebind_model(self.run_dir)
         for path in (self.run_dir/V).iterdir():
             if path.name != "stage2_proposal.md":
                 shutil.rmtree(path) if path.is_dir() else path.unlink()
@@ -542,13 +539,24 @@ class FurtherNegatives(Mutations):
         gate = read(path)
         for reviewer in gate["reviewers"].values():
             reviewer["adapter"] = "live"
+        manifest = run/V/"evidence_manifest_stage2_r1.json"
+        if not vi.fixture_errors(run, False):
+            from run_critic import build_frozen_bundle
+            if run == self.run_dir:
+                rebind_model(run)
+            gate["numeric_integrity"] = freeze_numeric(run, [], False)
+            with tempfile.TemporaryDirectory() as tmp:
+                bundle = build_frozen_bundle(ROOT, run.resolve(), "stage2", 1, Path(tmp))
+            save(manifest, bundle)
+            gate["bundle_sha256"] = bundle["bundle_sha256"]
+            for entry in entries:
+                entry["stage2_bundle_sha256"] = gate["bundle_sha256"]
         save(path, dict(gate, gate_status="PASS", fixture=False))
         self.assertTrue(all(e["stage2_bundle_sha256"] == gate["bundle_sha256"] for e in entries))
 
     def live_parents(self, config, plan):
         for rel, flag in ((vi.CONFIG_REL, config), ("execution_plan.json", plan)):
             save(self.run_dir/rel, dict(read(self.run_dir/rel), fixture=flag))
-        self.review_again()
         self.promote(self.run_dir, self.views)
         source = Path(self.bulk["run_dir"])
         run = Path(tempfile.mkdtemp(dir=self.dir))/"Protein"

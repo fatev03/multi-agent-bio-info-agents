@@ -464,15 +464,15 @@ def parent_approval(run: Path, entry: dict, project_root: Path, fixture: bool) -
     records marks as a fixture, whatever its gate says."""
     from gate_verify import latest_round, verify_gate
 
+    flagged = fixture_errors(run, fixture)
+    if flagged:
+        raise ValueError("; ".join(flagged))
     try:
         gate = verify_gate(run, "stage2", fixture=False, project_root=project_root)
     except (OSError, ValueError, KeyError, TypeError):
         if not fixture:
             raise
         gate = verify_gate(run, "stage2", fixture=True, project_root=project_root)
-    flagged = fixture_errors(run, fixture)
-    if flagged:
-        raise ValueError("; ".join(flagged))
     review = run / "05_review"
     latest = latest_round(review, "stage2")
     errors = []

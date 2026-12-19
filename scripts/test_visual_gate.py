@@ -95,8 +95,10 @@ def freeze_review(run: Path) -> dict:
     proposal = run / "05_review/stage2_proposal.md"
     files.append({"path": "proposal/stage2_proposal.md", "sha256": vg.sha256_file(proposal),
                   "bytes": proposal.stat().st_size, "copied": True})
+    from test_numeric_support import freeze_numeric
+    numeric = freeze_numeric(run, files)
     write(run / "05_review/evidence_manifest_stage2_r1.json", {"files": files})
-    gate = {"stage": "stage2", "round": 1, "fixture": False, "gate_status": "PASS",
+    gate = {"numeric_integrity": numeric, "stage": "stage2", "round": 1, "fixture": False, "gate_status": "PASS",
             "bundle_sha256": vg.canonical_sha256(files),
             "reviewers": {n: {"adapter": "codex", "effective_status": "PASS"} for n in ("gemini", "codex")}}
     write(run / "05_review/critic_gate_stage2_r1.json", gate)
@@ -338,7 +340,7 @@ def test_default_blocked(run: Path, handoff: dict) -> None:
     assert not vg.package_errors(run, record) and record["run_id"] == run.name
     reports = {r["report_id"]: r for r in record["reports"]}
     assert set(reports) == {"multiome_report", "multiome_schematic"} and not record["unrendered_reports"], reports
-    assert reports["multiome_report"]["expected_pages"] == 3 and reports["multiome_report"]["media_type"] == "pdf"
+    assert reports["multiome_report"]["expected_pages"] == (4 if RENDERER == "reportlab" else 3) and reports["multiome_report"]["media_type"] == "pdf"
     html = reports["multiome_schematic"]
     assert html["media_type"] == "html" and html["render"]["viewport"] == list(vg.HTML_VIEWPORT)
     assert html["render"]["source_sha256"] == vg.sha256_file(run / html["path"])
@@ -1137,14 +1139,12 @@ def test_forked_and_interior(tmp: Path) -> None:
 
 def repackage(run: Path) -> None:
     """A second package generation of the same run with the same report and page file names but different page
-    bytes (the plotted effect sizes shift), as a re-package after a fix would produce."""
+    bytes (the report palette changes), as a re-package after a fix would produce."""
     gate = json.loads((run / "05_review/critic_gate_stage2_r1.json").read_text())
     shutil.rmtree(run / "final_handoff")
-    table = run / "04_results/differential_accessibility.csv"
-    frame = pd.read_csv(table)
-    frame["log2FoldChange"] = frame["log2FoldChange"] * 1.5 + 0.5
-    frame.to_csv(table, index=False)
-    multiome_report.package(run, {"modality": "multiome", "fixture": False}, gate)
+    from unittest.mock import patch
+    with patch.object(multiome_report, "TEAL", "#384f86"):
+        multiome_report.package(run, {"modality": "multiome", "fixture": False}, gate)
 
 
 def test_transcripts_reparsed(tmp: Path) -> None:

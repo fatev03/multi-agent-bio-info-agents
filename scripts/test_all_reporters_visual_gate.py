@@ -166,6 +166,8 @@ def freeze_review(run: Path, stage: str, fixture: bool, reviewers=("gemini", "co
         (snap / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, snap / name)
         files.append({"path": name, "sha256": vg.sha256_file(snap / name), "bytes": src.stat().st_size, "copied": True})
+    from test_numeric_support import freeze_numeric
+    numeric = freeze_numeric(run, [], fixture) if not vg.plan_fixture_errors(run, fixture) else None
     for path in sorted(run.rglob("*")):
         rel = path.relative_to(run).as_posix()
         if path.is_file() and not rel.startswith(("05_review/", "final_handoff/")):
@@ -174,7 +176,7 @@ def freeze_review(run: Path, stage: str, fixture: bool, reviewers=("gemini", "co
     write(run, f"05_review/evidence_manifest_{stage}_r1.json", {"files": files})
     bundle = vg.canonical_sha256(files)
     status = "TEST_PASS" if fixture else "PASS"
-    gate = {"stage": stage, "round": 1, "fixture": fixture, "gate_status": status, "bundle_sha256": bundle,
+    gate = {"numeric_integrity": numeric, "stage": stage, "round": 1, "fixture": fixture, "gate_status": status, "bundle_sha256": bundle,
             "reviewers": {}, "script_hashes": {}}
     for name in reviewers:
         raw = f"05_review/raw_{name}_{stage}_r1.json"
