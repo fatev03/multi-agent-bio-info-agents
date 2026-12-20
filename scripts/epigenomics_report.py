@@ -151,6 +151,19 @@ def normalization(cfg):
             "appear lower. Use independent stable background bins to assess global shifts.")
 
 
+def intake_text(assay, emp):
+    """Intake QC sentences. The numeric audit grounds the same text in the hashed empirical record."""
+    rows = emp["samples"]
+    flags = [f"{r['sample_id']} ({', '.join(f.replace('_',' ') for f in r['flags'])})" for r in rows if r["flags"]]
+    return {"counts": f"{len(rows)} libraries   /   {len(flags)} flagged   /   {emp['source_feature_count']:,} consensus regions",
+            "guides": "Rust bars mark any QC flag. Dashed lines mark FRiP 0.15 and 0.30." +
+                      (" ATAC TSS guides are 6 and 10." if assay == "bulk_atac" else " TSS is descriptive for binding assays."),
+            "flagged": "Flagged at intake. " + ", ".join(flags) if flags else "No libraries crossed the review thresholds.",
+            "medians": f"Median mitochondrial fraction {np.median([r['mt_fraction'] for r in rows]):.1%}. "
+                       f"Median blacklist read fraction {np.median([r['blacklist_fraction'] for r in rows]):.1%}. "
+                       "NSC below 1.05 or RSC below 0.80 triggers review."}
+
+
 def attrition(a):
     return (f"{a['input']} input regions. Removed {a['blacklist']} blacklist overlaps first, then {a['low_count']} "
             f"low-count regions. Both fits tested {a['modeled']} regions.")
@@ -244,22 +257,17 @@ def report(run, folder, cfg, record):
 
     line("Library quality before filtering", 22, bold=True)
     line(cfg["study_question"], 11)
-    rows = emp["samples"]
-    flags = [f"{r['sample_id']} ({', '.join(f.replace('_',' ') for f in r['flags'])})" for r in rows if r["flags"]]
-    line(f"{len(rows)} libraries   /   {len(flags)} flagged   /   {emp['source_feature_count']:,} consensus regions",
-         12, TEAL, True, 6)
+    review = intake_text(cfg["assay"], emp)
+    line(review["counts"], 12, TEAL, True, 6)
     line("Enrichment and reads in peaks", 13, bold=True, before=8)
     pair("tss_enrichment", "frip")
-    line("Rust bars mark any QC flag. Dashed lines mark FRiP 0.15 and 0.30." +
-         (" ATAC TSS guides are 6 and 10." if cfg["assay"] == "bulk_atac" else " TSS is descriptive for binding assays."), 9)
+    line(review["guides"], 9)
     line("Fragment lengths and sample variation", 13, bold=True, before=8)
     pair("fragments", "pca")
     line("Fragment data from " + emp["fragment_source"] + ". PCA uses centered log2(CPM + 1) before exclusions.", 9)
     line("QC review", 13, TEAL, True, 9)
-    line("Flagged at intake. " + ", ".join(flags) if flags else "No libraries crossed the review thresholds.")
-    line(f"Median mitochondrial fraction {np.median([r['mt_fraction'] for r in rows]):.1%}. "
-         f"Median blacklist read fraction {np.median([r['blacklist_fraction'] for r in rows]):.1%}. "
-         "NSC below 1.05 or RSC below 0.80 triggers review.")
+    line(review["flagged"])
+    line(review["medians"])
     line(emp["acquisition_order"]["message"], color=ALERT if emp["acquisition_order"]["aliased"] else INK)
     story.append(PageBreak())
     line("Differential " + ("accessibility" if cfg["assay"] == "bulk_atac" else "binding"), 22, bold=True)

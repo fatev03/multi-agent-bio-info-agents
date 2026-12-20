@@ -119,16 +119,23 @@ def exercise(root):
                 and gate["inputs"]["counts"]["sha256"] == digest(q / MODEL), "Design mismatch")
         if assay == "bulk_atac":
             require(gate["biological_units"] == 4 and "S9" not in table(q / MODEL), "Excluded donor retained")
-            saved = (q / MODEL).read_bytes()
-            (q / MODEL).write_bytes(saved + b"\n")
-            invoke("model", "SHA-256")
-            (q / MODEL).write_bytes(saved)
+            # A failed attempt blocks its run for good, so tamper with a separate approved run.
+            clean, run = run, root / (assay + "-tampered")
+            invoke("prepare")
+            save(run / Q / "qc_decision.json", {**dec, "timestamp_utc": datetime.now(timezone.utc).isoformat()})
+            invoke("approve-qc")
+            saved = (run / Q / MODEL).read_bytes()
+            (run / Q / MODEL).write_bytes(saved + b"\n")
+            invoke("model", "locked input changed")
+            (run / Q / MODEL).write_bytes(saved)
+            invoke("model", "SANITY_FAIL")
+            run = clean
         invoke("model")
         require(not load(out / "runtime.json")["model_warnings"], "Unexpected R warnings")
         if assay == "bulk_atac":
             proposal = (run / "05_review/stage2_proposal.md").read_text()
             require(all(text in proposal for text in ("descriptive_fixed_order", "Fixed paired order",
-                    "Small-sample caveat", "3 residual degrees", "Excluded S9")), "Lost design caveat")
+                    "Small-sample caveat", "3 residual degrees", "Excluded sample S9")), "Lost design caveat")
         for stage in ("stage1", "stage2", "gate_a"):
             report = load(run / ".preflight" / (stage + ".json"))
             require(report["status"] == "PASS" and not report["warnings"] and not report["fixture"], str(report))

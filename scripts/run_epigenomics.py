@@ -253,10 +253,19 @@ def intake(args):
     return cfg, meta, peaks, metrics.set_index("sample_id").loc[ids], bins
 
 
-def qc_metrics(metrics, fragments, assay):
-    aliases = {"FRiP": "frip", "NSC": "nsc", "RSC": "rsc", "mitochondrial_fraction": "mt_fraction"}
-    metrics = metrics.rename(columns=aliases)
+METRIC_NAMES = {k: k for k in ("frip", "nsc", "rsc", "tss_enrichment", "mt_fraction", "blacklist_fraction",
+                              "nfr_fraction", "mono_fraction")} | {"mitochondrial_fraction": "mt_fraction"}
+
+
+def canonical_metrics(metrics):
+    """Map supported QC headers to one spelling, ignoring case. Intake and exclusion checks share this."""
+    metrics = metrics.rename(columns=lambda name: METRIC_NAMES.get(str(name).lower(), name))
     require(metrics.columns.is_unique, "Duplicate metric")
+    return metrics
+
+
+def qc_metrics(metrics, fragments, assay):
+    metrics = canonical_metrics(metrics)
     hist = None
     spacing = {}
     if fragments:
@@ -340,7 +349,7 @@ def publish(run, cfg, meta, matrix, gate, excluded):
     save(d / "feasibility_report.json", {"verdict": "GO_WITH_CAVEATS",
          "biological_units_per_condition": gate["biological_units_per_condition"], "question": cfg["study_question"]})
     save(run / "execution_plan.json", {**(integrity.vg.read_json(run/integrity.PLAN) or {}), "runner": "scripts/run_epigenomics.py", "assay_id": cfg["accession"],
-         "design": gate["design"], **{k: cfg[k] for k in ("modality", "assay", "ncbi_taxon_id", "study_question",
+         "fixture": cfg.get("fixture", False), "design": gate["design"], **{k: cfg[k] for k in ("modality", "assay", "ncbi_taxon_id", "study_question",
                                                            "estimand_scope", "contrast")}})
     path = d / "design_gate.json"
     gate["inputs"] = bind(path, {"counts": matrix, "metadata": d / "samples.csv",

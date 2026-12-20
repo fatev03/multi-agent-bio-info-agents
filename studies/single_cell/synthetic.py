@@ -48,6 +48,7 @@ def exercise(root):
     from run_sc import (D, Q, OUT, REV, DE, FORMATS, ROOT, approve, critic, handoff, load, model, prepare,
                         pseudobulk, read_pair, require, save, sha256)
 
+    from audit_claims import numeric_errors
     from validate_integration import verify_upstream
 
     def blocked(action, reason):
@@ -89,7 +90,7 @@ def exercise(root):
     seen = {}
     for mod, tag, bg in [("scrna", "scrna", None), ("citeseq", "citeseq", root / "empty.h5ad"),
                          ("citeseq", "clr", None)]:
-        for i in range(1 if tag == "clr" else 2):
+        for i in ("tampered", *range(1 if tag == "clr" else 2)):
             run = case(f"{tag}-{i}", mod, bg)
             q, out = run / Q, run / OUT
             emp = q / "qc_empirical.json"
@@ -106,6 +107,9 @@ def exercise(root):
             save(path, dec)
             blocked(lambda: approve(run), "donor_justifications")
             dec["donor_justifications"] = {"D0": "Retain the 79 scored cells after removing one zero-depth cell."}
+            # Neither a missing justification nor a threshold outside the policy may lock the rule registry.
+            save(path, {**dec, "filter": {**f, "min_genes": 4}})
+            blocked(lambda: approve(run), "thresholds differ from pre-QC registration")
             save(path, dec)
             approve(run)
             gate = run / D / "design_gate.json"
@@ -114,9 +118,12 @@ def exercise(root):
             require(design["residual_df"] == 2 and design["biological_units"] == 4 and design["cell_count"] == 319
                     and design["inputs"]["counts"]["sha256"] == sha256(filtered), "Filtered design mismatch")
             require(read_pair(filtered)[0].shape == (319, 159), "Filter did not remove zero gene and cell")
-            save(gate, {**design, "residual_df": 317})
-            blocked(lambda: model(run), "donor residual_df")
-            save(gate, design)
+            if i == "tampered":  # a failed attempt blocks its run for good, so this run stops here
+                save(gate, {**design, "residual_df": 317})
+                blocked(lambda: model(run), "donor residual_df")
+                save(gate, design)
+                blocked(lambda: model(run), "SANITY_FAIL")
+                continue
             model(run)
             for stage in ("stage1", "stage2", "gate_a"):
                 subprocess.run([sys.executable, "-B", ROOT / "scripts/stage_preflight.py", "--stage", stage,
@@ -156,6 +163,12 @@ def exercise(root):
                 require(seen[tag] == hashes, f"Non-reproducible {tag} outputs")
             seen[tag] = hashes
             if not i and tag != "clr":
+                note = "Donor exceptions {'%s': 'Retain the %d scored cells after removing one zero-depth cell.'}"
+                for text, valid in [("One zero-depth cell and one silent gene were observed.", True), (note % ("D0", 79), True),
+                                    ("Two zero-depth cells were observed.", False), ("Three silent genes were observed.", False),
+                                    ("One zero-depth cell was retained.", False), (note % ("D0", 78), False),
+                                    (note % ("D1", 79), False)]:
+                    require(bool(numeric_errors(run, [("text", text)])) != valid, f"Wrong verdict for {text}")
                 blocked(lambda: handoff(run, True), "No gate record")
                 critic(run, "--fixture", "--gemini-adapter", "mock", "--codex-adapter", "mock")
                 blocked(lambda: handoff(run), "Fixture and production")

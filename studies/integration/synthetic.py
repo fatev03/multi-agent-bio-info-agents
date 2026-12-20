@@ -350,11 +350,18 @@ def exercise(root):
         if match:
             assert all(abs(v["scaled_variance"]-1)<1e-8 for v in lock["counts"].values())
             assert lock["common"]==24 and lock["counts"]["RNA"]["unmatched"]==2
+        # A failed attempt blocks its run for good, so tamper with a separate approved run.
+        clean, run = run, root/f"{regime}-tampered"
+        invoke("prepare")
+        save(run/H/runner.DECISION,decision(regime, audit["caveats"]))
+        invoke("approve-plan")
         item = run/H/"model_inputs"/("matched.rds" if match else "effects.csv")
         original = item.read_bytes()
         item.write_bytes(original+b"\n")
-        reject("model","Changed evidence")
+        reject("model","Changed evidence" if match else "locked input changed")
         item.write_bytes(original)
+        reject("model","SANITY_FAIL")
+        run = clean
         invoke("model")
         metrics = read(run/O/"analysis_summary.json")
         if regime=="A":
@@ -382,7 +389,11 @@ def exercise(root):
         path.write_bytes(original+b" ")
         reject("handoff","Reviewed evidence changed")
         path.write_bytes(original)
-        (run/O/"unreviewed.csv").write_text("outside Gate B\n")
+        stray = run/O/"unreviewed.csv"
+        stray.write_text("outside Gate B\n")
+        reject("handoff","Reviewed evidence changed")
+        assert not (run/"final_handoff").exists()
+        stray.unlink()
         invoke("handoff")
         dest = run/"final_handoff"
         assert not (dest/"unreviewed.csv").exists()

@@ -701,7 +701,7 @@ def main(argv=None):
     try:
         report = analyze(args)
     except (ValueError, KeyError, TypeError, OSError, StopIteration, IndexError,
-            AttributeError, RuntimeError, ZeroDivisionError) as exc:
+            AttributeError, RuntimeError, ZeroDivisionError, OverflowError, FloatingPointError) as exc:
         report = dict(audit=args.command, status="BLOCK", views={}, findings=[])
         finding(report, "input", "INVALID_INPUT", "SANITY_FAIL", str(exc) or "Empty input")
     import data_forensics as df

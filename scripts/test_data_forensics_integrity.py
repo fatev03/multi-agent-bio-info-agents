@@ -4,6 +4,7 @@ import os
 import data_forensics as df
 import contextlib
 import io
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -973,6 +974,199 @@ class Integrity(unittest.TestCase):
         self.fit()
         with self.assertRaisesRegex(ValueError,"unsupported"):
             self.check()
+
+    def test_peak_metric_headers(self):
+        """Exclusion evidence accepts the same header spellings as the epigenomics intake."""
+        from run_epigenomics import canonical_metrics
+        for names in (("FRiP","NSC","RSC"),("frip","nsc","rsc"),("FRIP","Nsc","rSC")):
+            frame = pd.DataFrame([["S9",.06,1.2,1.1,2.]],columns=["sample_id",*names,"TSS_enrichment"])
+            with self.subTest(names=names):
+                self.assertEqual(list(canonical_metrics(frame)),["sample_id","frip","nsc","rsc","tss_enrichment"])
+        with self.assertRaisesRegex(ValueError,"Duplicate metric"):
+            canonical_metrics(pd.DataFrame([[1,2]],columns=["FRiP","frip"]))
+        for header in ("FRiP,NSC,RSC","frip,nsc,rsc"):
+            with self.subTest(header=header):
+                (self.d/"original_metrics.csv").write_text("sample_id,tss_enrichment,"+header+"\ng,9,0.06,1.2,1.1\n")
+                (self.d/"config.json").write_text('{"assay":"bulk_atac"}')
+                self.x.iloc[:,:-1].to_csv(self.q/"peaks_qced.csv")
+                (self.q/"filter_audit.csv").write_text("peak_id,reason\n"+"".join(f"{k},kept\n" for k in self.x.index))
+                (self.d/"regions.csv").write_text("peak_id,blacklist\n"+"".join(f"{k},False\n" for k in self.x.index))
+                axes,_,_ = df.bulk_evidence(self.run,self.raw/"counts.csv",self.q/"peaks_qced.csv",{"g":"low FRiP"})
+                self.assertEqual(axes["samples"]["evidence"]["g"]["trigger"]["frip"],.06)
+
+    def test_compound_nouns_and_true_counts(self):
+        self.declare()
+        self.fit()
+        for text in ("Can the donor models recover opposite shifts in two simulated cell types?","Two cell lines were compared.",
+                     "Do the two sample groups differ?","Three gene sets and four pathways were annotated.",
+                     "One sample per donor was sequenced.","0 of 20 genes passed FDR","zero of twenty genes passed FDR",
+                     "20 genes were tested","20 genes were tested; 0 were significant","20 features tested and 0 passed FDR",
+                     "20 genes were tested for differential expression","20 genes were not significant",
+                     "6 donors were retained","six donors were retained","7 input donors, 1 removed, 6 retained",
+                     "6 donors were retained after removal of 1 donor","We excluded 1 donor and retained 6 donors",
+                     "1 of 7 donors was removed","one patient dropped","6 patients were analyzed","at least 2 donors were analyzed",
+                     "BH across 20 protein groups","0 protein groups were significant"):
+            with self.subTest(text=text):
+                self.assertFalse(audit_claims.numeric_errors(self.run,[("report",text)]))
+        for text in ("twenty donors","We tried twenty models","six patients dropped","six of seven donors were removed",
+                     "a dozen donors","at least 20 donors were analyzed","two samples per donor","twenty\ndonors",
+                     "One zero-depth cell and one silent gene were observed"):
+            with self.subTest(text=text):
+                self.assertTrue(audit_claims.numeric_errors(self.run,[("report",text)]))
+
+    def test_clause_assertions(self):
+        self.declare()
+        self.fit()
+        self.check()
+        false = """20 genes reached significance|20 genes achieved statistical significance|20 genes were upregulated
+            20 genes were up-regulated|20 genes showed differential expression|20 genes changed expression
+            20 genes with altered expression|20 genes met the threshold|20 genes met the FDR threshold
+            20 genes survived multiple testing correction|20 genes survived correction|Significant genes: 20
+            Number of significant genes: 20|significant genes = 20|DEGs: 20|We found 20 differentially abundant proteins
+            20 differentially regulated genes|20 genes were dysregulated|All genes were significant|every gene passed FDR
+            All 20 genes were significant|All 20 were significant|20 of 20 genes were significant
+            20 of the genes were significant|Of the 20 genes tested, 20 were significant|Of 20 genes, all were significant
+            Significance was reached by 20 genes|FDR was passed by 20 genes|We identified 20 genes as significant
+            Significant changes were found in 20 genes|20 genes, all significant|20 genes; all significant
+            20 genes and all were significant|20 genes were tested and were significant|twenty genes were significant
+            twenty genes reached significance|a dozen genes were significant|20 significantly changed genes
+            20 genes changed significantly|20 genes were significantly upregulated|20 genes differed significantly
+            20 upregulated genes|20 protein groups were significant|Most genes were significant|Several genes were differentially expressed
+            20 genes had adjusted p-values below 0.05|20 genes remained after FDR correction|Twenty DEGs
+            6 donors failed QC|six donors failed QC|six patients dropped|6 patients were dropped|6 subjects were excluded
+            6 donors were lost|6 donors did not pass QC|6 donors were omitted|6 donors were eliminated
+            6 donors were withdrawn|6 donors were rejected|6 donors were censored|6 donors were not included
+            After removal of 6 donors|removing 6 donors|We removed 6 donors|QC removed 6 donors|Donors removed: 6
+            removed donors: 6|6 biological donors, removed for QC|6 samples were lost|6 samples failed
+            6 of 7 donors were removed|We removed 1 sample and 6 donors|20 features failed filtering
+            All donors were removed|6 donors had to be removed"""
+        for claim in (c.strip() for line in false.splitlines() for c in line.split("|")):
+            with self.subTest(claim=claim):
+                self.assertTrue(audit_claims.numeric_errors(self.run,[("report",claim)]))
+        baseline = self.proposal.read_text()
+        for claim in ("20 genes reached significance","All genes were significant","6 donors failed QC","six patients dropped"):
+            self.proposal.write_text(baseline+"\n"+claim)
+            with self.subTest(file=claim), self.assertRaises(ValueError):
+                self.check()
+            self.proposal.write_text(baseline)
+        self.check()
+
+    def test_retained_ids(self):
+        self.declare()
+        self.fit()
+        for claim in ("D5 was excluded","We excluded D5","Donors D4 and D5 were excluded","Excluded D5","Donor D5 was omitted",
+                      "Donor D5 had to be excluded","Donor D5 failed QC","Donor D5 (failed QC) was excluded",
+                      "D3, D4, and D5 were removed","D5 did not pass QC","We retained D4 and excluded D5",
+                      "We excluded D5, and D4 remained","Removal of donor D5 improved the fit","G3 was filtered out",
+                      "Samples a and b were dropped","D5 was excluded from the retained set","D4/D5 were discarded",
+                      "Donors D4\nand D5 were excluded"):
+            with self.subTest(claim=claim):
+                self.assertTrue(audit_claims.numeric_errors(self.run,[("report",claim)]))
+        for text in ("D5 was retained","D5 was not excluded","Excluded donor D6 (failed QC). D5 was retained",
+                     "D4 and D5 were retained after QC","Excluded donor D6 (failed QC)","G3 passed the expression filter"):
+            with self.subTest(text=text):
+                self.assertFalse(audit_claims.numeric_errors(self.run,[("report",text)]))
+
+    def test_claim_tables_in_every_stage(self):
+        self.declare()
+        self.fit()
+        self.check()
+        for folder in ("01_download","02_qc_and_prep","03_confounders","final_handoff","final_handoff/cleaned_tables"):
+            (self.run/folder).mkdir(parents=True,exist_ok=True)
+            for ext,sep in (("csv",","),("tsv","\t")):
+                path = self.run/folder/("notes."+ext)
+                for key in ("text","claim","comment","description","finding","result"):
+                    path.write_text(sep.join(("row",key))+"\n"+sep.join(("1","20 biological donors"))+"\n")
+                    with self.subTest(folder=folder,key=key,ext=ext), self.assertRaisesRegex(ValueError,"notes"):
+                        self.check()
+                path.write_text(sep.join(("row","comment"))+"\n"+sep.join(("1",'"6 biological donors%s"' % ("" if "final" in folder else ", 2 h treatment")))+"\n")
+                self.check()
+                path.unlink()
+            # Count matrices carry identifiers and numbers, never prose.
+            matrix = self.run/folder/"matrix.csv"
+            matrix.write_text("feature_id,s1,s2\n"+"".join(f"X{i},{i},{i+1}\n" for i in range(50)))
+            self.check()
+            matrix.unlink()
+
+    def test_html_tree(self):
+        """Every construct here made WebKit hide the disclosure while html.parser saw a closed element."""
+        import numeric_report as nr
+        self.declare()
+        self.fit()
+        expected = df.report(self.run)
+        page = nr.schematic(self.run,'<!doctype html><html lang="en"><meta charset="utf-8"><title>R</title>'
+                            '<body><h1>Flow</h1><br/><svg viewBox="0 0 9 9"><title>t</title><rect width="9" height="9"/></svg></body></html>')
+        nr.visible_html(page,expected)
+        for prefix in ("<div hidden/>","<details/>","<dialog/>","<title/>","<template/>","<noframes/>","<textarea/>","<noscript/>",
+                       "<select/>","<div popover/>","<audio/>","<meter/>","<xmp/>","<iframe/>","<p/>",
+                       "<noframes></nof<!-- x -->rames>","<!--><div hidden>-->","<details><summary>x</summary>",
+                       "<div hidden>","<dialog>","<textarea>","<select><option>x</option>","<title>x</title>",
+                       '<svg width="1" height="1" overflow="visible"><rect width="9" height="9"/></svg>',
+                       '<svg><foreignObject><div hidden/></foreignObject></svg>','<div popover></div>',"<!-- note -->",
+                       '<p title="a"hidden></p>','<marquee></marquee>',"<p>\x1b$B</p>"):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                nr.visible_html(page.replace("<pre",prefix+"<pre",1),expected)
+        for bad in (page.replace("<body>","<frameset></frameset>").replace("</body>",""),
+                    page.replace('<meta charset="utf-8">','<meta http-equiv="refresh" content="0;url=about:blank">'),
+                    page.replace("utf-8","iso-2022-jp"),
+                    page.replace("<pre",'<noframes></noframes><pre',1)):
+            with self.subTest(page=bad[:90]), self.assertRaises(ValueError):
+                nr.visible_html(bad,expected)
+
+    def test_glyph_masks(self):
+        import numeric_report as nr
+        from reportlab.pdfgen.canvas import Canvas
+        self.declare()
+        self.fit()
+        expected = df.report(self.run)
+        path = self.rev/"glyph.pdf"
+        entries = " ".join(f"<{i:02X}> <0020>" for i in range(32,132))
+        cmap = ("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def /CMapType 2 def\n"
+                "1 begincodespacerange <00> <FF> endcodespacerange\n100 beginbfchar "+entries+" endbfchar\nendcmap end end").encode()
+
+        def draw(mode):
+            c = Canvas(str(path),pageCompression=0)
+            for i,line in enumerate(expected.splitlines()):
+                c.setFont("Courier",10)
+                c.setFillGray(float(mode) if mode[0]=="0" else 0)
+                c.drawString(40,700-16*i,line)
+                if "FDR passing" not in line or mode[0]=="0" or mode=="clear":
+                    continue
+                x = 40+6*(line.index("FDR passing")+12)
+                if mode != "dark":
+                    c.setFillGray(1)
+                    c.setFont("ZapfDingbats",10)
+                    c.drawString(x-1,699.5-16*i,"n")
+                c.setFillGray(0)
+                c.setFont("Courier-Bold",10)
+                c.drawString(x,700-16*i,"9")
+            c.save()
+            if mode in ("repaint","dark"):
+                data = path.read_bytes()
+                for name in ((b"Courier-Bold",) if mode=="dark" else (b"ZapfDingbats",b"Courier-Bold")):
+                    data,n = re.subn(rb"(/BaseFont /"+name+rb"\b)",rb"\1 /ToUnicode 900 0 R",data)
+                    self.assertEqual(n,1)
+                at = data.index(b"1 0 obj")
+                path.write_bytes(data[:at]+b"900 0 obj\n<< /Length %d >>\nstream\n"%len(cmap)+cmap+b"\nendstream\nendobj\n"+data[at:])
+        for mode in ("clear","0.3","repaint","dark","unmapped","0.56","0.6","0.68","0.75"):
+            draw(mode)
+            with self.subTest(mode=mode):
+                if mode in ("clear","0.3"):
+                    nr.report_prose(path,"pdf",expected)
+                else:
+                    with self.assertRaises(ValueError):
+                        nr.report_prose(path,"pdf",expected)
+
+    def test_arithmetic_diagnostics(self):
+        for error in (OverflowError,FloatingPointError):
+            folder = self.run/error.__name__
+            folder.mkdir()
+            with self.subTest(error=error), patch.object(stats_diagnostics,"analyze",side_effect=error("bad input")):
+                self.assertEqual(stats_diagnostics.main(["integration-audit","--integration-dir",str(folder),
+                                                        "--out",str(folder/"diag")]),1)
+                self.assertTrue((folder/"SANITY_FAIL.json").exists())
+                with self.assertRaisesRegex(ValueError,"historical block"):
+                    df.history_check(folder)
 
     def test_gate(self):
         self.declare()

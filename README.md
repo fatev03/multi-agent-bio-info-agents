@@ -40,9 +40,19 @@ intercept are outside the detector's scope.
 
 Reports include **Null, Excluded & Discordant**. Long exclusion lists use
 a summary and the complete `numeric_integrity.txt` manifest. Release checks
-use Poppler (`pdftotext`, `pdftohtml`, `pdftocairo`, `pdftoppm`) and Pillow to
-check PDF text, drawing operations and raster ink for each disclosure word.
-Keep disclosure pages text-only except for header and footer rules.
-HTML disclosure checks accept a restricted set of static markup and styles.
+use Poppler (`pdftotext`, `pdftohtml`, `pdftocairo`, `pdftoppm`, `pdffonts`) and
+Pillow to check PDF text, drawing operations and raster ink for each disclosure
+word. Keep disclosure pages text-only except for header and footer rules. Use
+the standard Helvetica, Courier or Times fonts without embedding, at a contrast
+of at least 4.5:1 on white. Overlapping glyphs block release.
+HTML disclosure checks accept only the tags, attributes and styles that the
+schematics use. Comments and self-closing syntax on non-void tags are rejected.
 These checks cannot establish legibility in every viewer. Inspect the
 rendered pages before approval.
+
+The claim audit reads each clause for significance, removal and retention and
+compares its count with the ledger, in digits or words. Naming a retained
+sample, donor or feature as excluded blocks release, including in prose about a
+leave-one-out fit. The audit also reads text, claim, comment, description,
+finding and result columns of CSV and TSV files in the intake, QC, confounder
+and handoff folders. It is a pattern check, not a substitute for review.

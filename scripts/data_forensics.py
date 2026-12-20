@@ -438,8 +438,8 @@ def bulk_evidence(run, raw, matrix, excluded=None, extra=()):
     if excluded and matrix.name == "peaks_qced.csv":
         source = next(d.glob("original_metrics.*"))
         sources.append(source)
-        from run_epigenomics import table as peak_table
-        metrics = peak_table(source).set_index("sample_id")
+        from run_epigenomics import canonical_metrics, table as peak_table
+        metrics = canonical_metrics(peak_table(source)).set_index("sample_id")
         for key in excluded:
             values = {k:float(metrics.loc[key,k]) for k in ("frip","tss_enrichment","nsc","rsc")}
             require(values["frip"] < .15 or values["nsc"] < 1.05 or values["rsc"] < .8 or
@@ -969,7 +969,7 @@ def complete(run, plan, axes, findings, entry):
         findings.append(finding("MODEL", warning, severity="WARN"))
     archive = vg.safe_path(run, OUT+"/scripts")
     archive.mkdir(exist_ok=True)
-    for name in ("data_forensics.py", "numeric_report.py", "audit_claims.py", "stats_diagnostics.py"):
+    for name in ("data_forensics.py", "numeric_report.py", "audit_claims.py", "count_claims.py", "stats_diagnostics.py"):
         target = vg.safe_path(run, OUT+"/scripts/"+name)
         source = Path(__file__).with_name(name)
         if source.resolve() != target:
@@ -1117,6 +1117,7 @@ def declare_cell(run, raw, canon, original, filtered, groups, skipped, multi=Fal
     annotate(axes["features"], "unsupported_stratum", {k:dict(eligible_profiles=len(family.get(json.loads(k)[1], [])),
              tested=0) for k in reasons})
     sources = [raw, canon, run/D/("multiome_config.json" if multi else "sc_config.json"), qc_source, q/"filter_audit.csv", q/"qc_decision.json", q/"qc_thresholds.json", q/"obs.csv", run/D/"samples.csv", *matrices]
+    sources.extend(p for p in [q/"zero_audit.csv"] if p.is_file())
     sources.extend(sorted({p.with_name("donors.csv") for p in matrices}))
     declare(run, axes, sources, [p.relative_to(run).as_posix() for p in matrices], kind="cell",
             groups=family, thresholds=read(run, Q+"/qc_thresholds.json"),

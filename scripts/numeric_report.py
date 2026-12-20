@@ -74,18 +74,29 @@ def html_text(source):
     return "\n".join(parser.parts)
 
 
+# The complete vocabulary of the HTML schematics. Anything else could hide or replace the disclosure in a browser.
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+HEAD_TAGS = {"html", "head", "meta", "title", "style"}
+FLOW_TAGS = {"body", "h1", "h2", "h3", "p", "b", "br", "hr", "div", "span", "footer", "pre", "svg"}
+SVG_TAGS = {"title", "defs", "marker", "g", "path", "rect", "text"}
+ATTRIBUTES = {"style", "lang", "class", "id", "role", "aria-labelledby", "name", "content", "charset", "viewbox",
+              "x", "y", "width", "height", "rx", "d", "fill", "stroke", "stroke-width", "text-anchor", "transform",
+              "marker-end", "markerwidth", "markerheight", "refx", "refy", "orient"}
+
+
 def visible_html(source, expected):
     """Only accept the static disclosure format emitted by schematic()."""
     import re
     from html.parser import HTMLParser
 
-    # HTMLParser accepts some non-browser comment endings. Require canonical
-    # comments and remove them before looking for the one disclosure block.
-    if re.search(r"--(?:\s+|!)>", source):
-        raise ValueError("ambiguous HTML comment terminator")
-    source = re.sub(r"<!--(?:(?!--).)*-->", "", source, flags=re.S)
-    if "<!--" in source or "-->" in source:
-        raise ValueError("malformed HTML comment")
+    # Comments, raw control bytes and loosely quoted tags are where html.parser and a browser disagree.
+    # Reporters emit none of them, so every "<" must open a canonical tag.
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", source):
+        raise ValueError("control character in HTML")
+    markup = re.sub(r"\A\s*<!doctype html>", "", source, flags=re.I)
+    if "<" in re.sub(r"""<[a-zA-Z][a-zA-Z0-9]*(?:\s+[a-zA-Z][a-zA-Z0-9-]*="[^"<>]*")*\s*/?>|</[a-zA-Z][a-zA-Z0-9]*\s*>""",
+                     "", markup):
+        raise ValueError("ambiguous HTML markup")
 
     class Disclosure(HTMLParser):
         def __init__(self):
@@ -93,20 +104,25 @@ def visible_html(source, expected):
             self.stack = []
             self.blocks = []
             self.styles = []
+            self.sheet = []
+            self.flow = False
 
         def handle_starttag(self, tag, attrs):
             if len(dict(attrs)) != len(attrs):
                 raise ValueError("duplicate HTML attribute")
             attrs = dict(attrs)
-            if tag in ("script", "link", "iframe", "object") or any(k.startswith("on") for k in attrs):
-                raise ValueError("dynamic disclosure styling")
+            inside = "svg" in self.stack
+            allowed = SVG_TAGS if inside else FLOW_TAGS if self.flow else HEAD_TAGS | FLOW_TAGS
+            if tag not in allowed or set(attrs) - ATTRIBUTES or (self.stack and self.stack[-1] in ("title", "pre")):
+                raise ValueError(f"unverified disclosure markup {tag}")
+            if "transform" in attrs and tag != "g" or attrs.get("charset", "utf-8").lower() != "utf-8":
+                raise ValueError("unverified disclosure attribute")
+            self.flow = self.flow or tag in FLOW_TAGS
             self.styles.append(attrs.get("style") or "")
-            if tag in ("meta", "br", "img", "hr", "input", "source"):
+            if tag in VOID:
                 return
-            if "pre" in self.stack:
-                raise ValueError("nested disclosure markup")
             if tag in ("html", "body", "pre"):
-                if set(attrs) - {"style","lang","class","id","dir"}:
+                if set(attrs) - {"style","lang","class","id"}:
                     raise ValueError("hidden disclosure")
             if tag == "pre":
                 if self.stack not in (["html"], ["html","body"], ["body"], []):
@@ -114,17 +130,31 @@ def visible_html(source, expected):
                 self.blocks.append([])
             self.stack.append(tag)
 
-        def handle_endtag(self, tag):
-            if tag in self.stack:
-                if self.stack[-1] != tag:
-                    raise ValueError("malformed disclosure tree")
+        def handle_startendtag(self, tag, attrs):
+            # A browser ignores "/" on any other HTML element and leaves it open. SVG elements do close.
+            if tag not in VOID and "svg" not in self.stack:
+                raise ValueError(f"self-closing {tag} stays open in a browser")
+            self.handle_starttag(tag, attrs)
+            if tag not in VOID:
                 self.stack.pop()
+
+        def handle_endtag(self, tag):
+            if not self.stack or self.stack[-1] != tag:
+                raise ValueError("malformed disclosure tree")
+            self.stack.pop()
+            if tag == "style":
+                data = "".join(self.sheet)
+                # Nested rules and quoted braces would hide a declaration from the pattern below.
+                if re.search(r"[@\\\"']|/\*", data) or re.search(r"[{}]", re.sub(r"\{[^{}]*\}", "", data)):
+                    raise ValueError("unsupported stylesheet")
+                self.styles.extend(re.findall(r"\{([^{}]*)\}", data))
+                self.sheet = []
 
         def handle_data(self, data):
             if self.stack and self.stack[-1] == "style":
-                if "@" in data or "\\" in data or data.count("{") != data.count("}"):
-                    raise ValueError("unsupported stylesheet")
-                self.styles.extend(re.findall(r"\{([^{}]*)\}",data))
+                self.sheet.append(data)
+            elif data.strip() and self.stack and self.stack[-1] in ("html", "body"):
+                self.flow = True
             if self.stack and self.stack[-1] == "pre":
                 self.blocks[-1].append(data)
 
@@ -145,6 +175,65 @@ def visible_html(source, expected):
     for style in parser.styles:
         if set(re.sub(r"\s+", "", style.lower()).split(";")) - safe - {""}:
             raise ValueError("hidden or unsupported disclosure styling")
+
+
+def contrast(rgb):
+    """WCAG 2 contrast ratio of an 8-bit colour against white paper."""
+    parts = [v/255 for v in rgb[:3]]
+    r, g, b = (v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4 for v in parts)
+    return 1.05/(.2126*r+.7152*g+.0722*b+.05)
+
+
+MIN_CONTRAST = 4.5
+PDF_FONTS = {"Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+             "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+             "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"}
+
+
+def check_fonts(listing):
+    """Only standard text fonts prove which character a glyph shows. An embedded or remapped font can claim any text."""
+    import re
+    for line in listing.splitlines()[2:]:
+        row = re.fullmatch(r"(\S+)\s+Type 1\s+(WinAnsi|MacRoman|Standard)\s+(yes|no)\s+(yes|no)\s+(yes|no)\s+\d+\s+\d+\s*", line)
+        if not row or row[1] not in PDF_FONTS or row.group(3,4,5) != ("no","no","no"):
+            raise ValueError(f"unverified disclosure font {' '.join(line.split())[:60]}")
+
+
+def painted_glyphs(svg):
+    """Bounding boxes of every glyph that Cairo paints. Reject faint, translucent or stacked glyphs."""
+    import re
+    link = "{http://www.w3.org/1999/xlink}href"
+    outlines = {}
+    for group in svg.iterfind(".//{*}defs//{*}g[@id]"):
+        points = [float(v) for path in group.iterfind("{*}path") for v in re.findall(r"-?\d+(?:\.\d+)?", path.get("d", ""))]
+        if points:
+            outlines["#"+group.get("id")] = (min(points[::2]), min(points[1::2]), max(points[::2]), max(points[1::2]))
+    boxes = []
+
+    def walk(node, fill, opacity):
+        if node.tag.endswith("}defs"):
+            return
+        fill = node.get("fill", fill)
+        opacity *= float(node.get("fill-opacity", "1"))*float(node.get("opacity", "1"))
+        if node.tag.endswith("}use") and node.get(link) in outlines:
+            rgb = re.fullmatch(r"rgb\(([\d.]+)%, ([\d.]+)%, ([\d.]+)%\)", fill or "")
+            if not rgb or opacity < .999 or node.get("transform") or contrast(
+                    [float(v)*2.55 for v in rgb.groups()]) < MIN_CONTRAST:
+                raise ValueError("low-contrast text on disclosure page")
+            x, y, box = float(node.get("x", "0")), float(node.get("y", "0")), outlines[node.get(link)]
+            boxes.append((box[1]+y, box[0]+x, box[3]+y, box[2]+x))
+        for child in node:
+            walk(child, fill, opacity)
+    walk(svg, None, 1.)
+    boxes.sort()
+    for i, (top, left, bottom, right) in enumerate(boxes):
+        for top2, left2, bottom2, right2 in boxes[i+1:]:
+            if top2 >= bottom:
+                break
+            shared = max(0, min(bottom,bottom2)-top2)*max(0, min(right,right2)-max(left,left2))
+            if shared > .35*min((bottom-top)*(right-left), (bottom2-top2)*(right2-left2)):
+                raise ValueError("overlapping glyphs on disclosure page")
+    return boxes
 
 
 def visible_pdf(path, expected):
@@ -226,10 +315,11 @@ def visible_pdf(path, expected):
     for page, items in required.items():
         for item,font in items:
             rgb = ImageColor.getrgb(font.get("color"))
-            if float(font.get("size")) < 12 or min(rgb)>220 or int(item.get("height"))<10:
+            if float(font.get("size")) < 12 or contrast(rgb) < MIN_CONTRAST or int(item.get("height"))<10:
                 raise ValueError("invisible PDF disclosure drawing")
         if not boxes[page]:
             raise ValueError("missing PDF disclosure coordinates")
+        check_fonts(render(["pdffonts","-f",page,"-l",page,str(path)]).decode("utf8","replace"))
 
         # Interpret the page content stream through Cairo. Reporters dedicate
         # these pages to text, with optional horizontal header/footer rules.
@@ -238,6 +328,10 @@ def visible_pdf(path, expected):
             svg = ET.fromstring(render(["pdftocairo","-svg","-f",page,"-l",page,str(path),"-"]))
         except ET.ParseError as exc:
             raise ValueError("invalid PDF paint stream") from exc
+        # Each painted glyph must also be extracted text, so nothing is drawn without being read.
+        shown = render(["pdftotext","-f",page,"-l",page,"-enc","UTF-8",str(path),"-"]).decode("utf8")
+        if len(painted_glyphs(svg)) != len("".join(shown.split())):
+            raise ValueError("painted glyphs differ from extracted disclosure text")
         low = min(box[1] for box in boxes[page])
         high = max(box[3] for box in boxes[page])
         for group in svg:

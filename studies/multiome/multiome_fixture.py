@@ -1,5 +1,6 @@
 """Reproducible, offline Wave 3A fixtures. Never create a live review."""
 from datetime import datetime, timezone
+import json
 import subprocess
 import sys
 import unittest
@@ -68,7 +69,7 @@ def blocked(action, reason):
     raise AssertionError(f"Expected block {reason}")
 
 
-def case(root, mod, tag, source=None):
+def case(root, mod, tag, source=None, tamper=False):
     run = root / tag
     run.mkdir()
     cfg = {"accession": mod, "modality": mod, "fixture": True, "ncbi_taxon_id": 9606,
@@ -89,11 +90,14 @@ def case(root, mod, tag, source=None):
     blocked(lambda: approve(run), "Decision must follow")
     save(q / "qc_decision.json", dict(dec, timestamp_utc=datetime.now(timezone.utc).isoformat()))
     approve(run)
-    gate = run / D / "design_gate.json"
-    design = load(gate)
-    save(gate, dict(design, residual_df=570))
-    blocked(lambda: model(run), "donor residual_df")
-    save(gate, design)
+    if tamper:  # a failed attempt blocks its run for good, so this run stops here
+        gate = run / D / "design_gate.json"
+        design = load(gate)
+        save(gate, dict(design, residual_df=570))
+        blocked(lambda: model(run), "donor residual_df")
+        save(gate, design)
+        blocked(lambda: model(run), "fresh output directory")
+        return run
     model(run)
     return run
 
@@ -145,7 +149,19 @@ def checks(run, mod, raw):
         require("Peak-only TMM" in info["normalization"], "Missing peak-only caveat")
     files = [canon, *q.glob("*.csv"), *q.glob("*.png"), *out.rglob("*.csv"), *out.glob("*.json"),
              *out.glob("*.mtx"), run / REV / "stage2_proposal.md"]
-    return {str(p.relative_to(run)): sha256(p) for p in files}
+    return {str(p.relative_to(run)): stable(p) for p in files}
+
+
+def stable(path):
+    """Hash an artifact. Numeric receipts drop only the hashes of the dated plan, which differ in every run."""
+    if path.name not in ("data_forensics.json", "conservation_ledger.json"):
+        return sha256(path)
+    doc = load(path)
+    for key in ("plan_sha256", "sha256"):
+        doc.pop(key, None)
+    for key in ("execution_plan.json", "04_results/conservation_ledger.json"):
+        doc.get("artifacts", {}).pop(key, None)
+    return json.dumps(doc, sort_keys=True)
 
 
 def review(run):
@@ -199,6 +215,7 @@ def exercise(root):
     blocked(lambda: case(root, "scatac", "two", root / "two.h5ad"), "no residual degrees of freedom")
     require(load(root / "two" / D / "design_gate.json")["residual_df"] == 0, "Cells inflated donor df")
     for mod in FORMATS:
+        case(root, mod, mod + "-tampered", tamper=True)
         first = case(root, mod, mod)
         hashes = checks(first, mod, raw)
         repeat = checks(case(root, mod, mod + "-repeat"), mod, raw)

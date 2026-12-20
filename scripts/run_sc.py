@@ -174,7 +174,6 @@ def approve(run):
     intake = load(d / "design_gate.json")["inputs"]
     require(intake["counts"]["sha256"] == sha256(raw) and intake["metadata"]["sha256"] == sha256(d / "obs.csv"),
             "Stale intake design")
-    integrity.register(run, "cell", dec["filter"])
     original = read_pair(raw)
     rna, prot = filter_pair(q, *original, dec, cfg["isotypes"])
     rna.obs.to_csv(q / "obs.csv", index=False)
@@ -192,6 +191,9 @@ def approve(run):
                                       "matrices": matrices})
     save(q / "qc_thresholds.json", dec["filter"])
     threshold = q / "threshold_gate.json"
+    # Every check on the decision and inputs passes before the one-time rule lock, so a rejected
+    # decision can be corrected and approved again.
+    integrity.register(run, "cell", dec["filter"])
     inputs = q / "model_inputs"
     inputs.mkdir()
     groups, skipped = pseudobulk(rna, cfg, inputs)
