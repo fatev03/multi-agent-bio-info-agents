@@ -54,6 +54,7 @@ from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from test_anchors import isolated_anchors
 import visual_gate as vg  # noqa: E402
 
 FIGURE_FIELDS = ("figure_id", "source_table", "source_sha256", "plot_script_sha256", "output_sha256",
@@ -211,10 +212,12 @@ def common(run: Path, accession: str, fixture: bool | None = None) -> None:
     if fixture is not None:
         plan["fixture"] = fixture
     write(run, "execution_plan.json", plan)
+    from scipy.stats import false_discovery_control
+    p = RNG.uniform(size=30)
     write(run, "04_results/differential_expression.csv",
           pd.DataFrame({"feature_id": [f"G{i}" for i in range(30)], "baseMean": RNG.uniform(5, 500, 30),
                         "log2FoldChange": RNG.normal(size=30), "lfcSE": RNG.uniform(.1, .5, 30),
-                        "pvalue": RNG.uniform(size=30), "padj": RNG.uniform(size=30)}).set_index("feature_id"))
+                        "pvalue": p, "padj": false_discovery_control(p)}).set_index("feature_id"))
     de = pd.read_csv(run / "04_results/differential_expression.csv", index_col="feature_id",dtype=str)
     write(run, "04_results/claims_table.csv", de.head(6))
 
@@ -768,6 +771,7 @@ def new_run(tmp: Path, name: str) -> Path:
     return run
 
 
+@isolated_anchors()
 def self_test() -> int:
     if shutil.which("pdftoppm") is None or shutil.which("pdfinfo") is None:
         print("ERROR: poppler (pdftoppm, pdfinfo) is required", file=sys.stderr)

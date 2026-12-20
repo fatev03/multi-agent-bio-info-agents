@@ -624,12 +624,14 @@ def main():
     if args.self_test and not args.command:
         sys.path.insert(0, str(ROOT / "studies/epigenomics"))
         from synthetic import exercise
-        if args.keep_test_dir:
-            args.keep_test_dir.mkdir(parents=True, exist_ok=False)
-            exercise(args.keep_test_dir.resolve())
-        else:
-            with tempfile.TemporaryDirectory(prefix="epigenomics-") as tmp:
-                exercise(Path(tmp))
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            if args.keep_test_dir:
+                args.keep_test_dir.mkdir(parents=True, exist_ok=False)
+                exercise(args.keep_test_dir.resolve())
+            else:
+                with tempfile.TemporaryDirectory(prefix="epigenomics-") as tmp:
+                    exercise(Path(tmp))
     elif args.command and not args.self_test and not args.keep_test_dir:
         phase(args)
     else:

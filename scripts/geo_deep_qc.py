@@ -60,7 +60,7 @@ def plot_ordination(pc, embedding, metadata, variance, plots, name):
     export(fig, plots, name)
 
 
-def empirical(qc, raw, metadata):
+def empirical(qc, raw, metadata, *, limit=500):
     """Write QC tables and figures before the model or the filter approval."""
     from importlib.metadata import version
 
@@ -146,7 +146,7 @@ def empirical(qc, raw, metadata):
         fig.colorbar(image, ax=ax, fraction=.05, shrink=.63)
     export(fig, plots, "sample_similarity")
 
-    top = variable.var(axis=1).sort_values(ascending=False, kind="stable").head(500).index
+    top = variable.var(axis=1).sort_values(ascending=False, kind="stable").head(limit).index
     profile = variable.loc[top].T
     (qc / "ordination_features.txt").write_text("\n".join(map(str, top)) + "\n")
     pca = PCA(n_components=2, svd_solver="full")

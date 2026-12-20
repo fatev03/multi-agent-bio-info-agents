@@ -577,7 +577,9 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
-        run_self_test()
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            run_self_test()
         return 0
     rc, report = validate(args.counts, args.meta, args.sample_col, args.condition_col,
                           None if args.no_batch else args.batch_col, args.thresholds_json,

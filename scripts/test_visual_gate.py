@@ -59,6 +59,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 import multiome_report  # noqa: E402
+from test_anchors import isolated_anchors
 import visual_gate as vg  # noqa: E402
 
 FIGURE_FIELDS = ("figure_id", "source_table", "source_sha256", "plot_script_sha256", "output_sha256",
@@ -1366,6 +1367,7 @@ def test_render_locks(tmp: Path) -> None:
         assert "do not decode" in str(state["visual_receipt"]["reasons"]), (mode, state)
 
 
+@isolated_anchors()
 def self_test() -> int:
     if shutil.which("pdftoppm") is None:
         print("ERROR: pdftoppm (poppler) is required to render report pages", file=sys.stderr)

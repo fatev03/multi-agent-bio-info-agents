@@ -57,7 +57,7 @@ def finding(code, detail, view="model", severity="SANITY_FAIL"):
     return dict(code=code, detail=str(detail), view=view, severity=severity)
 
 
-def scan(x, name, conditions=None, *, fixture=False, allowed=(), missing=False):
+def scan(x, name, conditions=None, *, fixture=False, allowed=(), missing=False, excluded_features=()):
     """Samples are columns. Pearson screening in blocks bounds memory for large cohorts."""
     import numpy as np
     issues = []
@@ -69,8 +69,12 @@ def scan(x, name, conditions=None, *, fixture=False, allowed=(), missing=False):
     values = x.to_numpy(dtype=float)
     # Multiplicative clones only. An additive offset changes the ratio and is out of scope.
     if missing and not np.isinf(values).any() and np.isnan(values).any():
-        for axis in (0, 1):
-            if (np.isfinite(values).sum(axis=axis) < 2).any() or (np.nanmax(values, axis) == np.nanmin(values, axis)).any():
+        # Only the locked raw protein matrix may contain rows already rejected
+        # by QC. Keep every observed raw value in the pairwise clone screen.
+        retained = values[~x.index.isin(excluded_features)]
+        for axis, matrix in ((0, values), (1, retained)):
+            if ((np.isfinite(matrix).sum(axis=axis) < 2).any() or
+                    (np.nanmax(matrix, axis) == np.nanmin(matrix, axis)).any()):
                 return issues + [finding("DEGENERATE", "Insufficient observed variation", name)]
         # Keep the missing mask intact. Compare each pair on their common observed support.
         for i, a in enumerate(values.T):
@@ -85,7 +89,7 @@ def scan(x, name, conditions=None, *, fixture=False, allowed=(), missing=False):
                     return issues + hits
         if conditions is not None and conditions.nunique() > 1:
             means = x.T.groupby(conditions, observed=True).mean().T
-            issues.extend(scan(means, name, fixture=True, missing=True))
+            issues.extend(scan(means, name, fixture=True, missing=True, excluded_features=excluded_features))
         return issues
     if not np.isfinite(values).all():
         return issues + [finding("NONFINITE", "Non-finite measurement", name)]
@@ -185,11 +189,14 @@ def anchor(run):
     try:
         base = Path(os.environ.get("BIOINFO_ANCHORS", Path.home()/".local/state/bioinfo/attempts"))
         require(base.is_absolute() and ".." not in base.parts, "unsafe commitment root")
+        trusted = run.resolve(strict=True)
+        run_stat = trusted.stat()
         current = Path(base.anchor)
         for part in base.parts[1:]:
             current /= part
             try:
-                mode = current.lstat().st_mode
+                info = current.lstat()
+                mode = info.st_mode
             except FileNotFoundError:
                 continue
             if stat.S_ISLNK(mode):
@@ -201,11 +208,14 @@ def anchor(run):
                 current = Path("/private")/part
             else:
                 require(stat.S_ISDIR(mode), "invalid commitment directory")
-        require(not current.is_relative_to(run.resolve()), "unsafe commitment root")
+            require(not os.path.samestat(run_stat, current.stat() if stat.S_ISLNK(mode) else info),
+                    "unsafe commitment root alias")
+        folded = Path(str(current.resolve()).casefold())
+        require(not folded.is_relative_to(Path(str(trusted).casefold())), "unsafe commitment root")
         folder = vg.safe_path(current, vg.canonical_sha256(str(run.resolve())))
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         return folder
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         vg._mark(run, MARK, [str(exc)], {})
         raise ValueError(f"SANITY_FAIL unsafe commitment root: {exc}") from exc
 
@@ -362,7 +372,7 @@ def declare(run, axes, sources, matrices, **parameters):
     if "exclude_samples" in plan:
         require(plan["exclude_samples"] == parameters.get("excluded", {}), "exclusions differ from execution plan")
     paths = [p.relative_to(run).as_posix() for p in sources]
-    for key in (Q+"/qc_empirical.json", Q+"/qc_decision.json", Q+"/model_config.json", D+"/study_config.json", D+"/manifest.json"):
+    for key in (Q+"/qc_empirical.json", Q+"/qc_decision.json", Q+"/model_config.json", Q+"/deep_qc_summary.json", D+"/study_config.json", D+"/manifest.json"):
         if (run/key).is_file():
             paths.append(key)
     if (run/Q/"qc_decision.json").is_file() and "thresholds" in parameters:
@@ -653,8 +663,12 @@ def inspect_inputs(run, plan, findings):
         elif config["kind"] == "cell":
             donors = table((run/key).with_name("donors.csv"), True).set_index("donor")
             conditions = donors.loc[x.columns, "condition"]
+        protein = plan.get("rule_registry", {}).get("kind") == "protein"
+        excluded = ()
+        if protein and key == config["matrices"][0]:
+            excluded = read(run, LOCK)["axes"]["features"]["excluded"]
         findings.extend(scan(x, key, conditions, fixture=fixture, allowed=allowed,
-                             missing=plan.get("rule_registry", {}).get("kind") == "protein"))
+                             missing=protein, excluded_features=excluded))
     for path in [run/OUT/"integration_audit.json", run/Q/"diagnostics/report.json"]:
         if path.is_file():
             findings.extend(vg.load_receipt_file(path)["findings"])
@@ -832,6 +846,11 @@ def validate_primary_results(run, plan, axes, result=None):
                     require(math.isfinite(effect), "nonfinite effect")
                     if effect:
                         signs.setdefault(key, set()).add(effect > 0)
+            if not missing.intersection(("p", "pvalue", "p_value", "padj", "fdr")):
+                raw = [float(v) for k,v in row.items() if k.lower() in ("p","pvalue","p_value")]
+                adjusted = [float(v) for k,v in row.items() if k.lower() in ("padj","fdr")]
+                if raw and adjusted:
+                    require(adjusted[0] >= raw[0] - 1e-12, "adjusted probability below raw p-value")
             if float(row.get("direction_concordance", 1)) < 1:
                 discordant.add(key)
         require(sum(k.lower() in ("p", "pvalue", "p_value") for k in values)==1,
@@ -1034,7 +1053,7 @@ def check(run, *, fixture=False, expected=None, staging=None):
         required_counts(read(run, SUMMARY), axes)
         require(not os.path.lexists(run/"SANITY_FAIL.json"), "diagnostics blocked")
         require(result["artifacts"] == {**result_tables(run), **{k: digest(run, k) for k in (PLAN, SUMMARY, LEDGER)}},
-                "artifact hashes changed")
+                "Reviewed evidence changed: artifact hashes changed")
         from audit_claims import numeric_errors
         errors = numeric_errors(run, staging=staging)
         require(not errors, " / ".join(errors[:5]))
@@ -1273,7 +1292,7 @@ def declare_integration(run, doc, decision, fixture, views):
     paths = sorted(folder.glob("*.matrix.csv"))
     axes = integration_evidence(run,doc,decision,views)
     require(read(run,PLAN).get("fixture",False) is fixture, "integration fixture mismatch")
-    declare(run, axes, [*folder.glob("*.csv"), run/OUT/"harmonized_manifest_locked.json"],
+    declare(run, axes, [*folder.glob("*.csv"), run/OUT/"harmonized_manifest_locked.json", run/OUT/"integration_audit.json"],
             [p.relative_to(run).as_posix() for p in paths], kind="integration", regime=doc["regime"], decision=decision)
 
 

@@ -2252,7 +2252,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
-        return self_test()
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            return self_test()
     if not args.command or not args.run_dir:
         ap.error("choose status, verify or attest with --run-dir, or --self-test")
     run = args.run_dir.resolve()

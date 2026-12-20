@@ -79,6 +79,14 @@ def visible_html(source, expected):
     import re
     from html.parser import HTMLParser
 
+    # HTMLParser accepts some non-browser comment endings. Require canonical
+    # comments and remove them before looking for the one disclosure block.
+    if re.search(r"--(?:\s+|!)>", source):
+        raise ValueError("ambiguous HTML comment terminator")
+    source = re.sub(r"<!--(?:(?!--).)*-->", "", source, flags=re.S)
+    if "<!--" in source or "-->" in source:
+        raise ValueError("malformed HTML comment")
+
     class Disclosure(HTMLParser):
         def __init__(self):
             super().__init__()
@@ -92,6 +100,7 @@ def visible_html(source, expected):
             attrs = dict(attrs)
             if tag in ("script", "link", "iframe", "object") or any(k.startswith("on") for k in attrs):
                 raise ValueError("dynamic disclosure styling")
+            self.styles.append(attrs.get("style") or "")
             if tag in ("meta", "br", "img", "hr", "input", "source"):
                 return
             if "pre" in self.stack:
@@ -99,7 +108,6 @@ def visible_html(source, expected):
             if tag in ("html", "body", "pre"):
                 if set(attrs) - {"style","lang","class","id","dir"}:
                     raise ValueError("hidden disclosure")
-                self.styles.append(attrs.get("style") or "")
             if tag == "pre":
                 if self.stack not in (["html"], ["html","body"], ["body"], []):
                     raise ValueError("unverified disclosure ancestor")
@@ -142,6 +150,8 @@ def visible_html(source, expected):
 def visible_pdf(path, expected):
     """Poppler interprets graphics state, transforms and Tr. Never request hidden text."""
     import io
+    import math
+    import re
     import subprocess
     import xml.etree.ElementTree as ET
 
@@ -179,21 +189,92 @@ def visible_pdf(path, expected):
         for left,right,page,item,font in spans:
             if right > pos and left < start:
                 required.setdefault(page, set()).add((item,font))
+    # Compare against a second, word-level representation. The same disclosure
+    # must occur on the same pages even if Poppler wraps a long identifier.
+    bbox = render(["pdftotext","-bbox-layout",str(path),"-"])
+    try:
+        layout = ET.fromstring(bbox)
+    except ET.ParseError as exc:
+        raise ValueError("invalid PDF word layout") from exc
+    words, stream, offset = [], [], 0
+    for index, node in enumerate(layout.findall(".//{*}page"),1):
+        if str(index) not in required:
+            continue
+        for word in node.iterfind(".//{*}word"):
+            token = "".join((word.text or "").split())
+            if token:
+                words.append((offset,offset+len(token),str(index),word))
+                stream.append(token)
+                offset += len(token)
+    stream = "".join(stream)
+    boxes = {page:[] for page in required}
+    start = cursor = 0
+    for line in expected.splitlines():
+        token = "".join(line.split())
+        if not token:
+            continue
+        pos = stream.find(token,start)
+        if pos < 0:
+            raise ValueError("missing disclosure word in PDF layout")
+        start = pos+len(token)
+        while cursor < len(words) and words[cursor][0] < start:
+            _,end,page,word = words[cursor]
+            if end > pos:
+                boxes[page].append(tuple(float(word.get(k)) for k in ("xMin","yMin","xMax","yMax")))
+            cursor += 1
+
     for page, items in required.items():
+        for item,font in items:
+            rgb = ImageColor.getrgb(font.get("color"))
+            if float(font.get("size")) < 12 or min(rgb)>220 or int(item.get("height"))<10:
+                raise ValueError("invisible PDF disclosure drawing")
+        if not boxes[page]:
+            raise ValueError("missing PDF disclosure coordinates")
+
+        # Interpret the page content stream through Cairo. Reporters dedicate
+        # these pages to text, with optional horizontal header/footer rules.
+        # Reject body paint even if a grey mask supplies plausible raster ink.
+        try:
+            svg = ET.fromstring(render(["pdftocairo","-svg","-f",page,"-l",page,str(path),"-"]))
+        except ET.ParseError as exc:
+            raise ValueError("invalid PDF paint stream") from exc
+        low = min(box[1] for box in boxes[page])
+        high = max(box[3] for box in boxes[page])
+        for group in svg:
+            if group.tag.endswith("}defs"):
+                continue
+            for node in group.iter():
+                tag = node.tag.split("}")[-1]
+                if tag == "g":
+                    continue
+                if tag == "use" and node.get("{http://www.w3.org/1999/xlink}href","").startswith("#glyph"):
+                    continue
+                if tag == "path":
+                    path_data = node.get("d","")
+                    coords = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?",path_data)]
+                    matrix = node.get("transform","matrix(1,0,0,1,0,0)")
+                    if not re.fullmatch(r"matrix\([0-9., \-]+\)",matrix):
+                        raise ValueError("unverified disclosure transform")
+                    a,b,c,d,tx,ty = map(float,matrix[7:-1].split(","))
+                    ys = [b*x+d*y+ty for x,y in zip(coords[::2],coords[1::2])]
+                    stroke = float(node.get("stroke-width","0"))*math.hypot(b,d)
+                    if (ys and re.fullmatch(r"[MLZ0-9. \-]+",path_data) and max(ys)-min(ys)+stroke <= 4
+                            and (max(ys)+stroke+2 < low or min(ys)-stroke-2 > high)):
+                        continue
+                raise ValueError("non-text paint on disclosure region")
+
         data = render(["pdftoppm","-f",page,"-l",page,"-singlefile","-r","144","-gray",str(path)])
         with Image.open(io.BytesIO(data)) as raster:
-            for item,font in items:
-                x,y,w,h = (int(item.get(k)) for k in ("left","top","width","height"))
-                rgb = ImageColor.getrgb(font.get("color"))
-                if (float(font.get("size")) < 12 or min(rgb)>220 or h<10 or w<2 or
-                        x<0 or y<0 or x+w>raster.width or y+h>raster.height):
-                    raise ValueError("invisible PDF disclosure drawing")
-                crop = raster.crop((x,y,x+w,y+h))
-                histogram = crop.histogram()
-                background = max(range(256),key=histogram.__getitem__)
-                ink = sum(n for i,n in enumerate(histogram) if abs(i-background)>55)
-                if ink < max(4,w*h*.012):
-                    raise ValueError("no visible PDF disclosure ink")
+            for left,top,right,bottom in boxes[page]:
+                x,y = math.floor(2*left),math.floor(2*top)
+                x2,y2 = math.ceil(2*right),math.ceil(2*bottom)
+                if x<0 or y<0 or x2>raster.width or y2>raster.height or x2<=x or y2<=y:
+                    raise ValueError("off-page disclosure word")
+                histogram = raster.crop((x,y,x2,y2)).histogram()
+                # Generated disclosures use dark glyphs on white. Require both
+                # foreground and paper within each individual word or value.
+                if sum(histogram[:175]) < max(3,(x2-x)*.35) or sum(histogram[225:]) < (x2-x):
+                    raise ValueError("no visible ink for PDF disclosure word")
 
 
 def report_prose(path, media, expected):

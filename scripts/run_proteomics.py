@@ -845,12 +845,14 @@ def main():
     if args.self_test and not args.command:
         sys.path.insert(0, str(ROOT / "studies/proteomics"))
         from synthetic import exercise
-        if args.keep_test_dir:
-            args.keep_test_dir.mkdir(parents=True, exist_ok=False)
-            exercise(args.keep_test_dir.resolve(), args.with_peptides)
-        else:
-            with tempfile.TemporaryDirectory(prefix="proteomics-") as tmp:
-                exercise(Path(tmp), args.with_peptides)
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            if args.keep_test_dir:
+                args.keep_test_dir.mkdir(parents=True, exist_ok=False)
+                exercise(args.keep_test_dir.resolve(), args.with_peptides)
+            else:
+                with tempfile.TemporaryDirectory(prefix="proteomics-") as tmp:
+                    exercise(Path(tmp), args.with_peptides)
     elif args.command and not (args.self_test or args.keep_test_dir or args.with_peptides):
         phase(args)
     else:

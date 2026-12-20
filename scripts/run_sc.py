@@ -468,13 +468,15 @@ def main():
     args = parser.parse_args()
     if args.self_test and not args.command:
         from synthetic import exercise
-        if args.keep_test_dir:
-            args.keep_test_dir.mkdir(parents=True)
-            exercise(args.keep_test_dir.resolve())
-        else:
-            with tempfile.TemporaryDirectory(prefix="sc-test-") as tmp:
-                exercise(Path(tmp))
-        return
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            if args.keep_test_dir:
+                args.keep_test_dir.mkdir(parents=True)
+                exercise(args.keep_test_dir.resolve())
+            else:
+                with tempfile.TemporaryDirectory(prefix="sc-test-") as tmp:
+                    exercise(Path(tmp))
+            return
     if not args.command or args.self_test or args.keep_test_dir:
         parser.error("Choose a phase or --self-test")
     run = args.run_dir.resolve()

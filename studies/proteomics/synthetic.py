@@ -102,7 +102,14 @@ def parquet_case(folder, cfg, source):
     data = pd.read_csv(source, sep="\t")
     extra = data.loc[data.Run == "S1"].copy()
     extra["Run"] = "S7"
-    extra.loc[extra.index[::3], "PG.MaxLFQ"] = np.nan
+    # Simulate a distinct failed injection. All precursors of a protein share
+    # its measured abundance. Drop whole groups, not one redundant copy each.
+    group = pd.factorize(extra["Protein.Group"])[0]
+    response = np.random.default_rng(20261213).lognormal(0, .3, group.max()+1)[group]
+    for col in ("PG.MaxLFQ", "Precursor.Quantity"):
+        if col in extra:
+            extra[col] *= response
+            extra.loc[group % 3 == 0, col] = np.nan
     data = pd.concat([data, extra], ignore_index=True)
     data["Decoy"] = data.Decoy.astype(bool)
     source = folder / "report.parquet"

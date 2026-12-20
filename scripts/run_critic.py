@@ -1542,7 +1542,9 @@ def main() -> int:
 
     schema_path = Path(args.schema).resolve()
     if args.self_test:
-        return run_self_test(schema_path)
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            return run_self_test(schema_path)
 
     if not args.run_dir:
         print("ERROR: --run-dir is required unless --self-test is set.", file=sys.stderr)

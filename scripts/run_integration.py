@@ -769,12 +769,14 @@ def main():
     elif args.self_test:
         sys.path.insert(0, str(ROOT/"studies/integration"))
         from synthetic import exercise
-        if args.keep_test_dir:
-            args.keep_test_dir.mkdir(parents=True)
-            exercise(args.keep_test_dir.resolve())
-        else:
-            with tempfile.TemporaryDirectory(prefix="stage3-") as tmp:
-                exercise(Path(tmp))
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            if args.keep_test_dir:
+                args.keep_test_dir.mkdir(parents=True)
+                exercise(args.keep_test_dir.resolve())
+            else:
+                with tempfile.TemporaryDirectory(prefix="stage3-") as tmp:
+                    exercise(Path(tmp))
     elif args.command=="scout":
         path = args.candidates
         rows = read(path) if path.suffix==".json" else stats.table(path, True).to_dict("records")

@@ -1381,7 +1381,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
-        return _self_test()
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            return _self_test()
     if not args.run_dir:
         ap.error("--run-dir is required unless --self-test is given")
     report = validate(args.run_dir, args.project_root.resolve(), args.fixture, args.check_engine)

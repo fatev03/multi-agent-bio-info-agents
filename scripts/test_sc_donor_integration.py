@@ -44,6 +44,11 @@ TMP = tempfile.TemporaryDirectory(prefix="donor-views-")
 BUILT = {}
 
 
+def setUpModule():
+    from test_anchors import isolated_anchors
+    unittest.enterModuleContext(isolated_anchors())
+
+
 def tearDownModule():
     TMP.cleanup()
 

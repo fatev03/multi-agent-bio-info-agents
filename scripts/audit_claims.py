@@ -675,6 +675,39 @@ def rounded_number(token, actual, operator=None):
     return abs(actual-value) <= Decimal(".5").scaleb((token["exp"] or 0)-token["dec"])
 
 
+_CARDINAL = {word: i for i, word in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+    "sixteen seventeen eighteen nineteen".split())}
+_CARDINAL.update({word: i*10 for i,word in enumerate(
+    "twenty thirty forty fifty sixty seventy eighty ninety".split(),2)})
+_PART = "(?:"+"|".join(_CARDINAL)+"|hundred|thousand)"
+_WORD_COUNT = re.compile(rf"(?<![\w-]){_PART}(?:[ -](?:and )?{_PART})*(?![\w-])", re.I)
+
+
+def cardinal_counts(text):
+    """Normalize English cardinals in count assertions before applying the digit rules."""
+    def convert(match):
+        # Bind a cardinal to a count noun, not a later unrelated noun in
+        # phrases such as "one folder per fitted cell type".
+        after = text[match.end():]
+        target = re.match(r"\s+((?:[a-z-]+\s+)*?)(?:donors?|samples?|genes?|proteins?|peaks?|"
+                          r"features?|cells?|attempts?|models?|hits?|degs?)\b",after,re.I)
+        if not target or re.search(r"\b(?:per|for|to|of|with|across|and|in)\b",target[1],re.I):
+            if not _TYPED.search(text[:match.start()]):
+                return match[0]
+        total = group = 0
+        for word in re.split(r"[ -]",match[0].lower()):
+            if word == "hundred":
+                group = max(group,1)*100
+            elif word == "thousand":
+                total += max(group,1)*1000
+                group = 0
+            elif word != "and":
+                group += _CARDINAL[word]
+        return str(total+group)
+    return _WORD_COUNT.sub(convert,text)
+
+
 def numeric_errors(run, embedded=(), *, staging=None):
     """Check proposals and subsequent interpretation against frozen artifacts only."""
     import data_forensics as df
@@ -694,6 +727,14 @@ def numeric_errors(run, embedded=(), *, staging=None):
     summary = df.read(run, df.SUMMARY)
     per_group = list(summary.get("biological_units_per_condition", {}).values())
     passing_pct = [100 * result["passing"]/result["features_tested"]] if result["features_tested"] else []
+    def claim_fields(row):
+        # A text column can carry a claim under any name. Keep identifiers,
+        # source keys and scalar measurements separate from prose.
+        identifiers = {"id","symbol","donor","sample","cell","source_table","metric_key",
+                       "citation_keys","gene","protein","peak","feature"}
+        return [k for k,v in row.items() if v and fnum(v) is None
+                and k.lower() not in identifiers and not k.lower().endswith("_id")]
+
     index = defaultdict(list)
     by_feature = defaultdict(list)
     for path in result["artifacts"]:
@@ -702,7 +743,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
         if not path.startswith("04_results/") or Path(path).suffix not in (".csv", ".tsv"):
             continue
         for row in df.rows(run/path):
-            if any(re.search(r"(?:^|[ _-])(text|claims?|statements?|notes?|narrative|prose)$", k, re.I) for k in row):
+            if any(re.search(r"(?:^|[ _-])(text|claims?|statements?|notes?|narrative|prose)$",k,re.I)
+                   or _NUM.search(row[k]) or _WORD_COUNT.search(row[k]) for k in claim_fields(row)):
                 continue  # a claim-bearing row cannot supply its own proof
             record = {}
             for key, value in row.items():
@@ -725,7 +767,13 @@ def numeric_errors(run, embedded=(), *, staging=None):
     flow = attrition.get("flow", {})
     aliases = dict(genes="features", proteins="features", peaks="features", models="attempts")
     counts["attempts"] = result["attempts"]
-    units = re.compile(r"\s+((?:[a-z-]+\s+)*?)(donors?|samples?|features?|genes?|proteins?|peaks?|cells?|attempts?|models?)\b", re.I)
+    aliases.update(degs="features", hits="features")
+    units = re.compile(r"\s+((?:[a-z-]+\s+)*?)(donors?|samples?|features?|genes?|proteins?|peaks?|cells?|attempts?|models?|degs?|hits?)\b", re.I)
+
+    plan = df.read(run,df.PLAN)
+    inputs = plan["numeric_integrity"]["inputs"]
+    audit_path = "04_results/integration_audit.json"
+    integration = df.read(run,audit_path) if audit_path in inputs else None
 
     def projections():
         """Exact typed rows emitted by reporters. A changed cell leaves the row subject to audit."""
@@ -736,6 +784,22 @@ def numeric_errors(run, embedded=(), *, staging=None):
         if "residual_df" in design:
             yield f"{design['residual_df']} residual degrees of freedom"
             yield f"Filtered donor residual df {design['residual_df']}."
+        if plan.get("runner") == "scripts/run_geo.py":
+            deep = df.Q+"/deep_qc_summary.json"
+            if deep in inputs:
+                qc = df.read(run,deep)
+                n = min(plan["ordination_limit"], qc["similarity_features"])
+                if n == qc["ordination_features"]:
+                    yield f"top {n} variable features from that set"
+                    yield "variable genes detected in at least two libraries"
+            limit = plan.get("dispersion_warning_df")
+            runtime = df.OUT+"/runtime.json"
+            if limit == 3 and design.get("residual_df", math.inf) <= limit and runtime in result["artifacts"]:
+                # PyDESeq2 emits this literal for residual df <= 3, including equality.
+                warning = (f"As the residual degrees of freedom is less than {limit}, the distribution "
+                           "of log dispersions is especially asymmetric and likely to be poorly estimated by the MAD.")
+                if warning in df.read(run,runtime).get("model_warnings",[]):
+                    yield warning
         if flow:
             yield f"QC flow {flow}."
             yield f"Fits {summary.get('fits',{})}"
@@ -753,6 +817,16 @@ def numeric_errors(run, embedded=(), *, staging=None):
             for name,check in summary["sensitivity"].items():
                 yield sensitivity_text(name,check)
             yield f"{len(axes['samples']['excluded'])} excluded after intake."
+            unit_counts = ", ".join(f"{k} ({v})" for k,v in summary["biological_units_per_condition"].items())
+            minimum = min(int(r["residual_df"]) for r in df.rows(run/df.OUT/"differential_expression.csv"))
+            yield f"with biological units by condition of {unit_counts}."
+            yield f"The minimum residual degrees of freedom among fitted proteins is {minimum}."
+            yield f"Excluded {len(axes['samples']['excluded'])}."
+            yield f"Minimum observed fraction {thresholds['min_completeness']:.0%}, minimum per contrast group {thresholds['min_per_group']}."
+            yield f"{design['residual_df']} design residual df."
+            yield f"{result['passing']:,} of {result['features_tested']:,} groups had BH-adjusted p-values below 0.05."
+            for page in range(1,6):
+                yield f"BULK PROTEOMICS / {page:02d}"
             yield "precursor/protein q-value evidence (both <= 0.01)"
             yield "half-normal of scale 0.3 SD (seed 1729)"
         if "blacklist_audited" in summary:
@@ -766,6 +840,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
             yield f"{min(cohort.values())} biological units in the smallest condition ({units_text})"
             yield f"{min(cohort.values())} donor cell lines per condition ({units_text})"
         if "library_min_millions" in summary:
+            if counts["donors"] == 4 and counts["samples"] == 8:
+                yield "Four donors contributed one sample each per condition."
             yield f"{counts['donors']} {counts['samples']} {axes['features']['N_input']:,} Independent donors Sequencing runs Source genes"
             yield f"Library totals span {summary['library_min_millions']:.2f} to {summary['library_max_millions']:.2f} million estimated counts."
             yield f"{summary['all_zero_source']:,} genes are zero in all eight samples."
@@ -801,7 +877,25 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 doc = locked["manifest"]
                 yield parent_label(doc["upstream_runs"])
                 yield f"Regime {doc['regime']} with {doc['engine']} {doc['engine_version']}."
-                yield integration_narrative(locked,summary)[1]
+                yield from integration_narrative(locked,summary)[1:]
+                yield f"{doc['engine']} {doc['engine_version']}"
+                yield f"{attrition['common']:,} common {attrition['common_unit']}"
+                if integration:
+                    yield (f"Maximum to minimum variance ratio {integration['total_variance_ratio']:.2f}. "
+                           f"Feature count ratio {integration['features_ratio']:.2f}.")
+                    for item in integration["findings"]:
+                        yield f"{item['view']} / {item['code']}. {item['detail']}"
+                    for label, row in views.items():
+                        detail = f" / {row['unmatched']} unmatched donors" if "unmatched" in row else ""
+                        yield f"{label} / {row['retained']:,} of {row['input']:,} features retained{detail}"
+                        removed = [f"{n} {k.replace('_',' ')}" for k,n in row.get("reasons",{}).items() if k != "eligible"]
+                        if removed:
+                            yield "Excluded rows by reason. "+", ".join(removed)+"."
+                    yield f"STAGE 3 / REGIME {doc['regime']}"
+                    for gate in (run/"05_review").glob("critic_gate_stage3_r*.json"):
+                        yield f"Gate B round {df.read(run,gate.relative_to(run).as_posix())['round']}."
+                    for page in range(1,5):
+                        yield f"INTEGRATION / {page:02d}"
             else:
                 yield f"{len(views)} parent studies"
             yield f"{attrition['common']:,} shared {attrition['common_unit']}"
@@ -818,6 +912,21 @@ def numeric_errors(run, embedded=(), *, staging=None):
         for name in df.read(run,df.PLAN)["numeric_integrity"]["inputs"]:
             if name.endswith("qc_empirical.json"):
                 emp = df.read(run,name)
+                if "identification_filters" in emp and summary.get("modality") == "proteomics":
+                    filt = emp["identification_filters"]
+                    yield (f"{filt['input_rows']:,} source rows. {filt['flagged_or_decoy']:,} flagged rows excluded. "
+                           f"{filt['retained_rows']:,} rows passed identification filters. Precursor and protein group FDR "
+                           "cutoffs were at most 1%.")
+                    yield (f"{emp['sample_count']} samples across {emp['biological_units']} biological units. "
+                           f"{emp['source_feature_count']:,} protein groups before completeness filtering. "
+                           f"{emp['missing_fraction']:.1%} missing ({emp['zeros']} zeros and {emp['na_entries']} absent values).")
+                    rho = emp["intensity_missingness_spearman"]
+                    if rho is not None:
+                        yield f"Spearman correlation between observed mean log2 intensity and missing fraction was {rho:.3f}."
+                    yield f"{emp['all_missing_groups']} groups with no positive observations"
+                    fractions = emp["missing_by_sample"].values()
+                    yield f"Missingness ranged from {min(fractions):.1%} to {max(fractions):.1%} across samples."
+                    yield f"Observed {emp['missing_entries']} missing values."
                 if "doublet_scored" in emp:
                     yield f"Doublet scores supplied {emp['doublet_scored']}."
                 if "blacklist_audited" in summary:
@@ -848,6 +957,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
     def inspect(text, label, fid="", source="", extra=()):
         for pattern in exact:
             text = pattern.sub(" ",text)
+        if excluded and re.search(r"\b(no|zero|0)\b[^.\n]{0,20}\bexclu|\ball (samples|donors) (were )?retained",text,re.I):
+            errors.append(f"{label} contradicts exclusions")
 
         text = re.sub(r"(?m)^\s*Evidence SHA-256\s*/\s*[0-9a-f]{24}\s+\d+\s*$","",text)
         text = re.sub(r"(?m)^\s*\d+\.\s+","",text)
@@ -868,6 +979,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
         text = _POW.sub(lambda m: m["m"]+"e"+str(_ival(m["e"])), text)
         text = _POW10.sub(lambda m: "1e"+str(_ival(m["e"])), text)
         for sentence in re.split(r"(?<=[.!?])\s+|\n|;", text):
+            if re.search(r"\b(?:donors?|samples?|genes?|proteins?|peaks?|features?|cells?|attempts?|models?|hits?|degs?)\b",sentence,re.I):
+                sentence = cardinal_counts(sentence)
             features = {word.strip(".") for word in re.findall(r"[\w.-]+", sentence)} & by_feature.keys()
             if fid:
                 if features - {fid}:
@@ -924,6 +1037,11 @@ def numeric_errors(run, embedded=(), *, staging=None):
                         # Do not let the previous count's stage carry across a clause boundary.
                         clause = re.split(r"[,;:]|\b(?:and|but|or|with|of)\b|\d+", prefix, flags=re.I)[-1]
                         context = (clause+" "+(unit[1] if unit else "")).lower()
+                        tail = re.split(r"[,;:]|\b(?:and|but|or|with|of)\b|\d+", following, flags=re.I)[0]
+                        assertion = context+" "+tail.lower()
+                        significant = (key == "features" and (
+                            (unit and unit[2].lower() in ("deg","degs","hit","hits")) or
+                            re.search(r"\b(?:significant|differentially\s+expressed|de|fdr|bh[- ]adjusted|pass(?:ed|ing)?\s+(?:the\s+)?bh)\b", assertion)))
                         if unit:
                             post = re.match(r"\s+(?:(?:were|are)\s+)?(tested|excluded|retained|analyzed|ingested)\b",
                                             suffix[unit.end():], re.I)
@@ -932,7 +1050,14 @@ def numeric_errors(run, embedded=(), *, staging=None):
                         stages = [bool(re.search(pattern, context)) for pattern in (
                             r"\b(input|ingested|original|initial)\b", r"\btested\b",
                             r"\bexcluded\b", r"\b(retained|analyzed)\b")]
-                        if sum(stages) > 1:
+                        removal = re.search(r"\b(?:excluded|removed|dropped|filtered|discarded|removal|exclusion)\b",assertion)
+                        if significant and removal:
+                            pool = []
+                        elif significant:
+                            pool = [result["passing"]]
+                        elif removal:
+                            pool = [len(axes[key]["excluded"])]
+                        elif sum(stages) > 1:
                             pool = []
                         elif stages[0]:
                             pool = [axes[key]["N_input"]]
@@ -989,12 +1114,24 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 for key,reason in axes[axis]["excluded"].items()]
     disclosure = "## "+df.report(run)
 
+    # A sample ID in a verified intake statistic is not a disclosure of why
+    # it was removed. It cannot satisfy a required exclusion mention either.
+    intake_stat = None
+    empirical_path = df.Q+"/qc_empirical.json"
+    if summary.get("modality") == "proteomics" and empirical_path in inputs:
+        fractions = df.read(run,empirical_path).get("missing_by_sample")
+        if fractions:
+            worst = max(fractions,key=fractions.get)
+            intake_stat = re.compile(rf"(?<!\w){re.escape(worst)}\s+had\s+the\s+largest\s+missing\s+fraction\.")
+
     def narrative(text, name, required=True, fid="", source="", extra=()):
         if not isinstance(text, str):
             errors.append(f"{name} malformed narrative")
             return
         supplied = disclosure in text
         text = text.replace(disclosure, "")
+        if intake_stat:
+            text = intake_stat.sub(" ",text)
         for axis,key,reason in excluded:
             pattern = rf"(?<!\w){re.escape(key)}(?!\w)"
             mentions = [line for line in text.splitlines() if re.search(pattern,line)
@@ -1003,15 +1140,18 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 errors.append(f"{name} omitted exclusion {key}")
             for line in mentions:
                 valid = rf"\bexcluded\s+(?:{axis}\s+)?{pattern}\s*\({re.escape(reason)}\)"
-                if re.search(pattern, re.sub(valid, "", line, flags=re.I)):
+                if re.search(pattern, re.sub(valid+r"(?=\s*(?:$|[.,;:!?]))", "", line, flags=re.I)):
                     errors.append(f"{name} missing exclusion reason for {key}")
-        if excluded and re.search(r"\b(no|zero|0)\b[^.\n]{0,20}\bexclu|\ball (samples|donors) (were )?retained",text,re.I):
-            errors.append(f"{name} contradicts exclusions")
         for match in re.finditer(r"\bexcluded\s+(sample|donor|feature|cell)\s+([^\s()]+)", text, re.I):
             axis, key = match[1].lower()+"s", match[2].rstrip(".,;")
             reason = axes.get(axis, {}).get("excluded", {}).get(key)
-            if reason is None or not text[match.end():].lstrip().startswith(f"({reason})"):
+            if reason is None or not re.match(rf"\s*\({re.escape(reason)}\)(?=\s*(?:$|[.,;:!?]))",
+                                              text[match.end():],re.M):
                 errors.append(f"{name} missing or invalid exclusion reason for {key}")
+        for match in re.finditer(r"\b(donor|sample|feature|cell)\s+(?!(?:was|is|were|has)\b)([^\s(),;:]+)\s+(?:(?:was|is|has been)\s+)?(?:excluded|removed|dropped|filtered)\b",text,re.I):
+            axis, key = match[1].lower()+"s", match[2].rstrip(".,;")
+            if key not in axes.get(axis, {}).get("excluded", {}):
+                errors.append(f"{name} false exclusion of {key}")
         for axis,key,reason in excluded:
             text = text.replace(f"Excluded {axis} {key} ({reason})","")
         inspect(text, name, fid, source, extra)
@@ -1021,6 +1161,11 @@ def numeric_errors(run, embedded=(), *, staging=None):
         if path.suffix.lower() in (".html",".htm"):
             from numeric_report import html_text
             text = html_text(text).replace(df.report(run),"")
+        if integration and path.name == "integration_audit.md":
+            from stats_diagnostics import markdown
+            if text != markdown(integration):
+                errors.append("integration_audit.md differs from locked diagnostic values")
+            continue
         narrative(text, path.name, bool(re.search("proposal|interpretation|summary|rebuttal|narrative",path.name,re.I)))
     for label, prose in embedded:
         narrative(prose, label, False)
@@ -1041,9 +1186,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 continue
             name = path.name
             for row in df.rows(df.vg.safe_path(run, path.relative_to(run).as_posix())):
-                fields = [k for k in row if re.search(
-                    r"(?:^|[ _-])(text|claims?|statements?|notes?|summary|narrative|caveats?|prose|interpretation|conclusion)$",
-                    k,re.I) and row[k]]
+                fields = claim_fields(row)
                 if not fields and path != out/"scientific_claims.csv":
                     continue
                 source = row.get("source_table", "")
@@ -1428,7 +1571,9 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
-        self_test()
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            self_test()
         return 0
     if not a.run_dir:
         ap.error("--run-dir required")

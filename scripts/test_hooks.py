@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from test_anchors import isolated_anchors
 import visual_gate  # noqa: E402  (stdlib only)
 
 HOOKS = ROOT / ".claude" / "hooks"
@@ -519,6 +520,7 @@ def test_arcade_release() -> None:
             assert agent_arcade.handoff_state(handoff) == want, (handoff, want)
 
 
+@isolated_anchors()
 def self_test() -> int:
     test_settings()
     test_agent_inventory()

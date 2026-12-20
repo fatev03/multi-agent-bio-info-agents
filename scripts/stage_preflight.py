@@ -702,7 +702,9 @@ def _self_test() -> int:
 
 def main() -> int:
     if "--self-test" in sys.argv[1:]:
-        return _self_test()
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            return _self_test()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir", required=True, type=Path)
     ap.add_argument("--self-test", action="store_true", help="Run the regression checks and exit.")

@@ -365,7 +365,7 @@ class Integrity(unittest.TestCase):
         with df.attempt(self.run):
             p = np.linspace(.1,.8,20)
             p[0],p[1] = .00032,.8
-            pd.DataFrame(dict(feature_id=self.x.index,pvalue=p,padj=np.linspace(.45,.55,20),
+            pd.DataFrame(dict(feature_id=self.x.index,pvalue=p,padj=np.maximum(p,.55),
                               log2FoldChange=-1.5)).to_csv(self.out/"differential_expression.csv",index=False)
             vg.write_json(self.run/df.SUMMARY,dict(samples=6,features_tested=20,fraction=.42))
         for claim in ("G0 p=3.2e-4", "G0 p=0.032%", "G0. p=0.00032", "G0 log2FC=−1.5", "6e0 donors"):
@@ -809,6 +809,170 @@ class Integrity(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "historical block"):
             df.history_check(self.run)
         self.assertEqual(df.read(self.run,"diag/report.json")["findings"][0]["severity"],"SANITY_FAIL")
+
+    def test_significance_and_removals(self):
+        self.declare()
+        self.fit()
+        baseline = self.proposal.read_text()
+        other = self.out/"scientific_interpretation.md"
+        other.write_text(baseline)
+        for path in (self.proposal,other):
+            for claim in ("20 genes were significant","20 differentially expressed genes were found",
+                          "20 significant features","20 genes passed FDR","6 donors were removed"):
+                with self.subTest(gate=claim,file=path.name), contextlib.redirect_stderr(io.StringIO()):
+                    path.write_text(baseline+"\n"+claim)
+                    self.assertEqual(self.gate()["gate_status"],"TIER_A_BLOCK")
+                    path.write_text(baseline)
+        self.assertEqual(self.gate()["gate_status"], "TEST_PASS")
+        gate_verify.verify_gate(self.run,"stage2",fixture=True)
+        for claim in ("20 genes were significant", "20 differentially expressed genes were found",
+                      "20 significant features", "20 genes passed FDR", "6 donors were removed",
+                      "20 DEGs", "20 hits", "20 features filtered", "20 genes dropped", "6 samples excluded"):
+            for path in (self.proposal, other):
+                with self.subTest(claim=claim, file=path.name):
+                    path.write_text(baseline+"\n"+claim)
+                    with self.assertRaises(ValueError):
+                        self.check()
+                    with self.assertRaises(ValueError):
+                        gate_verify.verify_gate(self.run,"stage2",fixture=True)
+                    path.write_text(baseline)
+        for text in ("0 significant genes", "0 hits", "1 donor was removed", "six donors"):
+            with self.subTest(text=text):
+                self.assertFalse(audit_claims.numeric_errors(self.run,[("report",text)]))
+
+    def test_all_text_columns(self):
+        self.declare()
+        self.fit()
+        for folder in (self.out,self.rev):
+            for ext in ("csv","tsv"):
+                path = folder/("additional."+ext)
+                for key in ("comment","description","finding","result","arbitrary_textual_column"):
+                    with self.subTest(path=path, column=key):
+                        path.write_text(key+"\n99 independent donors\n")
+                        self.assertTrue(any(path.name in e for e in audit_claims.numeric_errors(self.run)))
+                path.unlink()
+
+    def test_exclusion_and_cardinals(self):
+        self.declare()
+        self.fit()
+        for claim in ("Excluded donor D6 (failed QC) (fraud)", "Excluded donor D6 (failed QC) for fraud",
+                      "Donor D5 was excluded","twenty donors","We tried twenty models","twenty-one samples",
+                      "one hundred and six donors", "two thousand cells"):
+            with self.subTest(claim=claim):
+                self.assertTrue(audit_claims.numeric_errors(self.run,[("report",claim)]))
+
+    def test_alias_anchor(self):
+        self.declare()
+        self.fit()
+        with patch.dict(os.environ,BIOINFO_ANCHORS=str(self.run.parent/"STUDY"/"anchors")):
+            with self.assertRaisesRegex(ValueError,"unsafe commitment root"):
+                df.anchor(self.run)
+        self.assertTrue((self.run/df.MARK).exists())
+        with self.assertRaisesRegex(ValueError,"tampered"):
+            self.check()
+
+    def test_masks(self):
+        import numeric_report as nr
+        from reportlab.pdfgen.canvas import Canvas
+        self.declare()
+        self.fit()
+        expected = df.report(self.run)
+        html = nr.schematic(self.run,"<html><body></body></html>")
+        for style in ("position:fixed;inset:0;background:#fff;z-index:9","margin-top:-400px;background:white",
+                      "transform:scale(0)", "visibility:hidden", "overflow:hidden;height:1px"):
+            with self.subTest(style=style), self.assertRaises(ValueError):
+                nr.visible_html(html.replace("</pre>",f'</pre><div style="{style}">mask</div>'),expected)
+        for end in ("-- >","--!>"):
+            with self.subTest(end=end), self.assertRaises(ValueError):
+                nr.visible_html(html.replace("<pre",f"<!-- x {end}<pre").replace("</pre>","</pre><!-- y -->"),expected)
+        path = self.rev/"mask.pdf"
+        for mode in ("FDR","three","bars","clear"):
+            c = Canvas(str(path))
+            c.setFont("Courier",10)
+            c.line(48,47,547,47)
+            for i,line in enumerate(expected.splitlines()):
+                y = 700-16*i
+                c.drawString(40,y,line)
+                if mode=="clear" or (mode=="FDR" and "FDR passing" not in line):
+                    continue
+                start = line.index("FDR passing") if mode=="FDR" else 3 if mode=="three" else 0
+                c.saveState()
+                c.setFillGray(1)
+                c.rect(40+6*start,y-3,530,14,stroke=0,fill=1)
+                if mode=="bars":
+                    c.setFillGray(.4)
+                    c.rect(40,y,6*len(line),5,stroke=0,fill=1)
+                c.restoreState()
+            c.save()
+            with self.subTest(mode=mode):
+                if mode=="clear":
+                    nr.report_prose(path,"pdf",expected)
+                else:
+                    with self.assertRaises(ValueError):
+                        nr.report_prose(path,"pdf",expected)
+
+    def test_bh_lower_bound(self):
+        self.declare()
+        with self.assertRaisesRegex(ValueError,"adjusted probability below"):
+            with df.attempt(self.run):
+                table = pd.DataFrame(dict(feature_id=self.x.index,pvalue=np.linspace(.1,.4,20),padj=.5))
+                table.loc[0,["pvalue","padj"]] = [.9,.01]
+                table.to_csv(self.out/"differential_expression.csv",index=False)
+                vg.write_json(self.out/"analysis_summary.json",dict(samples=6,donors=6,features_tested=20,
+                                                                     features_passing=1))
+
+    def test_diagnostic_exceptions(self):
+        for error in (AttributeError,RuntimeError,ZeroDivisionError):
+            folder = self.run/error.__name__
+            folder.mkdir()
+            with self.subTest(error=error), patch.object(stats_diagnostics,"analyze",side_effect=error("bad input")):
+                self.assertEqual(stats_diagnostics.main(["integration-audit","--integration-dir",str(folder),
+                                                        "--out",str(folder/"diag")]),1)
+                self.assertEqual(df.read(folder,"diag/report.json")["findings"][0]["severity"],"SANITY_FAIL")
+                with self.assertRaisesRegex(ValueError,"historical block"):
+                    df.history_check(folder)
+
+    def test_geo_projections(self):
+        warning = ("As the residual degrees of freedom is less than 3, the distribution "
+                   "of log dispersions is especially asymmetric and likely to be poorly estimated by the MAD.")
+        plan = dict(fixture=True,runner="scripts/run_geo.py",ordination_limit=500,dispersion_warning_df=3)
+        vg.write_json(self.run/df.PLAN,plan)
+        design = df.read(self.run,df.D+"/design_gate.json")
+        vg.write_json(self.d/"design_gate.json",dict(design,residual_df=2))
+        vg.write_json(self.q/"deep_qc_summary.json",dict(ordination_features=500,similarity_features=600))
+        self.declare()
+        vg.write_json(self.out/"runtime.json",dict(model_warnings=[warning]))
+        self.fit()
+        from run_geo import deep_qc_caveat
+        text = deep_qc_caveat(500)
+        self.assertIn("top 500 variable features",text)
+        for valid in (text,warning):
+            with self.subTest(valid=valid):
+                self.assertFalse(audit_claims.numeric_errors(self.run,[("report",valid)]))
+        for bad in (text.replace("500","501"),warning.replace("3","4")):
+            with self.subTest(bad=bad):
+                self.assertTrue(audit_claims.numeric_errors(self.run,[("report",bad)]))
+
+    def test_sparse_protein_integrity(self):
+        raw = self.x.astype(float)
+        raw.iloc[0,1:] = np.nan
+        rejected = ["G0"]
+        self.assertFalse(df.scan(raw,"protein",missing=True,excluded_features=rejected))
+        self.assertEqual(df.scan(raw,"model",missing=True)[0]["code"],"DEGENERATE")
+        raw.iloc[0,0] = np.inf
+        self.assertEqual(df.scan(raw,"raw",missing=True,excluded_features=rejected)[0]["code"],"NONFINITE")
+        raw.iloc[0,0] = np.nan
+        raw["g"] = raw["a"]
+        raw.iloc[::3,-1] = np.nan
+        issues = df.scan(raw,"raw",missing=True,excluded_features=rejected)
+        self.assertIn("DUPLICATE",[i["code"] for i in issues])
+
+    def test_claim_cannot_supply_own_evidence(self):
+        self.declare()
+        (self.out/"untrusted.csv").write_text("feature_id,pvalue,description\nG0,0.4,G0 p=0.4\n")
+        self.fit()
+        with self.assertRaisesRegex(ValueError,"unsupported"):
+            self.check()
 
     def test_gate(self):
         self.declare()

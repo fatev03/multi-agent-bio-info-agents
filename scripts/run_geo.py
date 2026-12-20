@@ -369,7 +369,8 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
         "accession": config["accession"], "ncbi_taxon_id": config["ncbi_taxon_id"],
         "skill": "geo-bulk-rnaseq", "design": design,
         "contrast": [config["contrast"]["numerator"], config["contrast"]["denominator"]],
-        "fixture": False, "runner": "scripts/run_geo.py",
+        "fixture": False, "runner": "scripts/run_geo.py", "dispersion_warning_df": 3,
+        "ordination_limit": 500 if config.get("deep_qc") else None,
     })
     integrity.preregister(run, "bulk", config["filter"],
                           {r["sample_id"]:r["reason"] for r in config["samples"] if not r["include"]})
@@ -453,7 +454,7 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
     registry(run, archive.name, config, filtered=False)
     if config.get("deep_qc"):
         from geo_deep_qc import empirical
-        empirical(qc, selected, metadata)
+        empirical(qc, selected, metadata, limit=load(run / "execution_plan.json")["ordination_limit"])
     preflight(run, "stage1")
     print(f"Empirical QC ready at {run}. Review it, then run approve-qc before the model.")
 
@@ -506,6 +507,22 @@ def approve_qc(run, reason, inspected=None):
     print(f"Approved QC filter at {qc / 'qc_decision.json'}; kept {len(fitted):,} of {len(raw):,} features "
           f"({filter_summary['removed_by_contrast_rule']:,} removed for lacking support in the compared groups)")
     preflight(run, "stage2")
+
+
+def deep_qc_caveat(n):
+    return (
+        "\n\n## Deeper QC and method sensitivity\n\n"
+        "Before approval, the run produced depth, zeros, detected genes, raw count quantiles, read concentration, "
+        "and the positive-count distribution. Sample Pearson and Spearman correlations and Euclidean distances "
+        "use variable genes detected in at least two libraries and log2(1 + CPM). PCA and fixed-seed UMAP use the "
+        f"top {n} variable features from that set. "
+        "UMAP is descriptive and cannot establish cluster stability. "
+        "The primary fit uses the same raw integer inputs and settings as the previous run. edgeR uses the same "
+        "sample set, filtered feature universe, additive design, and contrast with TMM and robust quasi-likelihood. "
+        "See run/04_results/sensitivity_summary.json and run/04_results/method_comparison.csv. Agreement is method "
+        "sensitivity within one study. No gene-level significance or absence of batch effects is established by QC. "
+        "A stored zero p-value reflects floating-point underflow and should be displayed as below numerical precision."
+    )
 
 
 def fit_model(run):
@@ -641,18 +658,7 @@ def _fit_model(run):
     if model_warnings:
         caveats += "\n\n## Model warnings\n\n" + "\n".join(f"- {warning}" for warning in model_warnings)
     if config.get("deep_qc"):
-        caveats += (
-            "\n\n## Deeper QC and method sensitivity\n\n"
-            "Before approval, the run produced depth, zeros, detected genes, raw count quantiles, read concentration, "
-            "and the positive-count distribution. Sample Pearson and Spearman correlations and Euclidean distances "
-            "use variable genes detected in at least two libraries and log2(1 + CPM). PCA and fixed-seed UMAP use the "
-            "top 500 variable features from that set. UMAP is descriptive and cannot establish cluster stability. "
-            "The primary fit uses the same raw integer inputs and settings as the previous run. edgeR uses the same "
-            "sample set, filtered feature universe, additive design, and contrast with TMM and robust quasi-likelihood. "
-            "See run/04_results/sensitivity_summary.json and run/04_results/method_comparison.csv. Agreement is method "
-            "sensitivity within one study. No gene-level significance or absence of batch effects is established by QC. "
-            "A stored zero p-value reflects floating-point underflow and should be displayed as below numerical precision."
-        )
+        caveats += deep_qc_caveat(load(qc / "deep_qc_summary.json")["ordination_features"])
     (review / "stage2_proposal.md").write_text(
         f"# {config['accession']} methodological review\n\n{config['question']}\n\n"
         f"Model {design} on deposited integer counts. Contrast {numerator} versus {denominator}. "
@@ -786,7 +792,9 @@ def run_self_test():
 
 def main():
     if sys.argv[1:] == ["--self-test"]:
-        raise SystemExit(run_self_test())
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            raise SystemExit(run_self_test())
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     analysis = sub.add_parser("prepare")

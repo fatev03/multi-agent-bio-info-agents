@@ -692,13 +692,16 @@ def main(argv=None):
         cmd.add_argument("--out", type=Path, required=True, help="New directory for report.json and report.md")
     args = parser.parse_args(argv)
     if args.self_test and not args.command:
-        self_test()
+        from test_anchors import isolated_anchors
+        with isolated_anchors():
+            self_test()
         return 0
     if not args.command or args.self_test:
         parser.error("Choose one audit or --self-test")
     try:
         report = analyze(args)
-    except (ValueError, KeyError, TypeError, OSError, StopIteration, IndexError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, StopIteration, IndexError,
+            AttributeError, RuntimeError, ZeroDivisionError) as exc:
         report = dict(audit=args.command, status="BLOCK", views={}, findings=[])
         finding(report, "input", "INVALID_INPUT", "SANITY_FAIL", str(exc) or "Empty input")
     import data_forensics as df

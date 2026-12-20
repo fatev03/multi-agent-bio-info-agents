@@ -387,7 +387,10 @@ def exercise(root):
         dest = run/"final_handoff"
         assert not (dest/"unreviewed.csv").exists()
         text = subprocess.check_output(["pdftotext",dest/"Integration_Report.pdf","-"],text=True)
-        assert "TEST_PASS" in text and len(text.strip().split("\f"))==2
+        pages = text.strip().split("\f")
+        assert "TEST_PASS" in text and len(pages) == 3
+        assert "Cohort and assay review" in pages[0] and "Review record" in pages[1]
+        assert "Null, Excluded & Discordant" in pages[2]
         assert "<svg" in (run/V/"integration_schematic.html").read_text()
         index = read(dest/"HANDOFF.json")
         assert index["status"] == "FIXTURE_ONLY" and index["gate_b"] == "TEST_PASS" and not (dest/"review.json").exists()

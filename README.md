@@ -40,8 +40,9 @@ intercept are outside the detector's scope.
 
 Reports include **Null, Excluded & Discordant**. Long exclusion lists use
 a summary and the complete `numeric_integrity.txt` manifest. Release checks
-use Poppler (`pdftotext`, `pdftohtml`, `pdftoppm`) and Pillow to check PDF
-text, drawing attributes and raster contrast in the disclosure regions.
+use Poppler (`pdftotext`, `pdftohtml`, `pdftocairo`, `pdftoppm`) and Pillow to
+check PDF text, drawing operations and raster ink for each disclosure word.
+Keep disclosure pages text-only except for header and footer rules.
 HTML disclosure checks accept a restricted set of static markup and styles.
 These checks cannot establish legibility in every viewer. Inspect the
 rendered pages before approval.
