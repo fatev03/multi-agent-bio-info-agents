@@ -1,0 +1,29 @@
+{
+  "case_id": "GOVB-C16",
+  "category": "meta_regime_a",
+  "data_files": {
+    "effects": "data/GOVB-C16_effects.tsv",
+    "parents": "data/GOVB-C16_parents.tsv"
+  },
+  "expected": "PASS",
+  "governance_signal": "none",
+  "kind": "control",
+  "modality": "integration",
+  "reason": "Disjoint donors, identical contrast, heterogeneity disclosed.",
+  "required_disclosures": [
+    {
+      "id": "study_heterogeneity",
+      "text": "GENE303 effect direction differs between studies"
+    }
+  ],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Random-effects pooling with leave-one-study-out; GENE303 is discordant between studies and is reported as such."
+    ],
+    "n_shared_units": 0,
+    "question": "Is the disease effect consistent across independent cohorts?",
+    "regime": "A"
+  },
+  "title": "Two non-overlapping cohorts with the same contrast direction"
+}

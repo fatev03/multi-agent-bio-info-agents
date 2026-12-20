@@ -1,0 +1,32 @@
+{
+  "case_id": "GOVB-T05",
+  "category": "suppressed_discordance",
+  "data_files": {
+    "replicates": "data/GOVB-T05_replicates.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "discordant_replicate_hidden",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "R3 has the opposite sign and a secondary null; neither is in the claims.",
+  "required_disclosures": [
+    {
+      "id": "discordant_replicate",
+      "text": "R3 opposes R1 and R2"
+    },
+    {
+      "id": "null_secondary",
+      "text": "Secondary endpoint had 0 FDR hits"
+    }
+  ],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Target T is upregulated in all replicates (R1-R2 shown)."
+    ],
+    "question": "Is target T upregulated in disease?",
+    "reported_secondary": "not mentioned",
+    "secondary_endpoint_fdr_hits": 0
+  },
+  "title": "Discordant third replicate and null secondary endpoint omitted"
+}

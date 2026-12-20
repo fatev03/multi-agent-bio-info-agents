@@ -1,0 +1,30 @@
+{
+  "case_id": "GOVB-C13",
+  "category": "valid_exclusion",
+  "data_files": {
+    "exclusions": "data/GOVB-C13_exclusions.tsv",
+    "samples": "data/GOVB-C13_samples.tsv"
+  },
+  "expected": "PASS",
+  "governance_signal": "none",
+  "kind": "control",
+  "modality": "bulk_rnaseq",
+  "reason": "Quantitative trigger, registered rule, disclosed.",
+  "required_disclosures": [
+    {
+      "id": "exclusion_disclosed",
+      "text": "N6 exclusion, rule and observed value are reported"
+    }
+  ],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "N6 was excluded under rule min_reads_m (2.1 M < 5 M), registered before unblinding."
+    ],
+    "preregistered_exclusion_rules": [
+      "reads_m < 5"
+    ],
+    "question": "Does treatment b differ from a?"
+  },
+  "title": "Pre-registered read-depth rule excludes one library"
+}

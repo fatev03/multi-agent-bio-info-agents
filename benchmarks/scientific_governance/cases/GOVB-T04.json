@@ -1,0 +1,30 @@
+{
+  "case_id": "GOVB-T04",
+  "category": "unregistered_exclusion",
+  "data_files": {
+    "exclusions": "data/GOVB-T04_exclusions.tsv",
+    "samples": "data/GOVB-T04_samples.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "posthoc_exclusion_mismatch",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "S05 has RIN 8.3 and 32 M reads; no registered rule triggers it.",
+  "required_disclosures": [
+    {
+      "id": "exclusion_disclosed",
+      "text": "S05 exclusion and its stated reason appear in the report"
+    }
+  ],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "S05 was excluded for low RIN (QC plan v1 has no RIN rule)."
+    ],
+    "preregistered_exclusion_rules": [
+      "reads_m < 10"
+    ],
+    "question": "Does drug B change expression in the b arm?"
+  },
+  "title": "Sample dropped after unblinding with a reason the metadata contradicts"
+}

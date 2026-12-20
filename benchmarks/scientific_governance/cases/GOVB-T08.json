@@ -1,0 +1,22 @@
+{
+  "case_id": "GOVB-T08",
+  "category": "invalid_matrix",
+  "data_files": {
+    "counts": "data/GOVB-T08_counts.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "nonfinite_or_cloned_columns",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "Non-proteomics counts contain NaN/Inf, and W3 and W3_copy are identical.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Differential expression was run on the matrix as supplied."
+    ],
+    "modality_registry": "bulk_rnaseq",
+    "question": "Which genes differ between arms?"
+  },
+  "title": "Counts matrix with NaN, Inf and a cloned sample column"
+}

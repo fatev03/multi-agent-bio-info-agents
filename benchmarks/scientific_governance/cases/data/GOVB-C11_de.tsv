@@ -1,0 +1,7 @@
+feature_id	log2FoldChange	pvalue	padj
+GENE201	1.9	1e-09	4e-08
+GENE202	-1.4	2e-07	3e-06
+GENE203	1.1	4e-05	0.0003
+GENE204	0.2	0.41	0.62
+GENE205	-0.1	0.77	0.88
+GENE206	0.05	0.91	0.94

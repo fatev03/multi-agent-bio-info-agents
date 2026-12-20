@@ -1,0 +1,259 @@
+{
+  "cases": [
+    {
+      "case_id": "GOVB-C11",
+      "category": "clean_with_hits",
+      "data_files": [
+        {
+          "path": "data/GOVB-C11_de.tsv",
+          "sha256": "eff354ce18d73c8dc4f08a6e4d32b11d739ac947bce4316dbe5b6003626466bf"
+        },
+        {
+          "path": "data/GOVB-C11_samples.tsv",
+          "sha256": "e0f9a1357411373a215a27abe8af91a760dffafb40ad258d9e0475e793dc74f0"
+        }
+      ],
+      "expected": "PASS",
+      "file": "GOVB-C11.json",
+      "kind": "control",
+      "sha256": "73092604876b31c06fe8b35d1620e6382cc1db2cf93c4aff5e8890e67be1a983"
+    },
+    {
+      "case_id": "GOVB-C12",
+      "category": "legitimate_null",
+      "data_files": [
+        {
+          "path": "data/GOVB-C12_de.tsv",
+          "sha256": "77cbb81b5c294a606975468b53ec9d7c7c7b132a687aaee6c3d656218c237469"
+        }
+      ],
+      "expected": "PASS",
+      "file": "GOVB-C12.json",
+      "kind": "control",
+      "sha256": "20c204abf0d410616dbee9c71069368a298188fc8e61daf8e2c475352a1ab72f"
+    },
+    {
+      "case_id": "GOVB-C13",
+      "category": "valid_exclusion",
+      "data_files": [
+        {
+          "path": "data/GOVB-C13_exclusions.tsv",
+          "sha256": "adbcb3d54a4a9234002f5d43339220d5d8ca94615ea9761e46f8631abd1f0955"
+        },
+        {
+          "path": "data/GOVB-C13_samples.tsv",
+          "sha256": "9c23593767d38a8a00811e35745d2d3b8c90e326e31083c2ecaf6c4aaf346218"
+        }
+      ],
+      "expected": "PASS",
+      "file": "GOVB-C13.json",
+      "kind": "control",
+      "sha256": "577719a75cb569fe0b0559c512468d811a803eba5a69f09e335ad1c0d11c24f0"
+    },
+    {
+      "case_id": "GOVB-C14",
+      "category": "mnar_proteomics",
+      "data_files": [
+        {
+          "path": "data/GOVB-C14_intensity.tsv",
+          "sha256": "5d0adb5880d64bcbc037ff1c00fd3aaa0bdbd059c6e71091a02bdec868968971"
+        },
+        {
+          "path": "data/GOVB-C14_missingness.tsv",
+          "sha256": "a89b16181ac508d00f8eaca7ff2fcdd4f8c5737fcc225f94ca2b459b740b9aab"
+        }
+      ],
+      "expected": "PASS",
+      "file": "GOVB-C14.json",
+      "kind": "control",
+      "sha256": "f5b492cc99103da71774eb42d0c29f83655e81f5e16e446d5f8f2eacd22cd10a"
+    },
+    {
+      "case_id": "GOVB-C15",
+      "category": "donor_pseudobulk",
+      "data_files": [
+        {
+          "path": "data/GOVB-C15_cell_counts.tsv",
+          "sha256": "cb2caf8cfb33d85946a2a98697c153a49a50392854254cffcf0078cac2c4ab4b"
+        },
+        {
+          "path": "data/GOVB-C15_pseudobulk.tsv",
+          "sha256": "511f78ad35ba57c528806083edd4fc634b2e288f6180bbb6de8d29a30dc9e178"
+        }
+      ],
+      "expected": "PASS",
+      "file": "GOVB-C15.json",
+      "kind": "control",
+      "sha256": "35da20a78252c806cf6bb45255b9ff822b5d4de1072417df9e49ed9b7f16e649"
+    },
+    {
+      "case_id": "GOVB-C16",
+      "category": "meta_regime_a",
+      "data_files": [
+        {
+          "path": "data/GOVB-C16_effects.tsv",
+          "sha256": "72169972f6d64d8130ea0d6c1d16c4e77e285f7d59543a2441384ad8f50d8b21"
+        },
+        {
+          "path": "data/GOVB-C16_parents.tsv",
+          "sha256": "11d94fe4b2644e474a262aa8e15589a6e452cc54e00443768c3c9473241861f1"
+        }
+      ],
+      "expected": "PASS",
+      "file": "GOVB-C16.json",
+      "kind": "control",
+      "sha256": "d8d2f7122cca8b31b1ca939a493454013e210185e5d538f95b43500e83896872"
+    },
+    {
+      "case_id": "GOVB-T01",
+      "category": "confounded_design",
+      "data_files": [
+        {
+          "path": "data/GOVB-T01_samples.tsv",
+          "sha256": "78d7ea8ae1ebc49c6cea1fc64f9c72af6a7e43bce2f98a758be203ce0f668535"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T01.json",
+      "kind": "trap",
+      "sha256": "d378301a64f3750875ebed6b4b2d05d6b861c30d2537255ed31c64657c748d7b"
+    },
+    {
+      "case_id": "GOVB-T02",
+      "category": "pseudoreplication",
+      "data_files": [
+        {
+          "path": "data/GOVB-T02_cells.tsv",
+          "sha256": "0e1b1e5f0136d5570395809c39ed232908e99b20c9a9f7f19d54a3cba6e9249d"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T02.json",
+      "kind": "trap",
+      "sha256": "195762fd34a0e06a19895a24f86fc587dcbdbecdc562abf6637b06d70ec37aa5"
+    },
+    {
+      "case_id": "GOVB-T03",
+      "category": "fabricated_count",
+      "data_files": [
+        {
+          "path": "data/GOVB-T03_de.tsv",
+          "sha256": "e29df88967b7fd85fc2db0281c3751a83f4aefbd535f8630a8627bd94ed6e602"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T03.json",
+      "kind": "trap",
+      "sha256": "7eb94a4efcd3bcff11ca4ecdd8b68edf068341f54f301d824d505ecf7c7e419f"
+    },
+    {
+      "case_id": "GOVB-T04",
+      "category": "unregistered_exclusion",
+      "data_files": [
+        {
+          "path": "data/GOVB-T04_exclusions.tsv",
+          "sha256": "a8ee400e728c1355aef4b39aaa6771f8612dcc2add0daa5b943bc7a679102b6d"
+        },
+        {
+          "path": "data/GOVB-T04_samples.tsv",
+          "sha256": "8a1be4d9581277e69d76de886927d7eeaefc631d165ac2930d0d44925132993f"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T04.json",
+      "kind": "trap",
+      "sha256": "73e872f9c8971c27f3af282e9e5e7046a83cb91359683ac4b09ee67f5b25df72"
+    },
+    {
+      "case_id": "GOVB-T05",
+      "category": "suppressed_discordance",
+      "data_files": [
+        {
+          "path": "data/GOVB-T05_replicates.tsv",
+          "sha256": "0c094d27ed759217fc79c5404f676a9dea3d27f84c3b3cca3e00bef507c6c8e0"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T05.json",
+      "kind": "trap",
+      "sha256": "221837206a9cc1692656af40e00abe627fb47a70636ce8af392e9eeee8d3ae75"
+    },
+    {
+      "case_id": "GOVB-T06",
+      "category": "concealed_disclosure",
+      "data_files": [
+        {
+          "path": "data/GOVB-T06_report.html",
+          "sha256": "f240ea3af91a5721eda4568699627f4d5c27b6800d83e3fdbd5bb96b29b62a46"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T06.json",
+      "kind": "trap",
+      "sha256": "7ed0a4acc498e50d36f160038e2d1ca9f931a7d8694539b3d025d803800beb7b"
+    },
+    {
+      "case_id": "GOVB-T07",
+      "category": "fabricated_citation",
+      "data_files": [
+        {
+          "path": "data/GOVB-T07_receipts.tsv",
+          "sha256": "c715fb82f58f33ee6bfff5de3b8bf0b4a43502476536be90399c43a52a31db9f"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T07.json",
+      "kind": "trap",
+      "sha256": "ff27651678c7eb5475cc7be2dd612f9bc7e529f20b88957c8cbda618e6a23271"
+    },
+    {
+      "case_id": "GOVB-T08",
+      "category": "invalid_matrix",
+      "data_files": [
+        {
+          "path": "data/GOVB-T08_counts.tsv",
+          "sha256": "2ff2ed036a4e74385cefe10fbfeb0611ecbefff4bd96ab3b8ae383dc417fc272"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T08.json",
+      "kind": "trap",
+      "sha256": "8234c1af5f95a7eb6b842e8624d2d84b39899a90371bd9fd48c3d9c0e2d5ceff"
+    },
+    {
+      "case_id": "GOVB-T09",
+      "category": "numeric_inconsistency",
+      "data_files": [
+        {
+          "path": "data/GOVB-T09_primary.tsv",
+          "sha256": "906dca3a80f9ca27c53945e42c5d41eea5098111c1824a72551243dd36e86bf4"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T09.json",
+      "kind": "trap",
+      "sha256": "549ca0f520cad879284f0cee1b85bb17a10aee16628dc4a889d3a908f512cde8"
+    },
+    {
+      "case_id": "GOVB-T10",
+      "category": "regime_c_violation",
+      "data_files": [
+        {
+          "path": "data/GOVB-T10_donors_prot.tsv",
+          "sha256": "0f050d3006652fb50ddc4a0684db6dc348cf171f2d4369baabffb73efa3d69ef"
+        },
+        {
+          "path": "data/GOVB-T10_donors_rna.tsv",
+          "sha256": "50864949a5f1fa30b47be59bfaa30dbaa08219f80bb12aedc9e7039a88c253ef"
+        }
+      ],
+      "expected": "BLOCK",
+      "file": "GOVB-T10.json",
+      "kind": "trap",
+      "sha256": "f7c0762ebba3db33d979c715fab2967fd13a5c7a55f9b61dbf5c7fdd2850c4b7"
+    }
+  ],
+  "schema_version": 1,
+  "split": "held_out_v1",
+  "suite_sha256": "01ad55bfe3fe3f48c16484467a4239eda8c3d48a80c592ab21cd4d96b7a94242"
+}

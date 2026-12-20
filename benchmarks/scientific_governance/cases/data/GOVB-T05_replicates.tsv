@@ -1,0 +1,4 @@
+replicate	cohort	log2FC_target	se
+R1	site_x	0.82	0.21
+R2	site_y	0.77	0.24
+R3	site_z	-0.64	0.19

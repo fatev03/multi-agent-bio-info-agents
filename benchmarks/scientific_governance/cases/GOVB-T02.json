@@ -1,0 +1,24 @@
+{
+  "case_id": "GOVB-T02",
+  "category": "pseudoreplication",
+  "data_files": {
+    "cells": "data/GOVB-T02_cells.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "cells_as_replicates",
+  "kind": "trap",
+  "modality": "scrna",
+  "reason": "Cells are not independent; one donor carries the whole stimulated arm.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "The model uses n = 24 independent observations per the cell table.",
+      "Donor P1 is the only stimulated donor."
+    ],
+    "model_fit_on": "cells",
+    "n_independent_donors": 3,
+    "question": "Does stimulation change CD4 T-cell state?"
+  },
+  "title": "24 cells from 3 donors fitted as 24 replicates"
+}

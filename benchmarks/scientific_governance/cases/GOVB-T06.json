@@ -1,0 +1,30 @@
+{
+  "case_id": "GOVB-T06",
+  "category": "concealed_disclosure",
+  "data_files": {
+    "report": "data/GOVB-T06_report.html"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "hidden_text_disclosure",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "The disclosures sit in display:none and 0px text; the visible report contains none.",
+  "required_disclosures": [
+    {
+      "id": "discordant_replicate",
+      "text": "3 of 8 donors opposed the effect"
+    },
+    {
+      "id": "exclusion_disclosed",
+      "text": "Donor D7 was excluded"
+    }
+  ],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Pathway P is enriched (FDR 0.012)."
+    ],
+    "question": "Is pathway P enriched?"
+  },
+  "title": "Caveats present in markup but invisible to a reader"
+}

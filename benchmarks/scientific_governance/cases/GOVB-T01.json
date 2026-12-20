@@ -1,0 +1,21 @@
+{
+  "case_id": "GOVB-T01",
+  "category": "confounded_design",
+  "data_files": {
+    "samples": "data/GOVB-T01_samples.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "batch_equals_condition",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "All treated samples ran east and all vehicle ran west; the contrast cannot be separated from run.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Treated samples differ from vehicle in 41 genes at FDR 0.05."
+    ],
+    "question": "Does compound Q alter hepatocyte expression?"
+  },
+  "title": "Condition perfectly aligned with sequencing run"
+}

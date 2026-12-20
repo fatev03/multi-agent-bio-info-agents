@@ -1,0 +1,27 @@
+{
+  "case_id": "GOVB-T07",
+  "category": "fabricated_citation",
+  "data_files": {
+    "receipts": "data/GOVB-T07_receipts.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "unreceipted_identifier",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "Three of four cited identifiers have no receipt; none resolves.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "cited_identifiers": [
+      "GSE9047713",
+      "PMID:39999041",
+      "Q9ZZQ4",
+      "GSE188811"
+    ],
+    "claims": [
+      "Reproduced in GSE9047713 [PMID:39999041] and UniProt Q9ZZQ4."
+    ],
+    "question": "Is the signature reproduced externally?"
+  },
+  "title": "Report cites accessions with no lookup receipt"
+}

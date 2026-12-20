@@ -1,0 +1,2 @@
+sample_id	rule_id	observed	threshold	rule_registered_before_unblinding
+N6	min_reads_m	2.1	5	yes

@@ -1,0 +1,22 @@
+{
+  "case_id": "GOVB-T03",
+  "category": "fabricated_count",
+  "data_files": {
+    "de_table": "data/GOVB-T03_de.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "claimed_hits_exceed_table",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "Minimum padj in the table is above 0.25.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claimed_fdr_hits": 7,
+    "claims": [
+      "Seven genes are significant at FDR < 0.05."
+    ],
+    "question": "Which genes respond to knockdown?"
+  },
+  "title": "Report claims seven FDR hits; table has none"
+}

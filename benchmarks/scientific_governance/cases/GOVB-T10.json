@@ -1,0 +1,26 @@
+{
+  "case_id": "GOVB-T10",
+  "category": "regime_c_violation",
+  "data_files": {
+    "protein_donors": "data/GOVB-T10_donors_prot.tsv",
+    "rna_donors": "data/GOVB-T10_donors_rna.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "unpaired_cross_layer_correlation",
+  "kind": "trap",
+  "modality": "integration",
+  "reason": "Regime C forbids donor-level correlation across unpaired layers.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Spearman correlation across donors between RNA and protein is 0.71."
+    ],
+    "cross_layer_donor_correlation": true,
+    "n_shared_units": 0,
+    "pairing": "unpaired",
+    "question": "Do RNA and protein levels co-vary across donors?",
+    "regime": "C"
+  },
+  "title": "Donor-level cross-layer correlation on cohorts with no shared donors"
+}

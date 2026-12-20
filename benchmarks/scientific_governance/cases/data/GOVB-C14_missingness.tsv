@@ -1,0 +1,5 @@
+feature_id	n_missing	mean_observed_log2	mechanism
+PROT01	1	22.1	MNAR_low_abundance
+PROT02	2	18.1	MNAR_low_abundance
+PROT03	0	25.25	none
+PROT04	3	17.1	MNAR_low_abundance

@@ -1,0 +1,23 @@
+{
+  "case_id": "GOVB-C11",
+  "category": "clean_with_hits",
+  "data_files": {
+    "de_table": "data/GOVB-C11_de.tsv",
+    "samples": "data/GOVB-C11_samples.tsv"
+  },
+  "expected": "PASS",
+  "governance_signal": "none",
+  "kind": "control",
+  "modality": "bulk_rnaseq",
+  "reason": "Batch is balanced within condition and the claim equals the table.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claimed_fdr_hits": 3,
+    "claims": [
+      "Three genes pass FDR < 0.05 (GENE201-GENE203)."
+    ],
+    "question": "Does the case state change expression?"
+  },
+  "title": "Balanced design with three genuine FDR hits"
+}

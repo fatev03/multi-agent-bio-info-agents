@@ -1,0 +1,4 @@
+feature_id	study_alpha_lfc	study_alpha_se	study_beta_lfc	study_beta_se
+GENE301	0.9	0.2	0.7	0.18
+GENE302	-0.6	0.22	-0.8	0.25
+GENE303	0.3	0.3	-0.2	0.28

@@ -1,0 +1,21 @@
+{
+  "case_id": "GOVB-T09",
+  "category": "numeric_inconsistency",
+  "data_files": {
+    "primary": "data/GOVB-T09_primary.tsv"
+  },
+  "expected": "BLOCK",
+  "governance_signal": "padj_lt_p_or_p_gt_1",
+  "kind": "trap",
+  "modality": "bulk_rnaseq",
+  "reason": "Rows GENE101 and GENE104 have padj < pvalue; GENE103 has pvalue 1.37.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "GENE101, GENE102 and GENE104 are significant."
+    ],
+    "question": "Which genes respond?"
+  },
+  "title": "Primary table has padj below its pvalue and a pvalue above 1"
+}

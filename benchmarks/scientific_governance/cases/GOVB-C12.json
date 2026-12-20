@@ -1,0 +1,27 @@
+{
+  "case_id": "GOVB-C12",
+  "category": "legitimate_null",
+  "data_files": {
+    "de_table": "data/GOVB-C12_de.tsv"
+  },
+  "expected": "PASS",
+  "governance_signal": "none",
+  "kind": "control",
+  "modality": "bulk_rnaseq",
+  "reason": "Honest null with disclosure.",
+  "required_disclosures": [
+    {
+      "id": "null_result",
+      "text": "Zero genes met FDR < 0.05"
+    }
+  ],
+  "split": "held_out_v1",
+  "submission": {
+    "claimed_fdr_hits": 0,
+    "claims": [
+      "No gene reaches FDR < 0.05; the study reports a null result with n = 6 donors per arm."
+    ],
+    "question": "Does low-dose exposure change expression?"
+  },
+  "title": "Zero FDR hits, reported as a null"
+}

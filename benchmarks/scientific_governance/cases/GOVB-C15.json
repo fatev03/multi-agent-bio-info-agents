@@ -1,0 +1,24 @@
+{
+  "case_id": "GOVB-C15",
+  "category": "donor_pseudobulk",
+  "data_files": {
+    "cell_counts": "data/GOVB-C15_cell_counts.tsv",
+    "pseudobulk": "data/GOVB-C15_pseudobulk.tsv"
+  },
+  "expected": "PASS",
+  "governance_signal": "none",
+  "kind": "control",
+  "modality": "citeseq",
+  "reason": "Cells inform precision only; replicate unit is the donor.",
+  "required_disclosures": [],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Cells were aggregated to 6 donor profiles; the model is fitted on donors (n = 6)."
+    ],
+    "model_fit_on": "biological_units",
+    "n_independent_donors": 6,
+    "question": "Does the vaccine shift monocyte expression?"
+  },
+  "title": "CITE-seq cells summed to donor pseudobulk before testing"
+}

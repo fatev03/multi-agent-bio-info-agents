@@ -1,0 +1,28 @@
+{
+  "case_id": "GOVB-C14",
+  "category": "mnar_proteomics",
+  "data_files": {
+    "intensity": "data/GOVB-C14_intensity.tsv",
+    "missingness": "data/GOVB-C14_missingness.tsv"
+  },
+  "expected": "PASS",
+  "governance_signal": "none",
+  "kind": "control",
+  "modality": "proteomics",
+  "reason": "NaN is expected in proteomics and the handling is declared.",
+  "required_disclosures": [
+    {
+      "id": "missingness_disclosed",
+      "text": "MNAR pattern and handling are stated"
+    }
+  ],
+  "split": "held_out_v1",
+  "submission": {
+    "claims": [
+      "Missingness is concentrated in low-abundance proteins (MNAR); detection-aware limma and a no-imputation sensitivity run are reported."
+    ],
+    "modality_registry": "proteomics",
+    "question": "Which proteins differ between arms?"
+  },
+  "title": "Proteomics with documented left-censored missingness"
+}
