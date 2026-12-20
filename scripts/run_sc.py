@@ -173,6 +173,7 @@ def approve(run):
     intake = load(d / "design_gate.json")["inputs"]
     require(intake["counts"]["sha256"] == sha256(raw) and intake["metadata"]["sha256"] == sha256(d / "obs.csv"),
             "Stale intake design")
+    integrity.register(run, "cell", dec["filter"])
     original = read_pair(raw)
     rna, prot = filter_pair(q, *original, dec, cfg["isotypes"])
     rna.obs.to_csv(q / "obs.csv", index=False)

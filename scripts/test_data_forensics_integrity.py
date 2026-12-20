@@ -1,5 +1,7 @@
 """Offline adversarial controls. Every run and review lives in a temporary directory."""
 import argparse
+import os
+import data_forensics as df
 import contextlib
 import io
 from pathlib import Path
@@ -21,7 +23,11 @@ class Integrity(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.run = Path(tmp.name).resolve()
+        env = patch.dict(os.environ, BIOINFO_ANCHORS=str(Path(tmp.name).resolve()/"commitments"))
+        env.start()
+        self.addCleanup(env.stop)
+        self.run = Path(tmp.name).resolve()/"study"
+        self.run.mkdir()
         self.raw, self.d, self.q, self.out, self.rev = [self.run / sub for sub in
             ("00_raw", "01_download", "02_qc_and_prep", "04_results", "05_review")]
         for folder in (self.raw, self.d, self.q, self.out, self.rev):
@@ -68,6 +74,8 @@ class Integrity(unittest.TestCase):
 
     def declare(self):
         import data_forensics as df
+        with patch.object(df, "provenance", return_value=dict(git_sha="a"*40,git_dirty=False)):
+            df.register(self.run, "bulk", df.read(self.run, df.Q+"/qc_thresholds.json"), {"g":"failed QC"})
         df.declare_bulk(self.run, self.raw/"counts.csv", self.q/"counts_qced.csv", {"g": "failed QC"})
 
     def fit(self, *, fail=False, p=None, donors=6, drop=False):
@@ -79,7 +87,7 @@ class Integrity(unittest.TestCase):
                                        padj=np.linspace(.45, .55, 20), log2FoldChange=-1.234))
             table.loc[1, "log2FoldChange"] = 1.234
             table.iloc[int(drop):].to_csv(self.out/"differential_expression.csv", index=False)
-            vg.write_json(self.out/"analysis_summary.json", {"samples": 6, "donors": donors, "features_tested": 20})
+            vg.write_json(self.out/"analysis_summary.json", {"samples": 6, "donors": donors, "features_tested": 20, "fraction": .42})
         df.disclose(self.run, self.proposal)
 
     def check(self):
@@ -319,7 +327,7 @@ class Integrity(unittest.TestCase):
         source = "G0,04_results/differential_expression.csv,"
         claims.write_text(header+source+"p=3.0e-1 and log2FC=-1.23\n")
         self.check()
-        for bad in ("p = 0.4", "log2FC=1.234", "FDR=0.3", "p=3 × 10^-3", "p=NaN"):
+        for bad in ("p = 0.4", "log2FC=1.234", "FDR=0.3", "p=3 × 10^-3", "p=NaN", "Excluded donor D6.", "G9 p=0.3", "p above 0.70"):
             with self.subTest(bad=bad):
                 claims.write_text(header+source+bad+"\n")
                 self.assertTrue(audit_claims.numeric_errors(self.run))
@@ -329,7 +337,7 @@ class Integrity(unittest.TestCase):
         self.fit()
         self.gate()
         text = self.out/"scientific_interpretation.md"
-        text.write_text("6 donors. G0 p=0.30. Excluded sample g and donor D6.")
+        text.write_text("6 donors. G0 p=0.30. Excluded sample g (failed QC). Excluded donor D6 (failed QC).")
         gate_verify.verify_gate(self.run, "stage2", fixture=True)
         for bad in ("6 donors.", "Excluded sample g and donor D6. n=7", "No exclusions."):
             with self.subTest(bad=bad):
@@ -349,6 +357,240 @@ class Integrity(unittest.TestCase):
         content = path.read_bytes().decode("latin1")
         for token in ("FDR passing 0", "D6", "Modeling attempts 2", "WARN"):
             self.assertIn(token, content)
+
+    def test_exact_review_examples(self):
+        self.declare()
+        with df.attempt(self.run):
+            p = np.linspace(.1,.8,20)
+            p[0],p[1] = .00032,.8
+            pd.DataFrame(dict(feature_id=self.x.index,pvalue=p,padj=np.linspace(.45,.55,20),
+                              log2FoldChange=-1.5)).to_csv(self.out/"differential_expression.csv",index=False)
+            vg.write_json(self.run/df.SUMMARY,dict(samples=6,features_tested=20,fraction=.42))
+        for claim in ("G0 p=3.2e-4", "G0 p=0.032%", "G0. p=0.00032", "G0 log2FC=−1.5", "6e0 donors"):
+            self.proposal.write_text(claim+"\n## "+df.report(self.run))
+            self.check()
+        for claim in ("G0 p=42%", "G9 p=0.8", "G0. p=0.8", "G0 log2FC=1.5",
+                      "Excluded donor D6 (other reason)", "n=6.01"):
+            with self.subTest(claim=claim):
+                self.proposal.write_text(claim+"\n## "+df.report(self.run))
+                self.assertTrue(audit_claims.numeric_errors(self.run))
+
+    def test_strict_prose(self):
+        self.declare()
+        self.fit()
+        baseline = self.proposal.read_text()
+        for claim in ("G0 p=42%", "G9 p=0.4", "G0. p=0.4", "99 independent donors",
+                      "1e1 donors", "We made 99 modeling attempts", "p was about 0.000001",
+                      "Excluded donor D6.", "G0 p=NaN"):
+            with self.subTest(claim=claim):
+                self.proposal.write_text(baseline+"\n"+claim)
+                self.assertTrue(audit_claims.numeric_errors(self.run))
+        self.proposal.write_text(baseline)
+        (self.rev/"odd-name.txt").write_text("n=99")
+        self.assertTrue(audit_claims.numeric_errors(self.run))
+
+    def test_restore_all(self):
+        self.declare()
+        self.fit()
+        self.gate()
+        files = {p:p.read_bytes() for p in self.run.rglob("*") if p.is_file()}
+        with self.assertRaises(RuntimeError):
+            self.fit(fail=True)
+        for p in self.run.rglob("*"):
+            if p.is_file():
+                if p in files:
+                    p.write_bytes(files[p])
+                else:
+                    p.unlink()
+        with self.assertRaisesRegex(ValueError, "tamper"):
+            gate_verify.verify_gate(self.run, "stage2", fixture=True)
+        self.assertTrue((self.run/df.MARK).exists())
+
+    def test_adhoc(self):
+        df.register(self.run, "bulk", df.read(self.run, df.Q+"/qc_thresholds.json"), {"g":"failed QC"})
+        with self.assertRaises(ValueError):
+            df.declare_bulk(self.run, self.raw/"counts.csv", self.q/"counts_qced.csv", {"g":"choose after QC"})
+
+    def test_prior_block(self):
+        vg.write_json(self.run/"SANITY_FAIL.json", {})
+        self.assertEqual(stats_diagnostics.main(["raw-qc","--matrix",str(self.raw/"counts.csv"),
+            "--meta",str(self.d/"intake_samples.csv"),"--out",str(self.run/"new")]),1)
+
+    def test_valid_null(self):
+        self.declare()
+        with patch.object(np, "linspace", side_effect=[np.linspace(.91,1,20), np.ones(20)]):
+            self.fit()
+        self.assertEqual(df.read(self.run, df.RECEIPT)["passing"],0)
+
+    def test_missingness(self):
+        x = self.x.astype(float)
+        x.iloc[0,0] = np.nan
+        self.assertFalse(df.scan(x,"protein",missing=True))
+        self.assertTrue(df.scan(x,"rna"))
+        for v in (np.inf,-np.inf,np.nan):
+            self.assertTrue(df.scan(x.assign(a=v),"protein",missing=True))
+        x.iloc[0] = np.nan
+        self.assertTrue(df.scan(x,"protein",missing=True))
+
+    def test_post_approval_start(self):
+        self.declare()
+        self.fit()
+        gate = self.gate()
+        with df.attempt_lock(self.run):
+            df.begin(self.run)
+        (self.run/"attempt_starts/start_0002.json").unlink()
+        with self.assertRaisesRegex(ValueError, "tamper"):
+            df.check(self.run,fixture=True,expected=gate["numeric_integrity"])
+        (self.run/df.MARK).unlink()
+        with self.assertRaisesRegex(ValueError, "tamper"):
+            self.check()
+
+    def test_rehashed_fork(self):
+        self.declare()
+        self.fit()
+        path = self.run/df.ATTEMPTS/"attempt_0001.json"
+        vg.write_json(path,dict(vg.load_json_strict(path),detail="different"))
+        vg.write_json(self.run/df.CHECKPOINT,dict(count=1,head=vg.sha256_file(path)))
+        with self.assertRaisesRegex(ValueError, "forked"):
+            self.check()
+
+    def test_interior_and_fifo(self):
+        self.declare()
+        with self.assertRaises(RuntimeError):
+            self.fit(fail=True)
+        self.fit()
+        path = self.run/df.ATTEMPTS/"attempt_0001.json"
+        original = path.read_bytes()
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            self.check()
+        path.unlink()
+        path.write_bytes(original)
+        with self.assertRaisesRegex(ValueError,"tamper"):
+            self.check()
+
+    def test_lock(self):
+        import fcntl
+        self.declare()
+        lock = self.run/".attempts.lock"
+        with df.attempt_lock(self.run), lock.open("r+") as other:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.unlink()
+        os.mkfifo(lock)
+        with self.assertRaisesRegex(ValueError,"nonregular"):
+            self.check()
+
+    def test_untrusted_receipt(self):
+        vg.write_json(self.run/df.PLAN,{"fixture":False})
+        self.declare()
+        with patch.object(df,"provenance",return_value=dict(git_sha="a"*40,git_dirty=False)):
+            self.fit()
+        plan, _ = df.locked(self.run)
+        _,last = df.chain(self.run)
+        record = df.read(self.run,df.RECEIPT)
+        record.pop("sha256")
+        df.validate_receipt(self.run,plan,last,record)
+        for attack in [dict(git_dirty=True),dict(git_sha="b"*40),dict(raw={}),dict(artifacts={})]:
+            with self.subTest(attack=attack), self.assertRaisesRegex(ValueError,"SANITY_FAIL"):
+                df.validate_receipt(self.run,plan,last,dict(record,**attack))
+
+    def test_registry_rewrite(self):
+        self.declare()
+        plan = df.read(self.run,df.PLAN)
+        plan["rule_registry"]["samples"]["g"] = "choose after QC"
+        vg.write_json(self.run/df.PLAN,plan)
+        lock = df.read(self.run,df.LOCK)
+        vg.write_json(self.run/df.LOCK,dict(lock,plan_sha256=df.digest(self.run,df.PLAN)))
+        with self.assertRaisesRegex(ValueError,"execution plan changed"):
+            self.fit()
+
+    def test_nested_or_wrong_donors(self):
+        self.declare()
+        for change in ("nested","donors","inflated"):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, {
+                    "nested":"bulk summary","donors":"donor mismatch","inflated":"features_tested mismatch"}[change]):
+                with df.attempt(self.run):
+                    data = pd.DataFrame(dict(feature_id=self.x.index,pvalue=np.linspace(.1,.8,20),
+                                             padj=np.linspace(.2,.9,20)))
+                    summary = dict(samples=6,features_tested=20)
+                    if change == "nested":
+                        summary["fits"] = {"T":{"features":333}}
+                    elif change == "donors":
+                        data["n_donors"] = 999
+                    else:
+                        data.loc[1,["pvalue","padj"]] = np.nan
+                    data.to_csv(self.out/"differential_expression.csv",index=False)
+                    vg.write_json(self.run/df.SUMMARY,summary)
+
+    def test_na_accounting(self):
+        self.declare()
+        with df.attempt(self.run):
+            data = pd.DataFrame(dict(feature_id=self.x.index,pvalue=np.linspace(.1,.8,20),
+                                     padj=np.linspace(.2,.9,20)))
+            data.loc[1,["pvalue","padj"]] = np.nan
+            data.to_csv(self.out/"differential_expression.csv",index=False)
+            vg.write_json(self.run/df.SUMMARY,dict(samples=6,features_tested=19))
+        receipt = df.read(self.run,df.RECEIPT)
+        self.assertEqual((receipt["features_tested"],receipt["skipped"]),(19,["G1"]))
+
+    def test_non_fdr(self):
+        self.declare()
+        self.fit()
+        record = df.read(self.run,df.RECEIPT)
+        record.pop("sha256")
+        plan, _ = df.locked(self.run)
+        plan["numeric_integrity"].update(kind="integration",regime="C")
+        _,last = df.chain(self.run)
+        last["parameters"] = plan
+        for name in df.primary_tables(plan["numeric_integrity"]):
+            key = df.OUT+"/"+name
+            (self.run/key).write_text("feature_id\nG0\n")
+            record["artifacts"][key] = df.digest(self.run,key)
+        with self.assertRaisesRegex(ValueError,"FDR denominator"):
+            df.validate_receipt(self.run,plan,last,record)
+        record.update(features_tested=None,passing=None)
+        df.validate_receipt(self.run,plan,last,record)
+        df.receipt(self.run,**{k:v for k,v in record.items() if k != "status"})
+        self.assertIn("not applicable",df.report(self.run))
+
+    def test_fresh_output(self):
+        df.receipt(self.run,[],attempts=0,fixture=True,raw=df.raw_hashes(self.run),
+                   plan_sha256=df.digest(self.run,df.PLAN),**df.provenance())
+        self.declare()
+        self.assertTrue(df.fresh_output(self.run))
+        stray = self.out/"result.csv"
+        stray.touch()
+        self.assertFalse(df.fresh_output(self.run))
+        stray.unlink()
+        df.receipt(self.run,[df.finding("BAD","bad")],attempts=0)
+        self.assertFalse(df.fresh_output(self.run))
+
+    def test_late_seal(self):
+        self.declare()
+        self.fit()
+        gate = self.gate()
+        (self.out/"new_prose.md").write_text("99 independent donors")
+        import subprocess
+        import sys
+        proc = subprocess.run([sys.executable,"-W","error","-B",str(Path(run_critic.__file__)),
+                    "--run-dir",str(self.run),"--stage","stage2","--fixture","--verify-approved"],
+                    text=True,capture_output=True,cwd=gate_verify.ROOT)
+        self.assertNotEqual(proc.returncode,0)
+        self.assertIn("unsupported count", proc.stderr)
+        folder = self.run/"staging"
+        folder.mkdir()
+        with self.assertRaisesRegex(ValueError,"unsupported count"):
+            vg.seal_handoff(self.run,folder,gate=gate,figures=[{}],handoff_fields={},
+                            reports=[dict(report_id="report",media_type="pdf",file="report.pdf")])
+
+    def test_integrity_errors(self):
+        self.declare()
+        for exc in (KeyError, OSError, TypeError):
+            with self.assertRaises(exc), df.attempt(self.run):
+                raise exc("missing artifact")
+            self.assertEqual(df.read(self.run,df.RECEIPT)["status"],"BLOCK")
 
     def test_gate(self):
         self.declare()

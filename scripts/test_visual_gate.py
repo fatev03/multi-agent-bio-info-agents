@@ -277,7 +277,7 @@ def forge_revision(run: Path, entry: dict, mutate=None):
     body["revision_sha256"] = vg.canonical_sha256(body)
     path = folder / f"rev_{seq:04d}.json"
     path.write_text(json.dumps(body))
-    vg.write_checkpoint(folder, package["package_generation_id"], seq + 1, body["revision_sha256"])
+    vg.write_checkpoint(folder, package["package_generation_id"], seq + 1, body["revision_sha256"], package["attempt_ledger"])
 
     def undo() -> None:
         path.unlink()
@@ -941,7 +941,7 @@ def test_history_integrity(tmp: Path) -> None:
     # Deleting the FAIL AND rolling the checkpoint back: HANDOFF.json still records the longer history.
     run = clone(failed, tmp, "rollback_checkpoint")
     (run / rel / "rev_0002.json").unlink()
-    vg.write_checkpoint(run / rel, package_record["package_generation_id"], 2, json.loads(good)["revision_sha256"])
+    vg.write_checkpoint(run / rel, package_record["package_generation_id"], 2, json.loads(good)["revision_sha256"], package_record["attempt_ledger"])
     entries, errors = vg.receipt_entries(run)
     assert not entries and "rolled back" in str(errors), errors
     assert_closed_by_tampering(run, "checkpoint rolled back")
@@ -1048,7 +1048,7 @@ def test_forked_and_interior(tmp: Path) -> None:
         for name in ("rev_0002.json", "rev_0003.json"):
             (run / rel / name).unlink()
         (run / rel / "rev_0002.json").write_bytes(fail_bytes)
-        vg.write_checkpoint(run / rel, generation, 3, fail_sha)
+        vg.write_checkpoint(run / rel, generation, 3, fail_sha, vg.load_package(run)[1]["attempt_ledger"])
         assert_closed_by_tampering(run, f"forked chain ({verify_with}) after restoring the original history")
     # (b) Interior corruption: rev_0001 broken while rev_0002 (the head) is intact, so the checkpoint matches.
     # Each variant is seen first by a verification read or by an inspection read, then restored: still blocked.

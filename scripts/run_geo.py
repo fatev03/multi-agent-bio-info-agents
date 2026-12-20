@@ -364,6 +364,15 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
                                     ("01_download", "02_qc_and_prep", "04_results", "05_review")]
     for folder in (intake, qc, results, review):
         folder.mkdir()
+    _, design = design_terms(config)
+    save(run / "execution_plan.json", {
+        "accession": config["accession"], "ncbi_taxon_id": config["ncbi_taxon_id"],
+        "skill": "geo-bulk-rnaseq", "design": design,
+        "contrast": [config["contrast"]["numerator"], config["contrast"]["denominator"]],
+        "fixture": False, "runner": "scripts/run_geo.py",
+    })
+    integrity.register(run, "bulk", config["filter"],
+                       {r["sample_id"]:r["reason"] for r in config["samples"] if not r["include"]})
     save(intake / "study_config.json", config)
     shutil.copytree(receipt, intake / "geo_preflight")
     archive = intake / ("geo_count_source.tar" if file["format"] == RAW_TAR else
@@ -438,12 +447,6 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
         "verdict": "GO_WITH_CAVEATS", "biological_units": int(metadata["unit"].nunique()),
         "biological_units_per_condition": units, "technical_batch_modeled": config["adjust_for_batch"],
         "question": config["question"], "source_notes": config.get("notes", []),
-    })
-    save(run / "execution_plan.json", {
-        "accession": config["accession"], "ncbi_taxon_id": config["ncbi_taxon_id"],
-        "skill": "geo-bulk-rnaseq", "design": design,
-        "contrast": [config["contrast"]["numerator"], config["contrast"]["denominator"]],
-        "fixture": False, "runner": "scripts/run_geo.py",
     })
     registry(run, archive.name, config, filtered=False)
     if config.get("deep_qc"):
@@ -571,7 +574,7 @@ def _fit_model(run):
         "design": design, "contrast": [numerator, denominator],
     })
     analysis_summary = {
-        "features_source": len(frame), "features_tested": len(fitted),
+        "features_source": len(frame), "features_modeled": len(de), "features_tested": int(de["padj"].notna().sum()),
         "features_fdr_available": int(de["padj"].notna().sum()),
         "features_fdr_lt_0_05": int(de["padj"].lt(.05).sum()), "source_samples": len(frame.columns),
         "samples": len(rows), "biological_units_per_condition": units, "design": design,

@@ -339,7 +339,7 @@ def publish(run, cfg, meta, matrix, gate, excluded):
                                "samples_sha256": digest(d / "samples.csv")})
     save(d / "feasibility_report.json", {"verdict": "GO_WITH_CAVEATS",
          "biological_units_per_condition": gate["biological_units_per_condition"], "question": cfg["study_question"]})
-    save(run / "execution_plan.json", {"runner": "scripts/run_epigenomics.py", "assay_id": cfg["accession"],
+    save(run / "execution_plan.json", {**(integrity.vg.read_json(run/integrity.PLAN) or {}), "runner": "scripts/run_epigenomics.py", "assay_id": cfg["accession"],
          "design": gate["design"], **{k: cfg[k] for k in ("modality", "assay", "ncbi_taxon_id", "study_question",
                                                            "estimand_scope", "contrast")}})
     path = d / "design_gate.json"
@@ -430,6 +430,7 @@ def approve(run):
     require(method in METHODS, f"Choose normalization from {METHODS}")
     cfg = load(d / "config.json")
     excluded = exclusions(dec)
+    integrity.register(run, "peaks", dec["filter"], excluded)
     meta = table(d / "intake_samples.csv")
     require(set(excluded) <= set(meta.sample_id), "Unknown excluded sample")
     meta = meta.loc[~meta.sample_id.isin(excluded)].reset_index(drop=True)
@@ -541,7 +542,7 @@ def _model(run):
     save(out / "sensitivity_summary.json", sensitivity)
     emp = load(q / "qc_empirical.json")
     reasons = small_sample_reasons(run, gate)
-    summary = {"assay": cfg["assay"], "normalization": cfg["normalization"], "attrition": attrition,
+    summary = {"features_tested":len(de), "assay": cfg["assay"], "normalization": cfg["normalization"], "attrition": attrition,
                "sensitivity": sensitivity, "biological_units_per_condition": gate["biological_units_per_condition"],
                "acquisition_order": gate["acquisition_order"], "excluded": load(d / "manifest.json")["excluded"],
                "residual_df": gate["residual_df"], "blacklist_audited": emp["blacklist_audited"],

@@ -292,6 +292,8 @@ class Exports(Case):
             out/"variance_explained.csv", index=False)
         report.plot_audit(audit, out)
         report.model_plot(out, run, "B2")
+        import data_forensics as df
+        df.receipt(run,[],attempts=1,features_tested=None,passing=None)
         report.report(run, dest, lock, dict(round=1, gate_status="TEST_PASS"))
         pdf = subprocess.run(["pdftotext", dest/"Integration_Report.pdf", "-"], capture_output=True, text=True, check=True)
         for text in (pdf.stdout, (dest/"integration_schematic.html").read_text(),
@@ -307,6 +309,8 @@ class Mutations(Case):
         source, _, self.bulk = build("base")
         self.run_dir = self.dir/"CITESEQ"
         shutil.copytree(source, self.run_dir, ignore=shutil.ignore_patterns("final_handoff"))
+        import data_forensics as df
+        shutil.copytree(df.anchor(source),df.anchor(self.run_dir),dirs_exist_ok=True)
         self.views = pick(deepcopy(BUILT["base"][1]))
         for v in self.views:
             v["run_dir"] = str(self.run_dir)
@@ -561,6 +565,9 @@ class FurtherNegatives(Mutations):
         source = Path(self.bulk["run_dir"])
         run = Path(tempfile.mkdtemp(dir=self.dir))/"Protein"
         shutil.copytree(source, run)
+        if (source/"numeric_plan_lock.json").exists():
+            import data_forensics as df
+            shutil.copytree(df.anchor(source),df.anchor(run),dirs_exist_ok=True)
         self.bulk = dict(self.bulk, run_dir=str(run))
         self.promote(run, [self.bulk])
 

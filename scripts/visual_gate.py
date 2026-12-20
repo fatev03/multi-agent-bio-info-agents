@@ -352,7 +352,7 @@ def build_package(run: Path, folder: Path, *, gate_record_rel: str, fixture: boo
                           "media_type": spec["media_type"], "sha256": artifacts.get(spec["file"], ""),
                           "expected_pages": spec["expected_pages"], "render": dict(spec.get("render") or {}),
                           "rendered_pages": {"dir": spec["pages_dir"], "sha256": pages}})
-    package = {"schema": PACKAGE_SCHEMA, "run_id": run.name, "package_generation_id": uuid.uuid4().hex,
+    package = {"attempt_ledger": (gate.get("numeric_integrity") or {}).get("attempt_ledger"), "schema": PACKAGE_SCHEMA, "run_id": run.name, "package_generation_id": uuid.uuid4().hex,
                "created_utc": now_utc(), "fixture": fixture is True,
                "scientific_gate_record": {"path": gate_record_rel, "sha256": sha256_file(gate_path),
                                           "stage": gate.get("stage"), "round": gate.get("round")},
@@ -594,11 +594,13 @@ def file_lock(path, exclusive=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
+        import stat
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("nonregular lock")
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        os.close(fd)  # close releases flock, including when validation failed before locking
 
 
 def write_new_json(path: Path, obj) -> None:
@@ -616,10 +618,10 @@ def write_new_json(path: Path, obj) -> None:
         os.unlink(tmp)
 
 
-def write_checkpoint(folder: Path, generation: str, count: int, head_sha: str) -> None:
+def write_checkpoint(folder: Path, generation: str, count: int, head_sha: str, attempt_ledger) -> None:
     """Atomically replace HISTORY_HEAD.json (temporary file outside the history folder, fsync, os.replace). Only
     called under the exclusive lock, right after a verified append; never to roll the checkpoint back."""
-    body = {"schema": HEAD_SCHEMA, "package_generation_id": generation, "revision_count": count,
+    body = {"attempt_ledger": attempt_ledger, "schema": HEAD_SCHEMA, "package_generation_id": generation, "revision_count": count,
             "head_seq": count - 1, "head_sha256": head_sha, "updated_utc": now_utc()}
     fd, tmp = tempfile.mkstemp(dir=folder.parent, prefix=f".tmp_{generation}_{HEAD_NAME}.")
     try:
@@ -641,7 +643,7 @@ def write_genesis(run: Path, package: dict) -> None:
     body["revision_sha256"] = canonical_sha256(body)
     folder = safe_path(run, receipt_dir_rel(package), under="05_review")
     write_new_json(folder / "rev_0000.json", body)
-    write_checkpoint(folder, package["package_generation_id"], 1, body["revision_sha256"])
+    write_checkpoint(folder, package["package_generation_id"], 1, body["revision_sha256"], package.get("attempt_ledger"))
 
 
 def _mark(folder: Path, marker: str, reasons: list[str], extra: dict) -> None:
@@ -721,7 +723,9 @@ def _checkpoint_reasons(folder: Path, names, handoff: dict, generation: str) -> 
         head = load_receipt_file(folder / HEAD_NAME)
     except (OSError, ValueError) as exc:
         return [f"the receipt history checkpoint {HEAD_NAME} is missing or unreadable ({exc})"]
-    keys = ("schema", "package_generation_id", "revision_count", "head_seq", "head_sha256", "updated_utc")
+    if not isinstance(head, dict) or head.get("attempt_ledger") != (handoff.get("numeric_integrity") or {}).get("attempt_ledger"):
+        return ["attempt ledger differs from visual checkpoint"]
+    keys = ("attempt_ledger", "schema", "package_generation_id", "revision_count", "head_seq", "head_sha256", "updated_utc")
     if not _exact_keys(head, keys) or head["schema"] != HEAD_SCHEMA or head["package_generation_id"] != generation \
             or type(head["revision_count"]) is not int or head["revision_count"] < 1 \
             or head["head_seq"] != head["revision_count"] - 1 or not isinstance(head["head_sha256"], str) \
@@ -1304,7 +1308,7 @@ def add_inspections(run: Path, new: list[dict], *, expected_package_sha256: str 
                     "binding": bindings, "inspection": entry, "written_utc": now_utc()}
             body["revision_sha256"] = canonical_sha256(body)
             write_new_json(folder / f"rev_{seq:04d}.json", body)
-            write_checkpoint(folder, package["package_generation_id"], seq + 1, body["revision_sha256"])
+            write_checkpoint(folder, package["package_generation_id"], seq + 1, body["revision_sha256"], package.get("attempt_ledger"))
             entries.append(entry)
             head = body["revision_sha256"]
         handoff_path = safe_path(run, HANDOFF_REL, under="final_handoff")
@@ -1323,6 +1327,20 @@ def project_root_of(run: Path) -> Path:
     return run.parent.parent if run.parent.name == "runs" else Path(__file__).resolve().parents[1]
 
 
+def verify_numeric_package(run, package, gate):
+    from data_forensics import require
+    from numeric_report import verify_reports
+    require(package["reports"] and package["attempt_ledger"] == gate["numeric_integrity"]["attempt_ledger"],
+            "missing reports or stale attempt binding")
+    specs = []
+    for report in package["reports"]:
+        path = safe_path(run, report["path"], under="final_handoff")
+        require(path.parent == run.resolve()/"final_handoff" and sha256_file(path) == report["sha256"],
+                "changed report")
+        specs.append(dict(report, file=path.name))
+    verify_reports(run, run/"final_handoff", specs)
+
+
 def scientific_errors(run: Path, package: dict) -> list[str]:
     """Re-run the complete scientific gate verification (gate_verify.verify_gate) at release time: canonical latest
     round, both reviewers, explicit fixture flags, reviewed evidence bytes, Tier A reports and Stage 3 parents."""
@@ -1339,6 +1357,12 @@ def scientific_errors(run: Path, package: dict) -> list[str]:
         errors.append(f"the package was sealed against {record.get('path')}, not the latest gate record {canonical}")
     if gate.get("numeric_integrity") != read_json(run / HANDOFF_REL).get("numeric_integrity"):
         errors.append("numeric integrity binding changed in HANDOFF.json")
+    if gate.get("numeric_integrity"):
+        import data_forensics
+        try:
+            verify_numeric_package(run, package, gate)
+        except data_forensics.ERRORS as exc:
+            errors.append(f"numeric disclosure verification failed: {exc}")
     if gate.get("bundle_sha256") != package.get("bundle_sha256"):
         errors.append("bundle_sha256 differs from the verified scientific gate")
     return errors
@@ -1816,9 +1840,11 @@ def seal_handoff(run: Path, folder: Path, *, gate: dict, reports: list[dict], fi
     if not fixture and not gate.get("numeric_integrity"):
         raise ValueError("SANITY_FAIL missing live numeric integrity record")
     if gate.get("numeric_integrity"):
-        df.check(run, fixture=fixture, expected=gate["numeric_integrity"])
+        df.check(run, fixture=fixture, expected=gate["numeric_integrity"], staging=folder)
         disclosure = df.report(run)
-        (folder / "numeric_integrity.txt").write_text(disclosure)
+        (folder / "numeric_integrity.txt").write_text(df.report(run,full=True))
+        from numeric_report import verify_reports
+        verify_reports(run, folder, reports)
         handoff_fields = dict(handoff_fields, numeric_integrity=gate["numeric_integrity"])
     else:
         disclosure = None
@@ -1936,10 +1962,18 @@ def make_demo_package(run: Path, *, fixture: bool = False, reports=(("report", "
     status = "TEST_PASS" if fixture else "PASS"
     (out / "figures").mkdir(parents=True, exist_ok=True)
     write_json(out / FIGURE_MANIFEST_REL, {"schema": "figure_manifest/1", "figures": [{"figure_id": "demo"}]})
+    import numeric_report
+    from reportlab.pdfgen.canvas import Canvas
+    (out/"numeric_integrity.txt").write_text(numeric_report.report(run,full=True))
     specs = []
     for rid, media, n in reports:
         name = f"{rid}.{media}"
-        (out / name).write_bytes(b"%PDF-1.4\n" + rid.encode() if media == "pdf" else f"<svg>{rid}</svg>".encode())
+        if media == "pdf":
+            canvas = Canvas(str(out/name))
+            numeric_report.canvas_pages(canvas,numeric_report.report(run))
+            canvas.save()
+        else:
+            (out/name).write_text(numeric_report.schematic(run,f"<html><body>{rid}</body></html>"))
         pages = review / f"{rid}_pages"
         pages.mkdir(exist_ok=True)
         for i in range(1, n + 1):
@@ -1999,6 +2033,8 @@ def clone_run(run: Path, root: Path, tag: str) -> Path:
     """Copy a run to root/clone_<tag>/runs/<same name> (run_id is the folder name), for destructive checks."""
     dest = root / f"clone_{tag}" / "runs" / run.name
     shutil.copytree(run, dest, symlinks=True)
+    from data_forensics import anchor
+    shutil.copytree(anchor(run),anchor(dest),dirs_exist_ok=True)
     return dest
 
 

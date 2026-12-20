@@ -563,7 +563,12 @@ def stage_views(directory, project, fixture=False):
 def forensic_scan(views, args, report):
     import data_forensics as df
     for view in views:
-        report["findings"].extend(df.scan(view.x, view.name, view.meta.get("condition"), fixture=args.fixture))
+        run = getattr(args, "run_dir", None)
+        if not run and getattr(args, "matrix", None):
+            run = args.matrix.parent.parent
+        plan = (df.vg.read_json(run/df.PLAN) or {}) if run else {}
+        report["findings"].extend(df.scan(view.x, view.name, view.meta.get("condition"), fixture=args.fixture,
+                                          missing=plan.get("modality") == "proteomics"))
     if any(f["severity"] == "SANITY_FAIL" for f in report["findings"]):
         report["status"] = "BLOCK"
         return True
@@ -671,25 +676,24 @@ def main(argv=None):
         report = dict(audit=args.command, status="BLOCK", views={}, findings=[])
         finding(report, "input", "INVALID_INPUT", "SANITY_FAIL", str(exc) or "Empty input")
     import data_forensics as df
-    run = getattr(args, "run_dir", None)
+    run = getattr(args, "run_dir", None) or getattr(args, "integration_dir", None)
     if args.command == "raw-qc" and not run and args.matrix.parent.name in ("00_raw", df.D, df.Q):
         run = args.matrix.parent.parent
-    if run and (run/df.LOCK).exists():
+    if run:
         try:
-            plan, _ = df.locked(run)
-            if df.read(run, df.CHECKPOINT)["count"] or (run/df.LEDGER).exists():
-                df.check(run, fixture=plan.get("fixture", False))
+            df.history_check(run)
         except df.ERRORS as exc:
             finding(report, "run", "CONSERVATION", "SANITY_FAIL", str(exc))
             report["status"] = "BLOCK"
     if run and report["status"] == "BLOCK":
         df.vg._mark(run, "SANITY_FAIL.json", report["findings"], {})
-    if run and not (run/df.LOCK).exists():
+    if run and args.command == "raw-qc" and not (run/df.LOCK).exists():
         df.receipt(run, report["findings"], attempts=0, fixture=args.fixture,
-                   raw=df.raw_hashes(run), **df.provenance())
+                   raw=df.raw_hashes(run), plan_sha256=df.digest(run,df.PLAN) if (run/df.PLAN).exists() else None,
+                   **df.provenance())
     content = json.dumps(report, indent=2, allow_nan=False)
     args.out.mkdir(parents=True, exist_ok=False)
-    if not run or (run/df.LOCK).exists():
+    if not run or args.command == "integration-audit" or (run/df.LOCK).exists():
         df.receipt(args.out, report["findings"], attempts=0, fixture=args.fixture)
     (args.out / "report.json").write_text(content+"\n")
     (args.out / "report.md").write_text(markdown(report))

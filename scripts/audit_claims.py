@@ -675,7 +675,7 @@ def rounded_number(token, actual, operator=None):
     return abs(actual-value) <= Decimal(".5").scaleb((token["exp"] or 0)-token["dec"])
 
 
-def numeric_errors(run):
+def numeric_errors(run, embedded=(), *, staging=None):
     """Check proposals and subsequent interpretation against frozen artifacts only."""
     import data_forensics as df
     from collections import defaultdict
@@ -735,7 +735,52 @@ def numeric_errors(run):
     if summary_record:
         index[df.SUMMARY].append(summary_record)
 
-    def inspect(text, label, fid="", source="", strict=False, extra=()):
+    def scalars(obj):
+        if isinstance(obj, dict):
+            for value in obj.values():
+                yield from scalars(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                yield from scalars(value)
+        elif type(obj) in (float, int):
+            yield obj
+
+    grounded = set(scalars(summary)) | set(scalars(axes)) | set(scalars(df.read(run,df.PLAN)))
+    grounded.update([result["attempts"], result["passing"], result["features_tested"]])
+    locked_inputs = df.read(run,df.PLAN)["numeric_integrity"]["inputs"]
+    for key in locked_inputs:
+        if key.endswith("qc_empirical.json"):
+            empirical = df.read(run,key)
+            grounded.update(scalars(empirical))
+            grounded.add(len(empirical.get("isotypes",[])))
+    grounded.discard(None)
+    views = {}
+    if "04_results/model_attrition.json" in result["artifacts"]:
+        views = df.read(run,"04_results/model_attrition.json").get("views",{})
+        grounded.add(len(views))
+        grounded.update(row["input"]-row["retained"] for row in views.values())
+    for artifact in result["artifacts"]:
+        if artifact.endswith((".csv",".tsv")):
+            for row in df.rows(run/artifact):
+                grounded.update(x for x in map(fnum,row.values()) if x is not None and math.isfinite(x))
+        elif artifact.endswith(".json"):
+            grounded.update(scalars(df.read(run,artifact)))
+
+    from bisect import bisect_left
+    grounded = sorted(grounded)
+
+    def inspect(text, label, fid="", source="", extra=()):
+        text = re.sub(r"(?m)^\s*Evidence SHA-256\s*/\s*[0-9a-f]{24}\s+\d+\s*$","",text)
+        text = re.sub(r"(?m)^\s*\d+\.\s+","",text)
+        text = re.sub(r"\bairway \d+\.\d+\.\d+","airway",text)
+        text = re.sub(r"(?im)^(?:.*Stage [0-5] numerical evidence\s+\d+\s*/\s*\d+|#+ Round \d+ / \w+)\s*$","",text)
+        text = re.sub(r"\b(?:Stage [0-5]|within\s+100 kb|Absolute depth correlations\s+above 0\.70|Either weight exceeded 0\.95|log2\(1 \+ CPM\))\b","",text,flags=re.I)
+        # Keep punctuation adjacent to identifiers out of the identifier itself.
+        text = re.sub(r"(?<=\w)\.\s+(?=(?:p(?:adj|value)?|fdr|log2fc)\s*[=:<>])", " ", text, flags=re.I)
+        text = re.sub(r"\b(?:Seurat|PyDESeq2|edgeR)\s+v?\d+(?:\.\d+){1,3}", "", text)
+        text = re.sub(r"\b(?:0[0-5]_\w+/)*[\w.-]+\.(?:csv|tsv|json|pdf|h5ad|h5mu)\b", "", text)
+        text = re.sub(r"\b(p|padj|fdr|log2fc)\s+(?:was |is )?(?:about|approximately)\s+", r"\1=", text, flags=re.I)
+        text = re.sub(r"(?<=\d)\s+independent\s+(?=donors?|samples?)", " ", text, flags=re.I)
         if re.search(r"\b(?:p|padj|fdr|log2fc|effect size|n)\s*[=:]\s*[+-]?(?:inf(?:inity)?|nan)\b", text, re.I):
             errors.append(f"{label} nonfinite assertion")
         text = text.replace("**", "").replace("`", "").replace("−", "-")
@@ -744,8 +789,10 @@ def numeric_errors(run):
         text = _POW.sub(lambda m: m["m"]+"e"+str(_ival(m["e"])), text)
         text = _POW10.sub(lambda m: "1e"+str(_ival(m["e"])), text)
         for sentence in re.split(r"(?<=[.!?])\s+|\n|;", text):
-            features = set(re.findall(r"[\w.-]+", sentence)) & by_feature.keys()
+            features = {word.strip(".") for word in re.findall(r"[\w.-]+", sentence)} & by_feature.keys()
             if fid:
+                if features - {fid}:
+                    errors.append(f"{label} conflicting feature in statement")
                 features = {fid}
             matches = []
             for match in _NUM.finditer(sentence):
@@ -754,7 +801,23 @@ def numeric_errors(run):
                 unit = re.match(r"\s+(?:(input|ingested|retained|analyzed|tested|excluded)\s+)?(donors?|samples?|features?)\b", suffix, re.I)
                 token = extract_numbers(match.group())[0]
                 op = tag[2] if tag else None
+                typed = _METRICS.get(re.sub("[ _-]", "", tag[1].lower())) if tag else None
+                if typed:
+                    if token["pct"]:
+                        if typed not in ("p","fdr"):
+                            errors.append(f"{label} invalid metric percentage")
+                        token = dict(token, exp=(token["exp"] or 0)-2)
+                    matches.append((typed, token, op))
+                    continue
+                if re.match(r"\s+(?:model(?:l)?ing )?attempts?\b", suffix, re.I):
+                    from decimal import Decimal
+                    if token["pct"] or Decimal(match.group().replace(",", "")) != result["attempts"]:
+                        errors.append(f"{label} incorrect attempt count")
+                    continue
                 if token["pct"]:
+                    if tag and not unit:
+                        errors.append(f"{label} percentage used as a count")
+                        continue
                     pool = percentages
                     if re.search(r"pass|significant|fdr", sentence, re.I):
                         pool = passing_pct
@@ -774,26 +837,39 @@ def numeric_errors(run):
                     if key != "n":
                         key = key.rstrip("s")+"s"
                     pool = [counts.get(key)]
+                    for name, fit in summary.get("fits",{}).items():
+                        if re.search(rf"\bCell type {re.escape(name)}\b",sentence):
+                            pool = [fit.get(key)]
+                    if key == "features" and re.search(r"direction for .* of $", prefix):
+                        pool = [fit.get("features") for fit in summary.get("fits",{}).values()]
                     if re.match(r"\s+(?:(?:donors?|samples?) )?per (group|condition|arm)", suffix):
                         pool = per_group
                     elif key in axes:
                         context = (prefix[-18:]+" "+(unit[1] or "" if unit else "")).lower()
                         if re.search(r"input|ingested|original|initial", context):
                             pool = [axes[key]["N_input"]]
+                            if key == "features" and views:
+                                pool = [row["input"] for row in views.values()]
                         elif "excluded" in context:
                             pool = [len(axes[key]["excluded"])]
                         elif key == "features" and re.match(r"\s+features? (?:pass|significant)", suffix, re.I):
                             pool = [result["passing"]]
                         elif key == "features" and "discordant" in suffix.lower():
                             pool = [len(result["discordant"])]
-                elif strict:
-                    pool = [*extra, *[fnum(v) for v in summary.values() if not isinstance(v, (list, dict))]]
-                else:
+                    from decimal import Decimal
+                    count = Decimal(match.group().replace(",", "").replace("–","-"))
+                    if count != count.to_integral_value() or count not in pool:
+                        errors.append(f"{label} unsupported count {match.group()}")
                     continue
+                else:
+                    pos = bisect_left(grounded,token["value"] * 10.0**(token["exp"] or 0))
+                    pool = [*extra, *grounded[max(0,pos-1):pos+1]]
                 if not any(rounded_number(token, v, op) for v in pool):
                     errors.append(f"{label} unsupported {match.group()}")
             if matches:
-                candidates = ((path, r) for path, records in index.items() for r in records)
+                if len(features)>1:
+                    errors.append(f"{label} ambiguous feature")
+                candidates = ((df.SUMMARY, r) for r in index.get(df.SUMMARY, ()) if source == df.SUMMARY)
                 if features:
                     candidates = (item for feature in features for item in by_feature[feature])
                 if not any((not source or path == source) and all(rounded_number(tok, row.get(k), op)
@@ -801,34 +877,72 @@ def numeric_errors(run):
                     errors.append(f"{label} unsupported {[(k, tok['text']) for k,tok,_ in matches]}")
 
     out, review = run/"04_results", run/"05_review"
-    narratives = [*review.glob("stage*_proposal.md"), *review.glob("stage*_rebuttal*.md"),
-                  *review.glob("*summary*.md"), *out.glob("*.md"), *out.glob("*summary*.txt"),
-                  *run.glob("*summary*.md"), *run.glob("*summary*.txt")]
-    excluded = [*axes["samples"]["excluded"], *axes["donors"]["excluded"]]
+    narratives = []
+    for path in run.rglob("*"):
+        rel = path.relative_to(run)
+        if rel.parts[0] in ("00_raw", "01_download", "02_qc_and_prep", "02_harmonization",
+                            "03_confounders", "attempt_starts", "attempt_ledger", ".preflight"):
+            continue
+        if staging and path.is_relative_to(staging) and staging != run/"final_handoff":
+            rel = Path("final_handoff")/path.relative_to(staging)
+        if any(part in ("agent_instructions","scripts","policy_snapshot","receipts") for part in rel.parts):
+            continue
+        if path.suffix.lower() not in (".md",".txt",".rst",".markdown",".html",".htm"):
+            continue
+        if rel.as_posix() in ("final_handoff/CLAUDE.md","final_handoff/requirements-airway.txt"):
+            continue
+        if path.name in ("R_session.txt","R_log.txt","QFeatures_library.txt","numeric_integrity.txt"):
+            continue
+        if path.is_dir():
+            continue
+        narratives.append(path)
+    excluded = [(axis[:-1], key, reason) for axis in ("samples","donors")
+                for key,reason in axes[axis]["excluded"].items()]
     disclosure = "## "+df.report(run)
 
-    def narrative(text, name, required=True, strict=True):
+    def narrative(text, name, required=True, fid="", source="", extra=()):
         if not isinstance(text, str):
             errors.append(f"{name} malformed narrative")
             return
-        if excluded and required:
-            for key in excluded:
-                if not re.search(rf"\bexcluded\b[^.\n]*?(?<!\w){re.escape(key)}(?!\w)|(?<!\w){re.escape(key)}(?!\w)[^.\n]*?\bexcluded\b", text, re.I):
-                    errors.append(f"{name} omitted exclusion {key}")
+        supplied = disclosure in text
         text = text.replace(disclosure, "")
-        if excluded and (re.search(r"\b(no|zero|0)\b[^.\n]{0,20}\bexclu|\ball (samples|donors) (were )?retained", text, re.I)
-                         or any(re.search(rf"(?<!\w){re.escape(key)}(?!\w)[^.\n]{{0,20}}\b(retained|included|not excluded)\b", text, re.I)
-                                for key in excluded)):
+        for axis,key,reason in excluded:
+            pattern = rf"(?<!\w){re.escape(key)}(?!\w)"
+            mentions = [line for line in text.splitlines() if re.search(pattern,line)
+                        and (len(key)>1 or re.search(r"exclu|sample|donor",line,re.I))]
+            if required and not supplied and not mentions:
+                errors.append(f"{name} omitted exclusion {key}")
+            for line in mentions:
+                if not re.search(rf"\bexcluded\s+(?:{axis}\s+)?{pattern}\s*\({re.escape(reason)}\)",line,re.I):
+                    errors.append(f"{name} missing exclusion reason for {key}")
+        if excluded and re.search(r"\b(no|zero|0)\b[^.\n]{0,20}\bexclu|\ball (samples|donors) (were )?retained",text,re.I):
             errors.append(f"{name} contradicts exclusions")
-        inspect(text, name, strict=strict)
+        for match in re.finditer(r"\bexcluded\s+(feature|cell)\s+([^\s()]+)", text, re.I):
+            axis, key = match[1].lower()+"s", match[2].rstrip(".,;")
+            reason = axes.get(axis, {}).get("excluded", {}).get(key)
+            if reason is None or not text[match.end():].lstrip().startswith(f"({reason})"):
+                errors.append(f"{name} missing or invalid exclusion reason for {key}")
+        inspect(text, name, fid, source, extra)
 
     for path in sorted(narratives):
         text = df.vg.safe_path(run, path.relative_to(run).as_posix()).read_text()
-        required = path.name.endswith(("_proposal.md", "interpretation.md", "summary.md", "summary.txt"))
-        narrative(text, path.name, required, strict=required and not path.name.endswith("_proposal.md"))
-    for key, value in summary.items():
-        if isinstance(value, str) and key in ("summary", "narrative", "interpretation", "conclusion", "claims"):
-            narrative(value, key)
+        if path.suffix.lower() in (".html",".htm"):
+            from numeric_report import html_text
+            text = html_text(text).replace(df.report(run),"")
+        narrative(text, path.name, bool(re.search("proposal|interpretation|summary|rebuttal|narrative",path.name,re.I)))
+    for label, prose in embedded:
+        narrative(prose, label, False)
+    def inspect_fields(obj, field=""):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                inspect_fields(value, key)
+        elif isinstance(obj, list):
+            for value in obj:
+                inspect_fields(value, field)
+        elif isinstance(obj, str) and field.lower() in ("summary", "narrative", "interpretation",
+                                                        "conclusion", "claims", "statement", "prose"):
+            narrative(obj, field)
+    inspect_fields(summary)
     for name in ("scientific_claims.csv", "claims_table.csv"):
         if (out/name).is_file():
             for row in df.rows(df.vg.safe_path(run, "04_results/"+name)):
@@ -860,7 +974,7 @@ def numeric_errors(run):
                             inspect(f"{field.replace('_', ' ')}={row[field]}", name, fid, source)
                 for field in ("statement", "summary", "claim", "narrative", "caveats"):
                     if row.get(field):
-                        inspect(row[field], name, fid, source, strict=True, extra=extra)
+                        narrative(row[field], name, False, fid, source, extra)
     return errors
 
 

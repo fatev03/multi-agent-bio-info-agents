@@ -127,6 +127,7 @@ def analyze(run, caught=()):
                   "na_fraction": original.isna().mean(axis=1)}).rename_axis("feature_id").to_csv(qc / "zero_audit.csv")
     write_json(qc / "qc_empirical.json", {"features": len(original), "samples": len(meta), "donors": 4,
                "all_zero": int(original.eq(0).all(axis=1).sum()), "na_values": int(original.isna().sum().sum())})
+    integrity.register(run, "bulk", THRESHOLDS)
     write_json(qc / "qc_thresholds.json", THRESHOLDS)
     python("validate_design.py", "--thresholds-json", qc / "qc_thresholds.json", "--out", qc / "threshold_gate.json")
     keep = model.ge(THRESHOLDS["min_count"]).sum(axis=1).ge(THRESHOLDS["min_samples"])
@@ -236,7 +237,7 @@ def analyze(run, caught=()):
         cols = ["log2FoldChange", "lfcSE", "padj"]
         top.loc[:, cols].to_csv(results / "claims_table.csv")
         write_json(results / "analysis_summary.json", {
-            "features_source": len(original), "features_tested": len(filtered), "features_fdr_available": int(de["padj"].notna().sum()),
+            "features_source": len(original), "features_modeled": len(de), "features_tested": int(de["padj"].notna().sum()), "features_fdr_available": int(de["padj"].notna().sum()),
             "features_fdr_lt_0_05": int(hit.sum()), "all_zero_source": int(original.eq(0).all(axis=1).sum()),
             "sample_ids": meta.index.tolist(), "samples": len(meta), "donors": 4,
             "library_min_millions": float(sample_qc["sum_estimated_counts"].min()/1e6),

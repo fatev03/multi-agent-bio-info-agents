@@ -371,6 +371,8 @@ def diagnostics(doc, fixture=False):
     # uncertainty column can become an observation in a donor leverage calculation.
     views, weights = diagnostic_views(doc, fixture)
     report = dict(audit="integration-audit", views={}, findings=[], scale="linear")
+    if stats.forensic_scan(views, argparse.Namespace(fixture=fixture), report):
+        return report
     stats.integrate(views, "linear", False, weights, report)
     statuses = {f["severity"] for f in report["findings"]}
     report["status"] = "BLOCK" if "BLOCK" in statuses else "WARN" if statuses else "PASS"
@@ -406,6 +408,10 @@ def prepare(run, manifest, fixture):
         require(sorted(expected) == report["matched_donors"], "Diagnostic overlap differs from verified donors")
     else:
         report = diagnostics(doc, fixture)
+        if report["status"] == "BLOCK":
+            save(h/AUDIT, report)
+            integrity.vg._mark(run, "SANITY_FAIL.json", report["findings"], {})
+            raise ValueError(str(report["findings"]))
     report.update(regime=doc["regime"], fixture=fixture, validator_notes=validated["warnings"])
     report["caveats"] = sorted({f["code"] for f in report["findings"]})
     if doc["regime"] in ("A", "C"):
@@ -514,6 +520,9 @@ def approve(run, fixture):
     stamp = datetime.fromisoformat(plan["timestamp_utc"])
     require(stamp.tzinfo and mtime(h/AUDIT) <= stamp <= datetime.now(timezone.utc), "Decision predates audit or is in future")
     check_plan(plan, doc["regime"], audit["caveats"])
+    if not (run/integrity.PLAN).exists():
+        save(run/integrity.PLAN, dict(fixture=fixture, runner="scripts/run_integration.py"))
+    integrity.register(run, "integration", plan)
     folder = h/"model_inputs"
     folder.mkdir(exist_ok=True)
     script = folder/"03_integration.R"

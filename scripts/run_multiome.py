@@ -98,6 +98,7 @@ def approve(run):
     intake = load(d / DESIGN)["inputs"]
     require(intake["counts"]["sha256"] == sha256(raw) and intake["metadata"]["sha256"] == sha256(d / "obs.csv"),
             "Stale intake design")
+    integrity.register(run, "cell", f)
     original = read_pair(raw)
     a, rna = filter_pair(q, *original, f)
     a.obs.to_csv(q / "obs.csv", index=False)
@@ -163,7 +164,7 @@ def _model(run):
         repeat = design_gate(Path(tmp.name), cfg, path, q / "obs.csv")
     require(design == repeat, "Filtered design or donor residual_df changed")
     proposal = run / REV / "stage2_proposal.md"
-    require(not proposal.exists() and not any(out.iterdir()), "Use a fresh output directory")
+    require(not proposal.exists() and integrity.fresh_output(run), "Use a fresh output directory")
     a, rna = read_pair(path)
     require(a.obs.to_csv(index=False) == (q / "obs.csv").read_text(), "Filtered obs mismatch")
     (out / "scripts").mkdir()

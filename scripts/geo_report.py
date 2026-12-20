@@ -133,7 +133,7 @@ def report(path, run, cfg, summary, review_notes):
     paragraph("Model and live review", "Title")
     con = cfg["contrast"]
     paragraph(f'{con["numerator"]} versus {con["denominator"]} using model {summary["design"]}.')
-    paragraph(f'{summary["features_tested"]:,} genes entered the model, '
+    paragraph(f'{summary["features_modeled"]:,} genes entered the model, '
               f'{summary["features_fdr_available"]:,} received an adjusted p-value, and '
               f'{summary["features_fdr_lt_0_05"]:,} were below BH FDR 0.05.')
     picture("model_qc")

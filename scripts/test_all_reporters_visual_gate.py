@@ -92,16 +92,18 @@ def plot(path: Path, title: str) -> None:
 def stand_in_pdf(path: Path, images, pages: int = 2) -> None:
     """Used in place of the reportlab drawing code: a real PDF of `pages` pages built from run figures."""
     images = [Path(p) for p in images if Path(p).is_file()] or [None]
-    with PdfPages(path, metadata={"CreationDate": None, "ModDate": None}) as pdf:
-        for i in range(pages):
-            fig, ax = plt.subplots(figsize=(8.27, 11.69))
-            image = images[i % len(images)]
-            if image is not None:
-                ax.imshow(plt.imread(image))
-            ax.set_title(f"{path.stem} page {i + 1}")
-            ax.set_axis_off()
-            pdf.savefig(fig)
-            plt.close(fig)
+    from reportlab.pdfgen.canvas import Canvas
+    import numeric_report
+    run = next((p for p in path.parents if (p/"numeric_plan_lock.json").exists()), None)
+    canvas = Canvas(str(path))
+    for i in range(pages):
+        image = images[i % len(images)]
+        if image:
+            canvas.drawImage(str(image), 30, 250, 500, 300, preserveAspectRatio=True)
+        canvas.showPage()
+    if run is not None:  # mixed-fixture negative deliberately has no numeric record
+        numeric_report.canvas_pages(canvas,numeric_report.report(run))
+    canvas.save()
 
 
 def png_bytes(payload: bytes, width: int = 64) -> bytes:
@@ -305,7 +307,7 @@ def build_airway(run: Path, fixture: bool):
     import run_critic
     common(run, "GSE52778", fixture)
     for rel in AIRWAY_FILES:
-        write(run, rel, "id,value\nx,1\n")
+        write(run, rel, {} if rel.endswith(".json") else "id,value\nx,1\n")
     write(run, "01_download/manifest.json", {"geo_preflight": None})
     write(run, "01_download/download_subset.sh", "#!/bin/sh\necho airway\n")
     write(run, "01_download/design_gate.json", {"status": "PASS", "biological_n_donors": 4})
@@ -407,7 +409,8 @@ def build_integration(run: Path, fixture: bool, renderer=True):
 
     def stub(run_, dest, lock_, record_):
         counts = json.loads((run_ / "04_results/model_attrition.json").read_text())
-        (dest / "integration_schematic.html").write_text(integration_report.schematic(lock_, counts))
+        import numeric_report
+        (dest / "integration_schematic.html").write_text(numeric_report.schematic(run_,integration_report.schematic(lock_, counts)))
         stand_in_pdf(dest / "Integration_Report.pdf", sorted((run_ / "04_results").glob("*.png")))
     reviewed = {f"run/04_results/{p.name}" for p in (run / "04_results").iterdir()}
     units = {"rna": ({f"r{i}" for i in range(6)}, "runs/p1/01_download/samples.csv: distinct unit"),
@@ -463,12 +466,72 @@ def check_live(name: str, run: Path, expect: dict) -> None:
         want = expect.get("per_figure", {}).get(fid, expect["donors"])
         assert fig["n_independent_donors"] == want and fig["donor_count_source"], (name, fid, fig)
         assert fig["synthetic"] is False and fig["visual_inspection"] == vg.PENDING, (name, fid)
-    assert vg.evaluate(run)["release_status"] == vg.BLOCKED
+    assert vg.evaluate(run)["release_status"] == vg.BLOCKED, vg.evaluate(run)
+
+
+def check_disclosure(run):
+    import numeric_report as nr
+    import data_forensics as df
+    from reportlab.pdfgen.canvas import Canvas
+    from unittest import TestCase
+    check = TestCase()
+    expected = df.report(run)
+    record = vg.load_package(run)[1]
+    for report in record["reports"]:
+        path = run/report["path"]
+        media = report["media_type"]
+        nr.report_prose(path,media,expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            stripped = Path(tmp)/path.name
+            if media == "pdf":
+                canvas = Canvas(str(stripped))
+                canvas.drawString(20,300,df.TITLE)
+                canvas.save()
+            else:
+                stripped.write_text(path.read_text().replace("Modeling attempts","Removed attempts"))
+            with check.assertRaisesRegex(ValueError,"missing numeric disclosure"):
+                nr.report_prose(stripped,media,expected)
+    numeric = vg.load_json_strict(run/vg.HANDOFF_REL)["numeric_integrity"]
+    head = vg.load_json_strict(run/vg.receipt_dir_rel(record)/vg.HEAD_NAME)
+    check.assertEqual(head["attempt_ledger"],numeric["attempt_ledger"])
+
+
+def check_long_disclosure(tmp):
+    from reportlab.pdfgen.canvas import Canvas
+    import numeric_report as nr
+    import data_forensics as df
+    run = tmp/"long"
+    axes = {}
+    for axis in ("features","cells","samples","donors"):
+        excluded = {f"{axis}_{i:04d}":"low support" for i in range(75)}
+        axes[axis] = df.transition(list(excluded),[],excluded)
+    vg.write_json(run/df.LEDGER,{"axes":axes})
+    df.receipt(run,[],attempts=2,features_tested=0,passing=0)
+    full, brief = df.report(run,full=True), df.report(run)
+    assert all(f"{axis}_0074 (low support)" in full for axis in axes)
+    pdf = run/"long.pdf"
+    canvas = Canvas(str(pdf))
+    nr.canvas_pages(canvas,full)
+    canvas.save()
+    assert nr.report_prose(pdf,"pdf",full).count("\f") >= 6
+    html = run/"long.html"
+    html.write_text(nr.schematic(run,"<html><body></body></html>"))
+    assert "numeric_integrity.txt" in brief and "overflow-wrap:anywhere" in html.read_text()
+    assert len(brief.splitlines()) < 15
+    nr.report_prose(html,"html",brief)
+    html.write_text(html.read_text().replace("<pre ","<pre hidden "))
+    from unittest import TestCase
+    with TestCase().assertRaises(ValueError):
+        nr.report_prose(html,"html",brief)
 
 
 def check_tamper(name: str, run: Path) -> None:
     """d) one byte in any page or in figure_manifest.json re-blocks release across repeated verify runs."""
     assert approve(run)["release_status"] == vg.APPROVED, name
+    late = run/"04_results/late-report.md"
+    late.write_text("99 independent donors")
+    assert vg.evaluate(run)["release_status"] == "BLOCKED_SCIENTIFIC_GATE"
+    late.unlink()
     record = vg.load_package(run)[1]
     for report in record["reports"]:
         page = run / report["rendered_pages"]["dir"] / sorted(report["rendered_pages"]["sha256"])[-1]
@@ -716,6 +779,9 @@ def self_test() -> int:
         test_visual_gate.package(multiome)
         assert {r["media_type"] for r in vg.load_package(multiome)[1]["reports"]} == {"pdf", "html"}
         live["multiome"] = multiome
+        for run in live.values():
+            check_disclosure(run)
+        check_long_disclosure(tmp)
         check_contract(tmp, live)
         for name, run in live.items():
             check_tamper(name, run)

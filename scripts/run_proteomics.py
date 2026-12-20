@@ -335,7 +335,7 @@ def publish_cohort(run, cfg, meta, exclusions):
     units = meta.groupby("condition").unit.nunique().to_dict()
     save(d / "feasibility_report.json", {"verdict": "GO_WITH_CAVEATS", "question": cfg["question"],
          "biological_units_per_condition": units, "biological_units": meta.unit.nunique()})
-    save(run / "execution_plan.json", {"modality": "proteomics", "runner": "scripts/run_proteomics.py",
+    save(run / "execution_plan.json", {**(integrity.vg.read_json(run/integrity.PLAN) or {}), "modality": "proteomics", "runner": "scripts/run_proteomics.py",
          "assay_id": cfg["accession"], "ncbi_taxon_id": cfg["ncbi_taxon_id"], "design": cfg["design"],
          "study_question": cfg["question"], "estimand_scope": cfg["estimand_scope"],
          "contrast": [cfg["contrast"][k] for k in ("numerator", "denominator")], "fixture": cfg.get("fixture", False)})
@@ -601,6 +601,7 @@ def approve(run):
     preflight(run, "stage1")
     dec = decision(run)
     removed = exclusions(dec)
+    integrity.register(run, "protein", dec["filter"], removed)
     cfg = check_sources(run, approving=True)
     meta = samples(d / "source_samples.csv", cfg, removed)
     cfg["acquisition_order"] = acquisition_audit(meta.rename(columns={"unit": "donor"}), cfg["contrast"])
@@ -616,6 +617,7 @@ def approve(run):
     code, report = design_check(cfg, q / MODEL, q / "retained_samples.csv")
     require(code == 0, f"Retained design blocked: {report['errors']}")
     publish_cohort(run, cfg, meta, removed)
+    gate(run, cfg, q / MODEL)
     integrity.declare_bulk(run, d / RAW, q / MODEL, removed)
     register(run, cfg, approved=True)
     inputs = {p.name: p for p in (q / "qc_decision.json", q / "qc_empirical.json", q / "matrix_registry.json",
@@ -623,7 +625,6 @@ def approve(run):
                                    d / "feasibility_report.json", d / "intake_samples.csv",
                                    q / "filter_audit.csv", q / "observed_log2.csv", q / MODEL,
                                    d / "manifest.json", d / "proteomics_config.json", d / RAW, run / "execution_plan.json")}
-    gate(run, cfg, q / MODEL)
     gate(run, cfg, extra=inputs)
     preflight(run, "stage2")
 

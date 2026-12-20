@@ -87,7 +87,8 @@ def audit_fdr(run, raw_wald, cooks_outliers):
         raise ValueError("Selected findings differ from the result table")
     discovery_count = int(recomputed.lt(0.05).sum())
     summary = json.loads((results / "analysis_summary.json").read_text())
-    if (len(output), int(eligible.sum()), discovery_count) != (
+    if (len(output), int(eligible.sum()), int(eligible.sum()), discovery_count) != (
+        summary["features_modeled"],
         summary["features_tested"], summary["features_fdr_available"], summary["features_fdr_lt_0_05"]
     ):
         raise ValueError("Model, BH family, or discovery totals differ from the summary")

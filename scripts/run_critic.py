@@ -1561,6 +1561,13 @@ def main() -> int:
             warnings_out: list[str] = []
             record = verify_gate(Path(args.run_dir), args.stage, fixture=args.fixture, project_root=Path.cwd(),
                                  strict_current_policy=args.strict_current_policy, policy_warnings=warnings_out)
+            run = Path(args.run_dir).resolve()
+            if record.get("numeric_integrity") and (run/"final_handoff").exists():
+                import visual_gate as vg
+                handoff, package = vg.load_package(run)
+                if handoff.get("numeric_integrity") != record["numeric_integrity"]:
+                    raise ValueError("Changed numeric handoff binding")
+                vg.verify_numeric_package(run, package, record)
             for message in warnings_out:
                 print(f"WARNING: {message}", file=sys.stderr)
             print(f"Verified {record['gate_status']} evidence for {args.stage}")
