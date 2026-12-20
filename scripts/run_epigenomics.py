@@ -356,6 +356,8 @@ def prepare(run, args):
     d, q = run / D, run / Q
     d.mkdir()
     q.mkdir()
+    cfg = load(args.config)
+    integrity.preregister(run, "peaks", cfg.get("filter"), cfg.get("exclude_samples"))
     cfg, meta, peaks, metrics, bins = intake(args)
     records, hist = qc_metrics(metrics, args.fragments, cfg["assay"])
     ids = meta.sample_id.tolist()
@@ -430,7 +432,7 @@ def approve(run):
     require(method in METHODS, f"Choose normalization from {METHODS}")
     cfg = load(d / "config.json")
     excluded = exclusions(dec)
-    integrity.register(run, "peaks", dec["filter"], excluded)
+    require(dec["filter"] == cfg["filter"], "Filter differs from intake policy")
     meta = table(d / "intake_samples.csv")
     require(set(excluded) <= set(meta.sample_id), "Unknown excluded sample")
     meta = meta.loc[~meta.sample_id.isin(excluded)].reset_index(drop=True)
@@ -448,12 +450,15 @@ def approve(run):
     require(len(x) >= 2 and (x.sum() > 0).all(), "Insufficient peaks or empty retained library")
     if method.startswith("background_"):
         require((d / "background.csv").exists(), "Supply independent background bins at intake")
-        table(d / "background.csv")[["bin_id", *ids]].to_csv(q / "bins.csv", index=False)
+        bins = table(d / "background.csv")[["bin_id", *ids]]
     with tempfile.TemporaryDirectory(dir=q) as temp:
         path = Path(temp)
         x.to_csv(path / MODEL)
         meta.to_csv(path / "samples.csv", index=False)
         gate = design(cfg, path / MODEL, path / "samples.csv", meta)
+        integrity.register(run, "peaks", filters, excluded)
+        if method.startswith("background_"):
+            bins.to_csv(q / "bins.csv", index=False)
         (path / MODEL).replace(q / MODEL)
     regions.to_csv(q / "filter_audit.csv", index=False)
     cfg.update(normalization=method, design=gate["design"], residual_df=gate["residual_df"])

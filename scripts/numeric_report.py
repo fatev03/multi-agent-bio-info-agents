@@ -1,6 +1,7 @@
 """One disclosure, shared by every PDF, schematic and the sealed manifest."""
 from html import escape
 import textwrap
+from PIL import Image, ImageColor
 
 from data_forensics import RECEIPT, report
 
@@ -73,6 +74,128 @@ def html_text(source):
     return "\n".join(parser.parts)
 
 
+def visible_html(source, expected):
+    """Only accept the static disclosure format emitted by schematic()."""
+    import re
+    from html.parser import HTMLParser
+
+    class Disclosure(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+            self.blocks = []
+            self.styles = []
+
+        def handle_starttag(self, tag, attrs):
+            if len(dict(attrs)) != len(attrs):
+                raise ValueError("duplicate HTML attribute")
+            attrs = dict(attrs)
+            if tag in ("script", "link", "iframe", "object") or any(k.startswith("on") for k in attrs):
+                raise ValueError("dynamic disclosure styling")
+            if tag in ("meta", "br", "img", "hr", "input", "source"):
+                return
+            if "pre" in self.stack:
+                raise ValueError("nested disclosure markup")
+            if tag in ("html", "body", "pre"):
+                if set(attrs) - {"style","lang","class","id","dir"}:
+                    raise ValueError("hidden disclosure")
+                self.styles.append(attrs.get("style") or "")
+            if tag == "pre":
+                if self.stack not in (["html"], ["html","body"], ["body"], []):
+                    raise ValueError("unverified disclosure ancestor")
+                self.blocks.append([])
+            self.stack.append(tag)
+
+        def handle_endtag(self, tag):
+            if tag in self.stack:
+                if self.stack[-1] != tag:
+                    raise ValueError("malformed disclosure tree")
+                self.stack.pop()
+
+        def handle_data(self, data):
+            if self.stack and self.stack[-1] == "style":
+                if "@" in data or "\\" in data or data.count("{") != data.count("}"):
+                    raise ValueError("unsupported stylesheet")
+                self.styles.extend(re.findall(r"\{([^{}]*)\}",data))
+            if self.stack and self.stack[-1] == "pre":
+                self.blocks[-1].append(data)
+
+    parser = Disclosure()
+    parser.feed(source)
+    parser.close()
+    if parser.stack or len(parser.blocks)!=1 or "".join(parser.blocks[0]) != expected:
+        raise ValueError("missing numeric disclosure in HTML")
+    # Reject unrecognized CSS rather than emulating a browser cascade. All
+    # selectors, including class and inherited rules, must be safe.
+    safe = {"white-space:pre-wrap", "overflow-wrap:anywhere", "max-width:100%",
+            "margin:4%auto", "margin:6vwauto", "padding:04vw", "padding:1em0",
+            "max-width:920px", "max-width:870px", "background:#fff", "color:#153047",
+            "color:#122f46", "color:#006e67", "font:18pxsystem-ui","font:18px/1.5system-ui",
+            "font-size:18px","font-weight:bold","font-weight:700","line-height:1.15",
+            "border-top:3pxsolid#006e67","width:100%","height:auto","fill:#fff",
+            "fill:#153047","fill:#122f46","fill:#006e67"}
+    for style in parser.styles:
+        if set(re.sub(r"\s+", "", style.lower()).split(";")) - safe - {""}:
+            raise ValueError("hidden or unsupported disclosure styling")
+
+
+def visible_pdf(path, expected):
+    """Poppler interprets graphics state, transforms and Tr. Never request hidden text."""
+    import io
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    def render(args):
+        try:
+            return subprocess.run(args,capture_output=True,check=True,timeout=30).stdout
+        except (subprocess.SubprocessError,OSError) as exc:
+            raise ValueError("cannot inspect PDF drawing operations") from exc
+
+    xml = render(["pdftohtml","-xml","-i","-zoom","2","-stdout",str(path)])
+    try:
+        pages = ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise ValueError("malformed PDF drawing data") from exc
+    fonts, spans, parts = {}, [], []
+    offset = 0
+    for page in pages.iter("page"):
+        fonts.update({f.get("id"):f for f in page.findall("fontspec")})
+        for item in page.findall("text"):
+            word = "".join("".join(item.itertext()).split())
+            if word:
+                spans.append((offset,offset+len(word),page.get("number"),item,fonts[item.get("font")]))
+                offset += len(word)
+                parts.append(word)
+    text = "".join(parts)
+    start, required = 0, {}
+    for line in expected.splitlines():
+        token = "".join(line.split())
+        if not token:
+            continue
+        pos = text.find(token,start)
+        if pos < 0:
+            raise ValueError("missing numeric disclosure in visible PDF drawing operations")
+        start = pos+len(token)
+        for left,right,page,item,font in spans:
+            if right > pos and left < start:
+                required.setdefault(page, set()).add((item,font))
+    for page, items in required.items():
+        data = render(["pdftoppm","-f",page,"-l",page,"-singlefile","-r","144","-gray",str(path)])
+        with Image.open(io.BytesIO(data)) as raster:
+            for item,font in items:
+                x,y,w,h = (int(item.get(k)) for k in ("left","top","width","height"))
+                rgb = ImageColor.getrgb(font.get("color"))
+                if (float(font.get("size")) < 12 or min(rgb)>220 or h<10 or w<2 or
+                        x<0 or y<0 or x+w>raster.width or y+h>raster.height):
+                    raise ValueError("invisible PDF disclosure drawing")
+                crop = raster.crop((x,y,x+w,y+h))
+                histogram = crop.histogram()
+                background = max(range(256),key=histogram.__getitem__)
+                ink = sum(n for i,n in enumerate(histogram) if abs(i-background)>55)
+                if ink < max(4,w*h*.012):
+                    raise ValueError("no visible PDF disclosure ink")
+
+
 def report_prose(path, media, expected):
     """Match every disclosure line in order, allowing line wrapping and running footers."""
     import re
@@ -86,10 +209,10 @@ def report_prose(path, media, expected):
         if proc.returncode:
             raise ValueError(f"unreadable report {path.name}")
         text = proc.stdout.decode("utf8")
+        visible_pdf(path,expected)
     elif media == "html":
         source = path.read_text()
-        if re.search(r"pre\s*\{[^}]*(display\s*:\s*none|overflow\s*:\s*hidden|visibility\s*:\s*hidden)",source,re.I):
-            raise ValueError("hidden disclosure")
+        visible_html(source,expected)
         if "<body" in source.lower():
             body = re.search(r"<body\b[^>]*>.*?</body>", source, re.I | re.S)
             if not body:

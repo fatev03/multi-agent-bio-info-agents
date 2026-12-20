@@ -371,6 +371,8 @@ def prepare(config_path, receipt, source, run, headers_file=None, filelist_file=
         "contrast": [config["contrast"]["numerator"], config["contrast"]["denominator"]],
         "fixture": False, "runner": "scripts/run_geo.py",
     })
+    integrity.preregister(run, "bulk", config["filter"],
+                          {r["sample_id"]:r["reason"] for r in config["samples"] if not r["include"]})
     integrity.register(run, "bulk", config["filter"],
                        {r["sample_id"]:r["reason"] for r in config["samples"] if not r["include"]})
     save(intake / "study_config.json", config)

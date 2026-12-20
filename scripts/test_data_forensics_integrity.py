@@ -74,6 +74,7 @@ class Integrity(unittest.TestCase):
 
     def declare(self):
         import data_forensics as df
+        df.preregister(self.run,"bulk",df.read(self.run,df.Q+"/qc_thresholds.json"),{"g":"failed QC"})
         with patch.object(df, "provenance", return_value=dict(git_sha="a"*40,git_dirty=False)):
             df.register(self.run, "bulk", df.read(self.run, df.Q+"/qc_thresholds.json"), {"g":"failed QC"})
         df.declare_bulk(self.run, self.raw/"counts.csv", self.q/"counts_qced.csv", {"g": "failed QC"})
@@ -354,6 +355,7 @@ class Integrity(unittest.TestCase):
         self.fit()
         path = self.run/"report.pdf"
         SimpleDocTemplate(str(path), pageCompression=0).build([Spacer(1, 10), *numeric_report.flowables(self.run)])
+        numeric_report.report_prose(path,"pdf",df.report(self.run))
         content = path.read_bytes().decode("latin1")
         for token in ("FDR passing 0", "D6", "Modeling attempts 2", "WARN"):
             self.assertIn(token, content)
@@ -407,6 +409,7 @@ class Integrity(unittest.TestCase):
         self.assertTrue((self.run/df.MARK).exists())
 
     def test_adhoc(self):
+        df.preregister(self.run,"bulk",df.read(self.run,df.Q+"/qc_thresholds.json"),{"g":"failed QC"})
         df.register(self.run, "bulk", df.read(self.run, df.Q+"/qc_thresholds.json"), {"g":"failed QC"})
         with self.assertRaises(ValueError):
             df.declare_bulk(self.run, self.raw/"counts.csv", self.q/"counts_qced.csv", {"g":"choose after QC"})
@@ -591,6 +594,221 @@ class Integrity(unittest.TestCase):
             with self.assertRaises(exc), df.attempt(self.run):
                 raise exc("missing artifact")
             self.assertEqual(df.read(self.run,df.RECEIPT)["status"],"BLOCK")
+
+    def test_redirected_anchor(self):
+        import shutil
+        self.declare()
+        self.fit()
+        binding = self.check()
+        base = Path(os.environ["BIOINFO_ANCHORS"])
+        old = base.parent/"snapshot"
+        shutil.copytree(base, old)
+        link = base.parent/"current"
+        link.symlink_to(base)
+        df.begin(self.run)
+        (self.run/"attempt_starts/start_0002.json").unlink()
+        link.unlink()
+        link.symlink_to(old)
+        with patch.dict(os.environ, BIOINFO_ANCHORS=str(link)):
+            with self.assertRaises(ValueError):
+                df.check(self.run, fixture=True, expected=binding)
+        self.assertTrue((self.run/df.MARK).exists())
+        with self.assertRaisesRegex(ValueError,"tampered"):
+            self.check()
+
+    def test_unsafe_ancestors(self):
+        link = self.run.parent/"link"
+        link.symlink_to(self.run.parent)
+        for root in ("relative", self.run/"inside", link/"child"):
+            with self.subTest(root=root), patch.dict(os.environ, BIOINFO_ANCHORS=str(root)):
+                with self.assertRaises(ValueError):
+                    df.anchor(self.run)
+                self.assertTrue((self.run/df.MARK).exists())
+                (self.run/df.MARK).unlink()
+
+    def test_unsafe_attempt_stays_blocked(self):
+        self.declare()
+        with patch.dict(os.environ,BIOINFO_ANCHORS="relative"), self.assertRaises(ValueError):
+            self.fit()
+        with self.assertRaisesRegex(ValueError,"tampered"):
+            self.fit()
+
+    def test_semantic_claims(self):
+        self.declare()
+        self.fit()
+        for claim in ("20 biological donors", "20 unrelated donors", "7 independent human donors",
+                      "We tried 20 models", "7 cells", "Excluded donor D6 (failed QC), excluded donor D6 (fraud)"):
+            for path in (self.rev/"odd.txt", self.out/"scientific_claims.csv", self.rev/"notes.tsv"):
+                with self.subTest(claim=claim, path=path.name):
+                    path.write_text(claim if path.suffix==".txt" else 'statement\n"'+claim+'"\n')
+                    try:
+                        self.assertTrue(audit_claims.numeric_errors(self.run))
+                    finally:
+                        path.unlink()
+
+    def test_extra_csv(self):
+        self.declare()
+        (self.out/"extra_claims.csv").write_text("feature_id,statement\nG0,G0 p=0.4\n")
+        self.fit()
+        self.assertTrue(audit_claims.numeric_errors(self.run))
+        (self.rev/"notes.csv").write_text("note\n99 independent donors\n")
+        self.assertTrue(any("notes.csv" in e for e in audit_claims.numeric_errors(self.run)))
+
+    def test_invalid_frozen_primary(self):
+        vg.write_json(self.run/df.PLAN, {"fixture":False})
+        self.declare()
+        with patch.object(df,"provenance",return_value=dict(git_sha="a"*40,git_dirty=False)):
+            self.fit()
+        table = self.out/"differential_expression.csv"
+        data = pd.read_csv(table)
+        self.proposal.write_text("## "+df.report(self.run))
+        outcome = self.run/df.ATTEMPTS/"attempt_0001.json"
+        for p in (1.5, .2):
+            data.loc[0,["pvalue","padj"]] = [p,.01]
+            data.to_csv(table,index=False)
+            rec = df.read(self.run,df.RECEIPT)
+            rec.pop("sha256")
+            rec["artifacts"][df.OUT+"/"+table.name] = vg.sha256_file(table)
+            vg.write_json(self.run/df.RECEIPT,dict(rec,sha256=vg.canonical_sha256(rec)))
+            vg.write_json(outcome,dict(vg.load_json_strict(outcome),receipt_sha256=df.digest(self.run,df.RECEIPT)))
+            state = dict(count=1,head=vg.sha256_file(outcome))
+            vg.write_json(self.run/df.CHECKPOINT,state)
+            vg.write_json(df.anchor(self.run)/"00000001.finish",state)
+            for verify in (lambda:df.review(self.run,False),lambda:df.check(self.run)):
+                with self.subTest(p=p), self.assertRaises(ValueError):
+                    verify()
+
+    def test_fixture_helper_cannot_publish_invalid_primary(self):
+        from test_numeric_support import freeze_numeric
+        vg.write_json(self.run/df.PLAN,{"fixture":False})
+        (self.out/"differential_expression.csv").write_text("feature_id,pvalue,padj\nf0,1.5,0.01\n")
+        with self.assertRaisesRegex(ValueError,"invalid probability"):
+            freeze_numeric(self.run,[],False)
+        self.assertFalse((self.run/df.RECEIPT).exists())
+
+    def test_false_trigger(self):
+        declare = df.declare
+        def wrong(run, axes, *args, **kw):
+            axes["samples"]["evidence"]["g"]["trigger"]["measurements"] = 999
+            declare(run,axes,*args,**kw)
+        with patch.object(df,"declare",wrong), self.assertRaises(ValueError):
+            self.declare()
+
+    def test_arbitrary_registration(self):
+        df.preregister(self.run,"bulk",df.read(self.run,df.Q+"/qc_thresholds.json"))
+        with self.assertRaises(ValueError):
+            df.register(self.run,"bulk",df.read(self.run,df.Q+"/qc_thresholds.json"),{"g":"choose after QC"})
+
+    def test_invisible_disclosure(self):
+        import numeric_report as nr
+        from reportlab.pdfgen.canvas import Canvas
+        self.declare()
+        self.fit()
+        expected = df.report(self.run)
+        html = self.rev/"hidden.html"
+        for style in ("display:none","opacity:0","font-size:0","color:white","position:absolute;left:-9999px",
+                      "clip-path:inset(100%)","visibility:hidden"):
+            html.write_text(nr.schematic(self.run,'<html><style>.gone{'+style+'}</style><body class="gone"></body></html>'))
+            with self.subTest(style=style), self.assertRaises(ValueError):
+                nr.report_prose(html,"html",expected)
+        for markup in ('<pre class="gone" ', '<pre aria-hidden="true" ', '<pre hidden ',
+                       '<pre style="background:black;color:black" '):
+            html.write_text(nr.schematic(self.run,'<html><style>.gone{display:none}</style><body></body></html>').replace('<pre ',markup))
+            with self.subTest(markup=markup), self.assertRaises(ValueError):
+                nr.report_prose(html,"html",expected)
+        pdf = self.rev/"hidden.pdf"
+        for mode in ("white","invisible","overlay","micro"):
+            c = Canvas(str(pdf))
+            if mode=="white":
+                c.setFillColorRGB(1,1,1)
+            if mode=="invisible":
+                c.addLiteral("3 Tr")
+            if mode=="micro":
+                c.scale(.01,.01)
+            for i,line in enumerate(expected.splitlines()):
+                c.drawString(40,700-i*15,line)
+            if mode=="overlay":
+                c.setFillColorRGB(1,1,1)
+                c.rect(0,0,600,800,stroke=0,fill=1)
+            c.save()
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                nr.visible_pdf(pdf,expected)
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                nr.report_prose(pdf,"pdf",expected)
+
+    def test_view_policy(self):
+        x = self.x.astype(float)
+        x.iloc[0,0] = np.nan
+        v = stats_diagnostics.View("protein",x,self.meta.set_index("sample_id"))
+        v.modality, v.allow_missing = "proteomics", True
+        for kwargs in ({"run_dir":self.run},{"integration_dir":self.run},{}):
+            with self.subTest(kwargs=kwargs):
+                self.assertFalse(stats_diagnostics.forensic_scan([v],argparse.Namespace(fixture=False,**kwargs),{"findings":[]}))
+        v.modality = "rna"
+        self.assertTrue(stats_diagnostics.forensic_scan([v],argparse.Namespace(fixture=False),{"findings":[]}))
+
+    def test_bound_view_policy(self):
+        matrix = self.raw/"counts.csv"
+        x = self.x.astype(float)
+        x.iloc[0,0] = np.nan
+        x.to_csv(matrix)
+        vg.write_json(self.run/df.PLAN,dict(modality="proteomics",fixture=True))
+        vg.tier_a_report(self.run,"01_download/design_gate.json","design",
+                         {"counts":"00_raw/counts.csv"},modality="proteomics")
+        def load():
+            return stats_diagnostics.authorize_views(
+                stats_diagnostics.read_views("protein",matrix,self.d/"intake_samples.csv"),self.run,matrix)
+        views = load()
+        for kwargs in ({"run_dir":self.run},{"integration_dir":self.run},{}):
+            args = argparse.Namespace(fixture=False,**kwargs)
+            with self.subTest(kwargs=kwargs):
+                self.assertTrue(views[0].allow_missing)
+                self.assertFalse(stats_diagnostics.forensic_scan(views,args,{"findings":[]}))
+        x.iloc[0,1] = np.nan
+        x.to_csv(matrix)
+        self.assertFalse(load()[0].allow_missing)
+        for value in (np.inf,-np.inf):
+            views[0].x.iloc[0,1] = value
+            self.assertTrue(stats_diagnostics.forensic_scan(views,args,{"findings":[]}))
+
+    def test_policy_timing_and_replay(self):
+        threshold = df.read(self.run,df.Q+"/qc_thresholds.json")
+        df.preregister(self.run,"bulk",threshold,{"g":"failed QC"})
+        with self.assertRaisesRegex(ValueError,"pre-QC registration"):
+            df.register(self.run,"bulk",dict(threshold,min_count=1),{"g":"failed QC"})
+        df.register(self.run,"bulk",threshold,{"g":"failed QC"})
+        df.declare_bulk(self.run,self.raw/"counts.csv",self.q/"counts_qced.csv",{"g":"failed QC"})
+        plan,axes = df.locked(self.run)
+        axes["samples"]["evidence"]["g"]["trigger"]["measurements"] = 999
+        with self.assertRaisesRegex(ValueError,"source exclusion evidence"):
+            df.validate_registry(self.run,plan,axes,plan["numeric_integrity"])
+
+    def test_late_policy(self):
+        vg.write_json(self.q/"qc_empirical.json",{})
+        with self.assertRaisesRegex(ValueError,"after empirical"):
+            df.preregister(self.run,"bulk",{"min_count":5,"min_samples":3})
+
+    def test_axis_and_stage(self):
+        self.declare()
+        self.fit()
+        for text in ("7 input donors", "6 unrelated biological donors", "1 donor excluded",
+                     "20 genes tested", "1 model"):
+            with self.subTest(text=text):
+                self.assertFalse(audit_claims.numeric_errors(self.run,[("report",text)]))
+        for text in ("6 donors excluded","7 cells", "6 models", "7 independent human donors",
+                     "7 input samples and 7 donors", "7 retained input donors",
+                     "We observed 20", "20.0%"):
+            with self.subTest(text=text):
+                self.assertTrue(audit_claims.numeric_errors(self.run,[("report",text)]))
+
+    def test_diagnostic_type_error(self):
+        with patch.object(stats_diagnostics,"analyze",side_effect=TypeError("bad input")):
+            self.assertEqual(stats_diagnostics.main(["integration-audit","--integration-dir",str(self.run),
+                "--out",str(self.run/"diag")]),1)
+        self.assertTrue((self.run/"SANITY_FAIL.json").exists())
+        with self.assertRaisesRegex(ValueError, "historical block"):
+            df.history_check(self.run)
+        self.assertEqual(df.read(self.run,"diag/report.json")["findings"][0]["severity"],"SANITY_FAIL")
 
     def test_gate(self):
         self.declare()

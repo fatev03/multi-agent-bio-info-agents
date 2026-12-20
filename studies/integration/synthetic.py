@@ -80,13 +80,13 @@ def parent(root, name, donors, n_features, seed, *, approved=True, shuffle=False
     thresh["inputs"] = {"thresholds": {"path": thresholds.name, "sha256": vi.sha256(thresholds)}}
     save(q/"threshold_gate.json", thresh)
     features = ["cook", "withheld", "bad_se"] + [f"G{i:02}" for i in range(25)]
-    p = np.full(len(features), .2)
+    p = np.linspace(.1,.3,len(features))
     if name == "A1":
         p[1] = np.nan
     se = rng.uniform(.12, .28, len(p))
     se[2] = 0
     pd.DataFrame(dict(feature_id=features, log2FoldChange=np.linspace(-1,1,len(p))+rng.normal(0,.15,len(p)),
-                      lfcSE=se, pvalue=p)).to_csv(out/"differential_expression.csv", index=False)
+                      lfcSE=se, pvalue=p, padj=np.where(np.isnan(p),np.nan,1.))).to_csv(out/"differential_expression.csv", index=False)
     pd.DataFrame(dict(feature_id=features, eligibility_reason=["cooks_outlier" if name=="A1" else "eligible"]
                       + ["eligible"]*(len(p)-1))).to_csv(out/"fdr_audit.csv", index=False)
     (rev/"stage2_proposal.md").write_text("# Synthetic donor effects\n")
@@ -185,6 +185,8 @@ def cite_parent(root, name="CITESEQ", missing=(), real_r=False):
     source, config, run = root/f"{name}.h5mu", root/f"{name}.config.json", root/name
     md.MuData({"rna": rna, "ADT": prot}).write_h5mu(source)
     save(config, dict(accession=name, modality="citeseq", ncbi_taxon_id=9606, fixture=True, isotypes=["IgG1"],
+                      filter=dict(min_counts=10,min_genes=5,max_pct_mt=50,max_doublet_score=1,
+                                  min_cells_per_gene=1,min_cells_per_donor=5,min_adt_counts=1),
                       question="Do the simulated RNA, surface protein and bulk protein views share a donor signal?",
                       contrast={"numerator": "treated", "denominator": "control"}))
     run.mkdir()

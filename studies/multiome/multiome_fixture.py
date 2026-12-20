@@ -74,14 +74,15 @@ def case(root, mod, tag, source=None):
     cfg = {"accession": mod, "modality": mod, "fixture": True, "ncbi_taxon_id": 9606,
            "question": "Can donor pseudobulk recover the simulated treatment shifts?",
            "contrast": {"numerator": "T", "denominator": "C"}}
-    save(root / "config.json", cfg)
-    prepare(run, source or root / ("source" + FORMATS[mod]), root / "config.json")
-    q = run / Q
     f = dict(min_fragments_in_peaks=3, min_frip=.25, min_tss_enrichment=3,
              max_nucleosome_signal=2, max_blacklist_fraction=.5,
              min_cells_per_peak=2, min_cells_per_donor=10)
     if mod == "multiome":
         f.update(min_cells_per_gene=2, min_rna_counts=5)
+    cfg["filter"] = f
+    save(root / "config.json", cfg)
+    prepare(run, source or root / ("source" + FORMATS[mod]), root / "config.json")
+    q = run / Q
     dec = {"filter": f, "empirical_sha256": sha256(q / "qc_empirical.json"),
            "reason": "Exclude isolated low TSS, low FRiP and high nucleosome outliers in this synthetic cohort."}
     save(q / "qc_decision.json", dict(dec, timestamp_utc="2000-01-01T00:00:00Z"))

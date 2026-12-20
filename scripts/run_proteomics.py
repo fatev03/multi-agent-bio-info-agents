@@ -294,6 +294,7 @@ def prepare(run, args):
             shutil.copyfile(path, d / dest)
     if "sha256" in cfg:
         require(cfg["sha256"] == digest(d / cfg["source_file"]), "Source hash mismatch")
+    integrity.preregister(run, "protein", cfg.get("filter"), cfg.get("exclude_samples"))
     raw, pep, audit = ingest(d, meta, cfg)
     meta.to_csv(d / "intake_samples.csv")
     raw.to_csv(d / RAW)
@@ -601,9 +602,9 @@ def approve(run):
     preflight(run, "stage1")
     dec = decision(run)
     removed = exclusions(dec)
-    integrity.register(run, "protein", dec["filter"], removed)
     cfg = check_sources(run, approving=True)
     meta = samples(d / "source_samples.csv", cfg, removed)
+    integrity.register(run, "protein", dec["filter"], removed)
     cfg["acquisition_order"] = acquisition_audit(meta.rename(columns={"unit": "donor"}), cfg["contrast"])
     meta.to_csv(q / "retained_samples.csv")
     save(q / "model_config.json", cfg)

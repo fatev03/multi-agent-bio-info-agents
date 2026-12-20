@@ -23,6 +23,8 @@ def generate(folder, assay, extension):
         meta["batch"] = np.arange(n) // 6
     meta.to_csv(folder / "samples.csv", index=False)
     save(folder / "config.json", {"accession": f"synthetic-{assay}", "assay": assay, "fixture": True,
+         "filter": {"min_count":10,"min_samples":3},
+         "exclude_samples": {"S9":"FRiP 0.06 and TSS enrichment 2 indicate poor signal."} if assay=="bulk_atac" else {},
          "ncbi_taxon_id": 9606, "study_question": "Which consensus regions differ across the two observed groups?",
          "estimand_scope": "descriptive_fixed_order" if paired else "associational",
          "contrast": {"numerator": "treated", "denominator": "control"}})

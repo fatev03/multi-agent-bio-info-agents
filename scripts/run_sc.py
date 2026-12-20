@@ -102,6 +102,7 @@ def prepare(run, args):
     shutil.copyfile(args.source, raw)
     if "sha256" in cfg:
         require(cfg["sha256"] == sha256(raw), "Source hash mismatch")
+    integrity.preregister(run, "cell", cfg.get("filter"), cfg.get("exclude_samples"))
     rna, prot = read_pair(raw)
     cfg["isotypes"] = cfg.get("isotypes", [])
     iso = cfg["isotypes"]

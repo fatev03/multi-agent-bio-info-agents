@@ -16,24 +16,29 @@ def freeze_numeric(run, files, fixture=False):
         vg.write_json(run/df.PLAN, {"fixture": fixture})
     summary = df.read(run, df.SUMMARY)
     if not (run/df.LOCK).exists():
-        axes = {}
-        for key, n in (("samples", 6), ("donors", 6), ("features", 1)):
-            ids = [f"{key[0]}{i}" for i in range(summary.get("features_tested" if key == "features" else key, n))]
-            axes[key] = df.transition(ids, ids, {})
         table = run/df.OUT/"differential_expression.csv"
         if not table.exists():
-            table.write_text("feature_id,pvalue,padj\nf0,0.5,0.5\n")
+            table.write_text("feature_id,pvalue,padj\nf0,0.5,0.6\nf1,0.7,0.8\n")
+        meta = run/df.D/"samples.csv"
+        if not meta.exists():
+            meta.parent.mkdir(exist_ok=True)
+            meta.write_text("sample_id,condition,unit\n"+"".join(f"s{i},A,d{i}\n" for i in range(6)))
+        samples = df.metadata(meta)
+        axes = df.cohort(samples,samples,{})
+        features = [row["feature_id"] for row in df.rows(table)]
+        axes["features"] = df.transition(features,features,{})
+        summary.setdefault("samples",len(samples))
+        summary.setdefault("features_tested",len(features))
+        vg.write_json(run/df.SUMMARY,summary)
+        thresholds = {"min_count":10, "min_samples":2}
+        if not (df.anchor(run)/"policy.json").exists():
+            df.preregister(run,"bulk",thresholds)
         with patch.object(df, "provenance", return_value=dict(git_sha="1"*40, git_dirty=False)):
-            df.register(run, "bulk", {"min_count":10})
-        df.declare(run, axes, [], [], kind="bulk", thresholds={"min_count":10})
+            df.register(run, "bulk", thresholds)
+        df.declare(run, axes, [], [], kind="bulk", thresholds=thresholds)
         with patch.object(df, "provenance", return_value=dict(git_sha="1"*40, git_dirty=False)):
             entry = df.begin(run)
-        vg.write_json(run/df.LEDGER, dict(axes=axes, results={k: v["retained"] for k, v in axes.items()},
-                                         plan_sha256=entry["plan_sha256"]))
-        hashes = {k: df.digest(run, k) for k in (df.SUMMARY, df.LEDGER, df.PLAN)}
-        df.receipt(run, [], attempts=1, features_tested=axes["features"]["N_retained"], passing=0,
-                   discordant=[], skipped=[], raw=df.raw_hashes(run), git_sha=entry["git_sha"],
-                   git_dirty=False, plan_sha256=entry["plan_sha256"], artifacts={**hashes, **df.result_tables(run)}, fixture=fixture)
+        df.complete(run,df.read(run,df.PLAN),axes,[],entry)
         df.finish(run, entry, "SUCCESS")
     for key in (df.RECEIPT, df.LEDGER, df.CHECKPOINT, df.LOCK, df.PLAN, df.SUMMARY):
         files.append(dict(path="run/"+key, sha256=df.digest(run, key), bytes=(run/key).stat().st_size, copied=True))
@@ -45,6 +50,11 @@ def rebind_model(run):
     plan = df.read(run, df.PLAN)
     lock = df.read(run, df.LOCK)
     plan["rule_registry"]["git"] = dict(git_sha="1"*40,git_dirty=False)
+    # These resolver cases intentionally re-review an edited SC configuration.
+    # Preserve the empirical QC and every other input binding.
+    key = "01_download/sc_config.json"
+    if key in plan["numeric_integrity"]["inputs"]:
+        plan["numeric_integrity"]["inputs"][key] = df.digest(run,key)
     vg.write_json(run/df.PLAN,plan)
     vg.write_json(df.anchor(run)/"registry.json",plan["rule_registry"])
     vg.write_json(run/df.LOCK, dict(lock, plan_sha256=df.digest(run, df.PLAN)))

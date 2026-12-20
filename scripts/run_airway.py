@@ -117,6 +117,7 @@ def analyze(run, caught=()):
     meta["condition"] = pd.Categorical(meta["condition"], categories=[DENOMINATOR, NUMERATOR])
     meta["donor"] = meta["donor"].astype("category")
 
+    integrity.register(run,"bulk",THRESHOLDS)
     sample_qc = pd.DataFrame({"sum_estimated_counts": original.sum(), "zero_fraction": original.eq(0).mean(),
                               "na_fraction": original.isna().mean(), "min": original.min(), "max": original.max(),
                               "skew": original.skew()})
@@ -127,7 +128,6 @@ def analyze(run, caught=()):
                   "na_fraction": original.isna().mean(axis=1)}).rename_axis("feature_id").to_csv(qc / "zero_audit.csv")
     write_json(qc / "qc_empirical.json", {"features": len(original), "samples": len(meta), "donors": 4,
                "all_zero": int(original.eq(0).all(axis=1).sum()), "na_values": int(original.isna().sum().sum())})
-    integrity.register(run, "bulk", THRESHOLDS)
     write_json(qc / "qc_thresholds.json", THRESHOLDS)
     python("validate_design.py", "--thresholds-json", qc / "qc_thresholds.json", "--out", qc / "threshold_gate.json")
     keep = model.ge(THRESHOLDS["min_count"]).sum(axis=1).ge(THRESHOLDS["min_samples"])
@@ -308,6 +308,7 @@ def main():
         os.environ.setdefault("MPLCONFIGDIR", cache)
         # A --prepare-only run is evidence for a live review ("fixture": false); the replay uses mock reviewers
         # and stays a fixture. visual_gate.py refuses to package a fixture-marked run as live.
+        integrity.preregister(run,"bulk",THRESHOLDS)
         intake(run, archive, args.geo_preflight, fixture=not args.prepare_only)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")

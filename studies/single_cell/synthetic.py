@@ -67,6 +67,10 @@ def exercise(root):
                "contrast": {"numerator": "stim", "denominator": "ctrl"}}
         if modality == "citeseq":
             cfg["isotypes"] = ["IgG1", "IgG2"]
+        cfg["filter"] = dict(min_counts=10,min_genes=5,max_pct_mt=25,max_doublet_score=1,
+                             min_cells_per_gene=2,min_cells_per_donor=80)
+        if modality == "citeseq":
+            cfg["filter"]["min_adt_counts"] = 1
         save(config, cfg)
         prepare(run, Namespace(source=source or root / ("source" + FORMATS[modality]),
                                config=config, background=background))

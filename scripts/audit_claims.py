@@ -655,7 +655,7 @@ _METRICS = {
     "adjustedpvalue": "fdr", "log2fc": "effect", "log2foldchange": "effect", "logfc": "effect",
     "effect": "effect", "effectsize": "effect", "beta": "effect", "estimate": "effect",
 }
-_TYPED = re.compile(r"\b(n|(?:donor|sample|feature)s?(?: count)?|p(?:[-_ ]?val(?:ue)?)?|adjusted p[- ]?value|"
+_TYPED = re.compile(r"\b(n|(?:donor|sample|feature|gene|protein|peak|cell|attempt|model)s?(?: count)?|p(?:[-_ ]?val(?:ue)?)?|adjusted p[- ]?value|"
                     r"fdr|padj|q[- ]?value|log2\s*(?:fc|fold[- ]?change)|logfc|effect(?: size)?|beta|estimate)"
                     r"\s*(?:was|is|of|were)?\s*(<=|>=|[=:<>≈≤≥])?\s*$", re.I)
 
@@ -694,24 +694,6 @@ def numeric_errors(run, embedded=(), *, staging=None):
     summary = df.read(run, df.SUMMARY)
     per_group = list(summary.get("biological_units_per_condition", {}).values())
     passing_pct = [100 * result["passing"]/result["features_tested"]] if result["features_tested"] else []
-    percentages = list(passing_pct)
-    def rates(obj):
-        if isinstance(obj, dict):
-            for key, value in obj.items():
-                if isinstance(value, (float, int)) and not isinstance(value, bool):
-                    if key in ("direction_concordance", "sign_agreement") or "fraction" in key:
-                        yield 100*value
-                    elif key == "median_I2" or "percent" in key or "pct" in key:
-                        yield value
-                else:
-                    yield from rates(value)
-        elif isinstance(obj, list):
-            for value in obj:
-                yield from rates(value)
-    percentages.extend(rates(summary))
-    for key, axis in axes.items():
-        if axis["N_input"]:
-            percentages.extend(100*n/axis["N_input"] for n in (axis["N_retained"], len(axis["excluded"])))
     index = defaultdict(list)
     by_feature = defaultdict(list)
     for path in result["artifacts"]:
@@ -720,6 +702,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
         if not path.startswith("04_results/") or Path(path).suffix not in (".csv", ".tsv"):
             continue
         for row in df.rows(run/path):
+            if any(re.search(r"(?:^|[ _-])(text|claims?|statements?|notes?|narrative|prose)$", k, re.I) for k in row):
+                continue  # a claim-bearing row cannot supply its own proof
             record = {}
             for key, value in row.items():
                 metric = _METRICS.get(re.sub("[ _-]", "", key.lower()))
@@ -735,46 +719,141 @@ def numeric_errors(run, embedded=(), *, staging=None):
     if summary_record:
         index[df.SUMMARY].append(summary_record)
 
-    def scalars(obj):
-        if isinstance(obj, dict):
-            for value in obj.values():
-                yield from scalars(value)
-        elif isinstance(obj, list):
-            for value in obj:
-                yield from scalars(value)
-        elif type(obj) in (float, int):
-            yield obj
+    attrition = (df.read(run,"04_results/model_attrition.json")
+                 if "04_results/model_attrition.json" in result["artifacts"] else {})
+    views = attrition.get("views", {})
+    flow = attrition.get("flow", {})
+    aliases = dict(genes="features", proteins="features", peaks="features", models="attempts")
+    counts["attempts"] = result["attempts"]
+    units = re.compile(r"\s+((?:[a-z-]+\s+)*?)(donors?|samples?|features?|genes?|proteins?|peaks?|cells?|attempts?|models?)\b", re.I)
 
-    grounded = set(scalars(summary)) | set(scalars(axes)) | set(scalars(df.read(run,df.PLAN)))
-    grounded.update([result["attempts"], result["passing"], result["features_tested"]])
-    locked_inputs = df.read(run,df.PLAN)["numeric_integrity"]["inputs"]
-    for key in locked_inputs:
-        if key.endswith("qc_empirical.json"):
-            empirical = df.read(run,key)
-            grounded.update(scalars(empirical))
-            grounded.add(len(empirical.get("isotypes",[])))
-    grounded.discard(None)
-    views = {}
-    if "04_results/model_attrition.json" in result["artifacts"]:
-        views = df.read(run,"04_results/model_attrition.json").get("views",{})
-        grounded.add(len(views))
-        grounded.update(row["input"]-row["retained"] for row in views.values())
-    for artifact in result["artifacts"]:
-        if artifact.endswith((".csv",".tsv")):
-            for row in df.rows(run/artifact):
-                grounded.update(x for x in map(fnum,row.values()) if x is not None and math.isfinite(x))
-        elif artifact.endswith(".json"):
-            grounded.update(scalars(df.read(run,artifact)))
+    def projections():
+        """Exact typed rows emitted by reporters. A changed cell leaves the row subject to audit."""
+        thresholds = df.read(run,df.PLAN)["numeric_integrity"].get("thresholds",{})
+        if "min_count" in thresholds:
+            yield f"{thresholds['min_count']} counts in at least two samples" if thresholds.get("min_samples")==2 else ""
+        design = df.vg.read_json(run/df.D/"design_gate.json") or {}
+        if "residual_df" in design:
+            yield f"{design['residual_df']} residual degrees of freedom"
+            yield f"Filtered donor residual df {design['residual_df']}."
+        if flow:
+            yield f"QC flow {flow}."
+            yield f"Fits {summary.get('fits',{})}"
+            yield f"Excluded LSI components {attrition.get('lsi_excluded',[])}."
+            if attrition.get("wnn"):
+                yield f"Weight collapse above 0.95 and mean weights {attrition['wnn']}."
+        if summary.get("biological_units_per_condition"):
+            units = summary["biological_units_per_condition"]
+            yield f"independent units {units}"
+            yield "Donors by condition. "+", ".join(f"{k} ({v})" for k,v in units.items())
+        if summary.get("modality") == "proteomics" and "attrition" in summary:
+            from proteomics_report import attrition_text, sensitivity_text
+            for item in summary["attrition"].values():
+                yield attrition_text(item)
+            for name,check in summary["sensitivity"].items():
+                yield sensitivity_text(name,check)
+            yield f"{len(axes['samples']['excluded'])} excluded after intake."
+            yield "precursor/protein q-value evidence (both <= 0.01)"
+            yield "half-normal of scale 0.3 SD (seed 1729)"
+        if "blacklist_audited" in summary:
+            from epigenomics_report import attrition as region_counts, sensitivity
+            yield "with fitted means floored at 0.125"
+            yield region_counts(summary["attrition"])
+            yield sensitivity(summary["sensitivity"])
+        cohort = summary.get("biological_units_per_condition") or design.get("biological_units_per_condition")
+        if cohort:
+            units_text = ", ".join(f"{level} {n}" for level,n in cohort.items())
+            yield f"{min(cohort.values())} biological units in the smallest condition ({units_text})"
+            yield f"{min(cohort.values())} donor cell lines per condition ({units_text})"
+        if "library_min_millions" in summary:
+            yield f"{counts['donors']} {counts['samples']} {axes['features']['N_input']:,} Independent donors Sequencing runs Source genes"
+            yield f"Library totals span {summary['library_min_millions']:.2f} to {summary['library_max_millions']:.2f} million estimated counts."
+            yield f"{summary['all_zero_source']:,} genes are zero in all eight samples."
+            yield "Both views use the same 500 high-variance genes"
+            yield (f"Median unique variance fractions in the exploratory matrix were "
+                   f"{summary['median_donor_unique_fraction']:.1%} for donor "
+                   f"and {summary['median_condition_unique_fraction']:.1%} for condition across genes with nonzero variance.")
+            yield (f"{result['features_tested']:,} genes entered the PyDESeq2 model. "
+                   f"{result['features_tested']:,} received an adjusted p-value.")
+            yield f"{result['passing']:,} met BH FDR < 0.05 in this fixture."
+            yield "pinned SHA-256"
+            yield "Himes et al., 2014, PMID 24926665"
+            for page in range(1,4):
+                yield f"GSE52778 / airway 1.22.0 / fixture run {page}/3"
+        for axis, row in flow.items():
+            yield f"{axis.title()} {row['input']:,} {row['removed']:,} {row['retained']:,}"
+        if flow:
+            yield " ".join(f"{r['retained']:,} of {r['input']:,}" for r in flow.values() if r["input"])
+            yield f"{flow['cells']['retained']:,} matched barcodes"
+        if attrition.get("wnn"):
+            w = attrition["wnn"]
+            yield (f"Mean RNA weight {w['mean_rna_weight']:.3f}. Mean ATAC weight {w['mean_atac_weight']:.3f}. "
+                   f"Either weight exceeded 0.95 in {w['collapsed_cells']:,} cells.")
+        for name,row in views.items():
+            yield (f"{name} {row['input']:,} input features {row['input']-row['retained']:,} excluded "
+                   f"{row['retained']:,} retained")
+        if views and "common" in attrition:
+            lock = "04_results/harmonized_manifest_locked.json"
+            if lock in df.read(run,df.PLAN)["numeric_integrity"]["inputs"]:
+                from integration_report import parent_label
+                from integration_report import narrative as integration_narrative
+                locked = df.read(run,lock)
+                doc = locked["manifest"]
+                yield parent_label(doc["upstream_runs"])
+                yield f"Regime {doc['regime']} with {doc['engine']} {doc['engine_version']}."
+                yield integration_narrative(locked,summary)[1]
+            else:
+                yield f"{len(views)} parent studies"
+            yield f"{attrition['common']:,} shared {attrition['common_unit']}"
+        if "fits" in summary:
+            yield f"Fitted donor designs {summary['fits']}"
+            yield f"Skipped {summary.get('skipped',{})}"
+            for kind,fit in summary["fits"].items():
+                if "same_direction" in fit:
+                    yield (f"Cell type {kind} / {fit['donors']} donors, {fit['residual_df']} residual df. "
+                           f"The two methods agree on direction for {fit['same_direction']} of {fit['features']} features.")
+            if "residual_df" in summary and summary["fits"]:
+                yield f"{summary['residual_df']} residual degrees of freedom"
+                yield f"The minimum per cell type is {min(v['residual_df'] for v in summary['fits'].values())}."
+        for name in df.read(run,df.PLAN)["numeric_integrity"]["inputs"]:
+            if name.endswith("qc_empirical.json"):
+                emp = df.read(run,name)
+                if "doublet_scored" in emp:
+                    yield f"Doublet scores supplied {emp['doublet_scored']}."
+                if "blacklist_audited" in summary:
+                    flagged = sum(bool(r["flags"]) for r in emp["samples"])
+                    yield f"Intake flagged {flagged} of {len(emp['samples'])} libraries."
+                if "doublets" in emp:
+                    d = emp["doublets"]
+                    yield f"Scrublet flagged {d['flagged']} profiles above {d['diagnostic_cutoff']}."
+                    yield f"QC excluded {d['unscored']} without a score."
+                    yield f"{counts['cells']:,} of {axes['cells']['N_input']:,} cells retained"
+                if "empty_droplets" in emp:
+                    yield f"{emp['empty_droplets']} empty droplets and {len(emp['isotypes'])} isotype controls."
+        if "04_results/claims_table.csv" in result["artifacts"]:
+            for row in df.rows(run/"04_results/claims_table.csv"):
+                if "library_min_millions" in summary:
+                    yield (f"{row['feature_id']} {float(row['log2FoldChange']):.3f} "
+                           f"{float(row['lfcSE']):.3f} {float(row['padj']):.2e}")
+                elif row.get("assay") == "atac":
+                    yield (f"{row['cell_type'][:14]} {row['feature_id'][:20]} {row['n_donors']} "
+                           f"{float(row['log2FoldChange']):.2f} {float(row['padj']):.3g}")
+                elif "edgeR_padj" in row:
+                    yield row["cell_type"]+" "+row["feature_id"]+" "+" ".join(
+                        f"{float(row[k]):.3g}" for k in ("log2FoldChange","padj","edgeR_log2FoldChange","edgeR_padj"))
 
-    from bisect import bisect_left
-    grounded = sorted(grounded)
+    exact = [re.compile(r"(?<![\w.])"+r"\s+".join(map(re.escape,line.split()))+r"(?!\w)")
+             for line in projections() if line]
 
     def inspect(text, label, fid="", source="", extra=()):
+        for pattern in exact:
+            text = pattern.sub(" ",text)
+
         text = re.sub(r"(?m)^\s*Evidence SHA-256\s*/\s*[0-9a-f]{24}\s+\d+\s*$","",text)
         text = re.sub(r"(?m)^\s*\d+\.\s+","",text)
         text = re.sub(r"\bairway \d+\.\d+\.\d+","airway",text)
         text = re.sub(r"(?im)^(?:.*Stage [0-5] numerical evidence\s+\d+\s*/\s*\d+|#+ Round \d+ / \w+)\s*$","",text)
-        text = re.sub(r"\b(?:Stage [0-5]|within\s+100 kb|Absolute depth correlations\s+above 0\.70|Either weight exceeded 0\.95|log2\(1 \+ CPM\))\b","",text,flags=re.I)
+        text = re.sub(r"\b(?:Stage [0-5]|within\s+100 kb|Absolute depth correlations\s+above 0\.70|Either weight exceeded 0\.95|log2\(1 \+ CPM\))(?=\W|$)","",text,flags=re.I)
         # Keep punctuation adjacent to identifiers out of the identifier itself.
         text = re.sub(r"(?<=\w)\.\s+(?=(?:p(?:adj|value)?|fdr|log2fc)\s*[=:<>])", " ", text, flags=re.I)
         text = re.sub(r"\b(?:Seurat|PyDESeq2|edgeR)\s+v?\d+(?:\.\d+){1,3}", "", text)
@@ -798,7 +877,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
             for match in _NUM.finditer(sentence):
                 prefix, suffix = sentence[:match.start()], sentence[match.end():]
                 tag = _TYPED.search(prefix.rstrip("+"))
-                unit = re.match(r"\s+(?:(input|ingested|retained|analyzed|tested|excluded)\s+)?(donors?|samples?|features?)\b", suffix, re.I)
+                unit = units.match(suffix)
                 token = extract_numbers(match.group())[0]
                 op = tag[2] if tag else None
                 typed = _METRICS.get(re.sub("[ _-]", "", tag[1].lower())) if tag else None
@@ -809,16 +888,11 @@ def numeric_errors(run, embedded=(), *, staging=None):
                         token = dict(token, exp=(token["exp"] or 0)-2)
                     matches.append((typed, token, op))
                     continue
-                if re.match(r"\s+(?:model(?:l)?ing )?attempts?\b", suffix, re.I):
-                    from decimal import Decimal
-                    if token["pct"] or Decimal(match.group().replace(",", "")) != result["attempts"]:
-                        errors.append(f"{label} incorrect attempt count")
-                    continue
                 if token["pct"]:
                     if tag and not unit:
                         errors.append(f"{label} percentage used as a count")
                         continue
-                    pool = percentages
+                    pool = []
                     if re.search(r"pass|significant|fdr", sentence, re.I):
                         pool = passing_pct
                     elif re.search("retained|excluded", sentence, re.I):
@@ -836,21 +910,37 @@ def numeric_errors(run, embedded=(), *, staging=None):
                         continue
                     if key != "n":
                         key = key.rstrip("s")+"s"
+                    key = aliases.get(key,key)
                     pool = [counts.get(key)]
                     for name, fit in summary.get("fits",{}).items():
                         if re.search(rf"\bCell type {re.escape(name)}\b",sentence):
                             pool = [fit.get(key)]
                     if key == "features" and re.search(r"direction for .* of $", prefix):
                         pool = [fit.get("features") for fit in summary.get("fits",{}).values()]
-                    if re.match(r"\s+(?:(?:donors?|samples?) )?per (group|condition|arm)", suffix):
-                        pool = per_group
+                    following = suffix[unit.end():] if unit else suffix
+                    if re.match(r"\s+per (group|condition|arm)", following, re.I):
+                        pool = per_group if key in ("donors", "n") else []
                     elif key in axes:
-                        context = (prefix[-18:]+" "+(unit[1] or "" if unit else "")).lower()
-                        if re.search(r"input|ingested|original|initial", context):
+                        # Do not let the previous count's stage carry across a clause boundary.
+                        clause = re.split(r"[,;:]|\b(?:and|but|or|with|of)\b|\d+", prefix, flags=re.I)[-1]
+                        context = (clause+" "+(unit[1] if unit else "")).lower()
+                        if unit:
+                            post = re.match(r"\s+(?:(?:were|are)\s+)?(tested|excluded|retained|analyzed|ingested)\b",
+                                            suffix[unit.end():], re.I)
+                            if post:
+                                context += " "+post[1].lower()
+                        stages = [bool(re.search(pattern, context)) for pattern in (
+                            r"\b(input|ingested|original|initial)\b", r"\btested\b",
+                            r"\bexcluded\b", r"\b(retained|analyzed)\b")]
+                        if sum(stages) > 1:
+                            pool = []
+                        elif stages[0]:
                             pool = [axes[key]["N_input"]]
                             if key == "features" and views:
                                 pool = [row["input"] for row in views.values()]
-                        elif "excluded" in context:
+                        elif stages[1]:
+                            pool = [result["features_tested"]] if key == "features" else []
+                        elif stages[2]:
                             pool = [len(axes[key]["excluded"])]
                         elif key == "features" and re.match(r"\s+features? (?:pass|significant)", suffix, re.I):
                             pool = [result["passing"]]
@@ -862,8 +952,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
                         errors.append(f"{label} unsupported count {match.group()}")
                     continue
                 else:
-                    pos = bisect_left(grounded,token["value"] * 10.0**(token["exp"] or 0))
-                    pool = [*extra, *grounded[max(0,pos-1):pos+1]]
+                    pool = extra
                 if not any(rounded_number(token, v, op) for v in pool):
                     errors.append(f"{label} unsupported {match.group()}")
             if matches:
@@ -913,15 +1002,18 @@ def numeric_errors(run, embedded=(), *, staging=None):
             if required and not supplied and not mentions:
                 errors.append(f"{name} omitted exclusion {key}")
             for line in mentions:
-                if not re.search(rf"\bexcluded\s+(?:{axis}\s+)?{pattern}\s*\({re.escape(reason)}\)",line,re.I):
+                valid = rf"\bexcluded\s+(?:{axis}\s+)?{pattern}\s*\({re.escape(reason)}\)"
+                if re.search(pattern, re.sub(valid, "", line, flags=re.I)):
                     errors.append(f"{name} missing exclusion reason for {key}")
         if excluded and re.search(r"\b(no|zero|0)\b[^.\n]{0,20}\bexclu|\ball (samples|donors) (were )?retained",text,re.I):
             errors.append(f"{name} contradicts exclusions")
-        for match in re.finditer(r"\bexcluded\s+(feature|cell)\s+([^\s()]+)", text, re.I):
+        for match in re.finditer(r"\bexcluded\s+(sample|donor|feature|cell)\s+([^\s()]+)", text, re.I):
             axis, key = match[1].lower()+"s", match[2].rstrip(".,;")
             reason = axes.get(axis, {}).get("excluded", {}).get(key)
             if reason is None or not text[match.end():].lstrip().startswith(f"({reason})"):
                 errors.append(f"{name} missing or invalid exclusion reason for {key}")
+        for axis,key,reason in excluded:
+            text = text.replace(f"Excluded {axis} {key} ({reason})","")
         inspect(text, name, fid, source, extra)
 
     for path in sorted(narratives):
@@ -943,9 +1035,17 @@ def numeric_errors(run, embedded=(), *, staging=None):
                                                         "conclusion", "claims", "statement", "prose"):
             narrative(obj, field)
     inspect_fields(summary)
-    for name in ("scientific_claims.csv", "claims_table.csv"):
-        if (out/name).is_file():
-            for row in df.rows(df.vg.safe_path(run, "04_results/"+name)):
+    for root in (out,review):
+        for path in sorted(root.rglob("*")):
+            if path.suffix.lower() not in (".csv",".tsv"):
+                continue
+            name = path.name
+            for row in df.rows(df.vg.safe_path(run, path.relative_to(run).as_posix())):
+                fields = [k for k in row if re.search(
+                    r"(?:^|[ _-])(text|claims?|statements?|notes?|summary|narrative|caveats?|prose|interpretation|conclusion)$",
+                    k,re.I) and row[k]]
+                if not fields and path != out/"scientific_claims.csv":
+                    continue
                 source = row.get("source_table", "")
                 fid = row.get("feature_id", "")
                 if source and source not in result["artifacts"] and source != df.RECEIPT:
@@ -972,7 +1072,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
                             if fnum(row[field]) is None or not math.isfinite(float(row[field])):
                                 errors.append(f"{name} invalid {field}")
                             inspect(f"{field.replace('_', ' ')}={row[field]}", name, fid, source)
-                for field in ("statement", "summary", "claim", "narrative", "caveats"):
+                for field in fields:
                     if row.get(field):
                         narrative(row[field], name, False, fid, source, extra)
     return errors

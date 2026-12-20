@@ -297,6 +297,8 @@ def test_contract(h: Harness) -> None:
     assert blocked and "evidence manifest" in out["reason"], out
     (r / "05_review/critic_gate_stage2_r2.json").unlink()
     # qc-analyst: phase 1 alone is complete; committed thresholds need a dated decision and an open design gate.
+    import data_forensics as df
+    df.preregister(r,"bulk",{"min_count":10,"min_samples":2})
     (r / "02_qc_and_prep/qc_empirical.json").write_text("{}")
     qc = lambda: compact(h, "qc-analyst", "stage1", "02_qc_and_prep/qc_empirical.json")   # noqa: E731
     assert not stop(h, "qc-analyst", qc)[0]

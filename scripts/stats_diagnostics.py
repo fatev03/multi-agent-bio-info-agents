@@ -88,6 +88,8 @@ class View:
     meta: pd.DataFrame
     cells: dict | None = None
     depth: pd.Series | None = None
+    modality: str = ''
+    allow_missing: bool = False
     donor_level: bool = False  # an exported integration view: cell-level weights never apply
 
 
@@ -529,7 +531,30 @@ def donor_view(entry, project, fixture=False):
     v = resolve_donor_view(entry, project, fixture)
     x = pd.DataFrame(v.values, index=ids(v.features, "features"), columns=ids(v.donors, "donor IDs"), dtype=float)
     meta = pd.DataFrame(v.ledger, index=x.columns)
-    return View(entry["assay_id"], x, canonical_meta(meta, "donor"), donor_level=True)
+    return View(entry["assay_id"], x, canonical_meta(meta, "donor"), donor_level=True,
+                modality=entry.get("modality","single_cell"))
+
+
+def authorize_views(views, root, source):
+    """Missingness is a property of the approved parent matrix, never the integration job."""
+    import data_forensics as df
+    plan = df.vg.read_json(root/df.PLAN) or {}
+    modality = plan.get("modality", "")
+    allowed = False
+    if modality == "proteomics":
+        if (root/df.LOCK).exists():
+            plan, _ = df.locked(root)
+            allowed = (plan["rule_registry"]["kind"] == "protein" and
+                       source.resolve() in {(root/k).resolve() for k in plan["numeric_integrity"]["matrices"]})
+        else:
+            gate = df.vg.read_json(root/df.D/"design_gate.json") or {}
+            counts = gate.get("inputs",{}).get("counts",{})
+            allowed = (gate.get("status") == "PASS" and gate.get("modality") == "proteomics" and
+                       counts.get("sha256") == df.vg.sha256_file(source) and
+                       (root/df.D/counts["path"]).resolve() == source.resolve())
+    for view in views:
+        view.modality, view.allow_missing = modality, allowed
+    return views
 
 
 def stage_views(directory, project, fixture=False):
@@ -549,7 +574,11 @@ def stage_views(directory, project, fixture=False):
             continue
         cells = path.suffix in (".h5ad", ".h5mu")
         meta = None if cells else root / "01_download/samples.csv"
-        views.extend(read_views(name, path, meta, entry.get("unit_column")))
+        resolved = authorize_views(read_views(name, path, meta, entry.get("unit_column")), root, path)
+        for view in resolved:
+            if view.allow_missing:
+                require(entry.get("modality") == view.modality, "Parent missingness policy mismatch")
+        views.extend(resolved)
         weight = root / "04_results/wnn_weights.csv"
         if weight.is_file():
             weights[name] = weight
@@ -563,12 +592,8 @@ def stage_views(directory, project, fixture=False):
 def forensic_scan(views, args, report):
     import data_forensics as df
     for view in views:
-        run = getattr(args, "run_dir", None)
-        if not run and getattr(args, "matrix", None):
-            run = args.matrix.parent.parent
-        plan = (df.vg.read_json(run/df.PLAN) or {}) if run else {}
         report["findings"].extend(df.scan(view.x, view.name, view.meta.get("condition"), fixture=args.fixture,
-                                          missing=plan.get("modality") == "proteomics"))
+                                          missing=view.modality == "proteomics" and view.allow_missing))
     if any(f["severity"] == "SANITY_FAIL" for f in report["findings"]):
         report["status"] = "BLOCK"
         return True
@@ -579,6 +604,7 @@ def analyze(args):
     report = {"audit": args.command, "scale": args.scale, "views": {}, "findings": []}
     if args.command == "raw-qc":
         views = read_views(args.matrix.stem, args.matrix, args.metadata, args.unit_col)
+        authorize_views(views, args.run_dir or args.matrix.parent.parent, args.matrix)
         if forensic_scan(views, args, report):
             return report
         for view in views:
@@ -672,7 +698,7 @@ def main(argv=None):
         parser.error("Choose one audit or --self-test")
     try:
         report = analyze(args)
-    except (ValueError, KeyError, OSError, StopIteration, IndexError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, StopIteration, IndexError) as exc:
         report = dict(audit=args.command, status="BLOCK", views={}, findings=[])
         finding(report, "input", "INVALID_INPUT", "SANITY_FAIL", str(exc) or "Empty input")
     import data_forensics as df

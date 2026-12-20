@@ -351,7 +351,9 @@ def diagnostic_views(doc, fixture=False):
         path = base/entry["primary_table"] if paired else (d/source["path"]).resolve()
         meta = None if path.suffix in (".h5ad", ".h5mu") else d/"samples.csv"
         units, col = vi.unit_ids(base, entry)
-        for view in stats.read_views(aid, path, meta, col):
+        for view in stats.authorize_views(stats.read_views(aid, path, meta, col), base, path):
+            if view.allow_missing:
+                require(entry.get("modality") == view.modality, "Parent missingness policy mismatch")
             require(set(view.meta.donor) == units, "View and approved donor ledger disagree")
             if not view.meta.donor.is_unique and not paired:
                 # A/C leverage is descriptive and independent of outcome labels.
@@ -379,13 +381,19 @@ def diagnostics(doc, fixture=False):
     return report
 
 
-def prepare(run, manifest, fixture):
+def prepare(run, manifest, fixture, max_features=None):
     from integration_report import plot_audit
     h, out = run/H, run/O
     for folder in (h, out, run/V):
         folder.mkdir()
     shutil.copyfile(manifest, run/vi.MANIFEST_REL)
     doc = read(run/vi.MANIFEST_REL)
+    policy = dict(regime=doc["regime"], feature_selection=(
+        "all_variable" if doc["regime"] in PAIRED else "eligible_intersection"))
+    if max_features is not None:
+        require(doc["regime"] in PAIRED and max_features >= 2, "Invalid pre-QC variance cap")
+        policy.update(feature_selection="top_variance",max_features=max_features)
+    integrity.preregister(run,"integration",policy)
     validated = validate_manifest(run, fixture, publish=True)
     preflight(run, "stage3", fixture)
     env = capabilities()
@@ -730,7 +738,7 @@ def phase(args):
     event(run, role, "start", name)
     try:
         if name == "prepare":
-            prepare(run, args.manifest, args.fixture)
+            prepare(run, args.manifest, args.fixture, getattr(args,"max_features",None))
         else:
             {"approve-plan":approve, "model":model, "handoff":handoff}[name](run, args.fixture)
     except Exception:
@@ -751,6 +759,7 @@ def main():
         cmd.add_argument("--fixture", action="store_true", help="Synthetic TEST_PASS only")
         if name == "prepare":
             cmd.add_argument("--manifest", type=Path, required=True)
+            cmd.add_argument("--max-features",type=int,help="Pre-register a top-variance cap for matched views")
     cmd = sub.add_parser("scout")
     for key in ("summary","candidates","out"):
         cmd.add_argument("--"+key, type=Path, required=True)

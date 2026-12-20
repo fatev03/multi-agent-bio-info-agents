@@ -21,7 +21,7 @@ reviewer transcripts and real matplotlib figures), calls the reporter's real pac
 Every gate record genuinely verifies (gate_verify.verify_gate): two reviewers, Tier A reports and an evidence
 manifest over the run's real bytes, because visual_gate re-verifies the scientific gate at every release check.
 
-No local environment has reportlab, so each reporter's PDF-drawing function is replaced by a stand-in that writes
+Airway and multiome use production ReportLab rendering. Other reporters use a stand-in that writes
 a real multi-page PDF from the run's figures; packaging, rendering (pdftoppm), hashing and the gate are the real
 code paths. HTML is rendered by the real headless-Chrome code path pointed at a stub browser binary
 (test_visual_gate.install_stub_chrome); the in-process HTML_RENDERER_HOOK is fixture-only and never used live.
@@ -144,7 +144,7 @@ def tier_a(run: Path, stage: str) -> None:
                               "01_download/raw_intensities.csv", "02_qc_and_prep/counts_pseudobulk.csv"],
                         "01_download/counts.csv")
     metadata = first_file(run, ["01_download/samples.csv", "02_qc_and_prep/obs.csv"], "01_download/samples.csv")
-    write(run, "02_qc_and_prep/qc_thresholds.json", {"min_count": 10})
+    write(run, "02_qc_and_prep/qc_thresholds.json", {"min_count": 10, "min_samples": 2})
     vg.tier_a_report(run, "01_download/design_gate.json", "design", {"counts": counts, "metadata": metadata},
                      **{"contrast_estimable": True, **keep("01_download/design_gate.json")})
     vg.tier_a_report(run, "02_qc_and_prep/threshold_gate.json", "thresholds",
@@ -160,6 +160,10 @@ def tier_a(run: Path, stage: str) -> None:
 
 def freeze_review(run: Path, stage: str, fixture: bool, reviewers=("gemini", "codex")) -> dict:
     """Tier A reports, policy snapshot, evidence manifest over every run file, gate record and transcripts."""
+    samples = run/"01_download/samples.csv"
+    if not samples.exists() or samples.read_text().startswith("id,value"):
+        write(run,"01_download/samples.csv","sample_id,condition,unit\n"+"".join(
+            f"s{i},A,d{i%4}\n" for i in range(8)))
     tier_a(run, stage)
     snap = run / f"05_review/policy_snapshot/{stage}_r1"
     files = []
@@ -201,6 +205,8 @@ def archive(run: Path, *names: str) -> None:
 
 
 def common(run: Path, accession: str, fixture: bool | None = None) -> None:
+    import data_forensics as df
+    df.preregister(run,"bulk",{"min_count":10,"min_samples":2})
     plan = {"assay_id": accession, "runner": "test"}
     if fixture is not None:
         plan["fixture"] = fixture
@@ -209,7 +215,7 @@ def common(run: Path, accession: str, fixture: bool | None = None) -> None:
           pd.DataFrame({"feature_id": [f"G{i}" for i in range(30)], "baseMean": RNG.uniform(5, 500, 30),
                         "log2FoldChange": RNG.normal(size=30), "lfcSE": RNG.uniform(.1, .5, 30),
                         "pvalue": RNG.uniform(size=30), "padj": RNG.uniform(size=30)}).set_index("feature_id"))
-    de = pd.read_csv(run / "04_results/differential_expression.csv", index_col="feature_id")
+    de = pd.read_csv(run / "04_results/differential_expression.csv", index_col="feature_id",dtype=str)
     write(run, "04_results/claims_table.csv", de.head(6))
 
 
@@ -229,7 +235,7 @@ def build_sc(run: Path, fixture: bool):
          "sha256": vg.sha256_file(run / "02_qc_and_prep/counts_pseudobulk.csv")}]})
     write(run, "02_qc_and_prep/filter_audit.csv", "donor,kept\nd0,True\n")
     write(run, "02_qc_and_prep/obs.csv", cells[["cell_id", "donor"]])
-    write(run, "04_results/analysis_summary.json", {"modality": "scrna", "adt": "No ADT.", "caveat": "Synthetic."})
+    write(run, "04_results/analysis_summary.json", {"modality": "scrna", "adt": "No ADT.", "caveat": "Offline control."})
     # Only what packaging reads. The real exporter and resolver are covered by test_sc_donor_integration.py.
     folder = "04_results/integration_views/pb_000"
     write(run, f"{folder}/rna.csv", "feature_id,d0\nG0,1.0\n")
@@ -259,7 +265,7 @@ def build_proteomics(run: Path, fixture: bool):
     write(run, "02_qc_and_prep/qc_empirical.json", {"biological_units": 8})
     for name in ("distributions", "similarity"):
         plot(run / f"02_qc_and_prep/plots/{name}", name)
-    write(run, "04_results/analysis_summary.json", {"design": "~ condition", "caveat": "Synthetic.",
+    write(run, "04_results/analysis_summary.json", {"design": "~ condition", "caveat": "Offline control.",
                                                    "contrast": ["treated", "control"], "estimand_scope": "single study",
                                                    "acquisition_order": "randomized"})
     archive(run, "proteomics_report.py")
@@ -276,7 +282,7 @@ def build_geo(run: Path, fixture: bool):
     write(run, "01_download/study_config.json", {"accession": "GSE_TEST", "question": "Does treatment shift genes?"})
     # Paired design: 3 donors, each sampled under both conditions. 6 samples, 3 independent units (not 6).
     write(run, "01_download/samples.csv", pd.DataFrame({
-        "geo_id": [f"GSM{i}" for i in range(6)], "source_column": [f"s{i}" for i in range(6)],
+        "sample_id": [f"s{i}" for i in range(6)], "geo_id": [f"GSM{i}" for i in range(6)], "source_column": [f"s{i}" for i in range(6)],
         "condition": ["treated", "control"] * 3, "unit": ["u1", "u1", "u2", "u2", "u3", "u3"]}))
     write(run, "01_download/feasibility_report.json", {"verdict": "PASS", "biological_units": 3})
     write(run, "01_download/design_gate.json", {"biological_n_donors": 3})
@@ -313,15 +319,18 @@ def build_airway(run: Path, fixture: bool):
     write(run, "01_download/design_gate.json", {"status": "PASS", "biological_n_donors": 4})
     write(run, "02_qc_and_prep/threshold_gate.json", {"status": "PASS"})
     write(run, "02_qc_and_prep/matrix_registry.json", {"matrices": [{"path": "02_qc_and_prep/counts_qced.csv"}]})
-    write(run, "04_results/analysis_summary.json", {"samples": 8})
+    de = pd.read_csv(run/"04_results/differential_expression.csv")
+    write(run,"04_results/analysis_summary.json",dict(samples=8,donors=4,features_source=len(de),
+        features_fdr_available=len(de),features_fdr_lt_0_05=int((de.padj<.05).sum()),library_min_millions=1.5,
+        library_max_millions=4.2,all_zero_source=0,median_donor_unique_fraction=.32,
+        median_condition_unique_fraction=.12))
     for name in ("qc_overview", "donor_pca", "differential_expression"):
         plot(run / f"02_qc_and_prep/plots/{name}", name)
     archive(run, "airway_report.py", "run_airway.py")
     gate = freeze_review(run, "stage2", fixture)
-    stub = lambda dest, figures, *rest: stand_in_pdf(dest, sorted(Path(figures).glob("*.png")), pages=3)  # noqa: E731
     # verify_gate runs for real; only the project root is pinned so frozen policy files are compared with this repo.
     real = run_critic.verify_gate
-    with mock.patch.object(airway_report, "make_pdf", stub), mock.patch.object(
+    with mock.patch.object(
             run_critic, "verify_gate", lambda r, s, **k: real(r, s, **dict(k, project_root=None))):
         airway_report.package(run, ROOT, fixture=fixture)
     assert gate["gate_status"] == ("TEST_PASS" if fixture else "PASS")
@@ -345,7 +354,7 @@ def build_epigenomics(run: Path, fixture: bool):
     for name in ("tss_enrichment", "frip", "fragments", "pca"):
         plot(run / f"02_qc_and_prep/{name}", name)
     for name in ("limma_voom.csv", "normalization.csv"):
-        write(run, f"04_results/{name}", "id,value\nx,1\n")
+        write(run, f"04_results/{name}", "feature_id,value\nx,1\n")
     for name in ("runtime.json", "sensitivity_summary.json", "model_attrition.json"):
         write(run, f"04_results/{name}", {"name": name})
     write(run, "04_results/analysis_summary.json", {"biological_units_per_condition": {"treated": 4, "control": 4}})
@@ -385,6 +394,8 @@ def build_integration(run: Path, fixture: bool, renderer=True):
     """renderer=True renders the HTML schematic through the stub Chrome binary; False removes every renderer;
     "hook" removes the installed renderers and offers only the in-process test hook."""
     import integration_report
+    import data_forensics as df
+    df.preregister(run,"bulk",{"min_count":10,"min_samples":2})
     write(run, "execution_plan.json", {"assay_id": "INT_TEST", "runner": "test", "fixture": fixture})
     views = {"rna": {"input": 100, "retained": 80}, "prot": {"input": 60, "retained": 50}}
     write(run, "04_results/integration_audit.json", {"views": {}, "findings": []})

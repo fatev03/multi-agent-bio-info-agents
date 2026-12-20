@@ -17,6 +17,7 @@ def generate(folder, fmt, peptides, *, dropout=True):
     cfg = {"accession": "synthetic-" + fmt, "format": fmt, "fixture": True, "ncbi_taxon_id": 9606,
            "question": "Can the pipeline recover simulated protein abundance shifts?",
            "contrast": {"numerator": "treated", "denominator": "control"}}
+    cfg["filter"] = {"min_completeness":.66,"min_per_group":2}
     save(folder / "config.json", cfg)
     runs = [f"S{i}" for i in range(1, 7)]
     paired = fmt == "diann-report"
@@ -110,6 +111,7 @@ def parquet_case(folder, cfg, source):
     meta.loc[len(meta)] = ["S7", "control", "D"]
     meta["acquisition_order"] = [1, 3, 5, 2, 4, 6, 7]
     meta.to_csv(folder / "samples.csv", index=False)
+    cfg["exclude_samples"] = {"S7": "Failed injection with incomplete signal in the synthetic QC audit."}
     cfg.pop("question")
     cfg.update(study_question="What differences were observed under the fixed injection sequence?",
                estimand_scope="descriptive_fixed_order", sha256=digest(source))

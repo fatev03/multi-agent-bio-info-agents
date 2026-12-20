@@ -46,6 +46,7 @@ def prepare(run, source, config):
     shutil.copyfile(source, raw)
     if "sha256" in cfg:
         require(cfg["sha256"] == sha256(raw), "Source hash mismatch")
+    integrity.preregister(run, "cell", cfg.get("filter"), cfg.get("exclude_samples"))
     a, rna = read_pair(raw)
     obs = a.obs
     contrast = cfg["contrast"]

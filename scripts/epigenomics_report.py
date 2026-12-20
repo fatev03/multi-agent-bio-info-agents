@@ -165,7 +165,7 @@ def proposal(cfg, summary, emp):
     c = cfg["contrast"]
     blacklist = "" if summary["blacklist_audited"] else " Blacklist overlap could not be assessed."
     donors = ", ".join(f"{k} ({v})" for k, v in summary["biological_units_per_condition"].items())
-    excluded = "\n".join(f"- Excluded {sid}. {reason}" for sid, reason in summary["excluded"].items())
+    excluded = "\n".join(f"- Excluded sample {sid} ({reason})" for sid, reason in summary["excluded"].items())
     flagged = sum(bool(r["flags"]) for r in emp["samples"])
     order = summary["acquisition_order"]["message"]
     if emp["acquisition_order"]["message"] != order:
@@ -269,7 +269,7 @@ def report(run, folder, cfg, record):
     line("Retained cohort", 13, TEAL, True, 7)
     line("Donors by condition. " + ", ".join(f"{k} ({v})" for k,v in summary["biological_units_per_condition"].items()))
     for sid, reason in summary["excluded"].items():
-        line(f"Excluded {sid}. {reason}")
+        line(f"Excluded sample {sid} ({reason})")
     line(attrition(summary["attrition"]))
     if not summary["blacklist_audited"]:
         line("No blacklist supplied. Overlap could not be assessed.", color=ALERT)

@@ -1,4 +1,4 @@
-"""Model boundary, numeric evidence and release checks. Verification uses only the standard library."""
+"""Model boundary, source-backed numeric evidence and release checks."""
 from collections import Counter
 from contextlib import contextmanager
 import csv
@@ -46,7 +46,7 @@ def digest(run, name):
 
 def rows(path):
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream, delimiter="\t" if path.suffix == ".tsv" else ",")
+        reader = csv.DictReader(stream, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
         require(reader.fieldnames and len(set(reader.fieldnames)) == len(reader.fieldnames), f"bad header {path}")
         for row in reader:
             require(None not in row and None not in row.values(), f"malformed row in {path}")
@@ -182,11 +182,32 @@ def metadata(path):
 
 def anchor(run):
     """The trusted operator controls this directory independently of the run."""
-    base = Path(os.environ.get("BIOINFO_ANCHORS", Path.home()/".local/state/bioinfo/attempts"))
-    require(base.is_absolute() and not base.resolve().is_relative_to(run.resolve()), "unsafe commitment root")
-    folder = vg.safe_path(base, vg.canonical_sha256(str(run.resolve())))
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return folder
+    try:
+        base = Path(os.environ.get("BIOINFO_ANCHORS", Path.home()/".local/state/bioinfo/attempts"))
+        require(base.is_absolute() and ".." not in base.parts, "unsafe commitment root")
+        current = Path(base.anchor)
+        for part in base.parts[1:]:
+            current /= part
+            try:
+                mode = current.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode):
+                import sys
+                require(sys.platform == "darwin" and current != base and
+                        str(current) in ("/var", "/tmp") and
+                        os.readlink(current) in ("private/"+part, "/private/"+part),
+                        "symlink in commitment root")
+                current = Path("/private")/part
+            else:
+                require(stat.S_ISDIR(mode), "invalid commitment directory")
+        require(not current.is_relative_to(run.resolve()), "unsafe commitment root")
+        folder = vg.safe_path(current, vg.canonical_sha256(str(run.resolve())))
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return folder
+    except (ValueError, OSError) as exc:
+        vg._mark(run, MARK, [str(exc)], {})
+        raise ValueError(f"SANITY_FAIL unsafe commitment root: {exc}") from exc
 
 
 def commit_event(run, name, body):
@@ -200,10 +221,29 @@ def commit_event(run, name, body):
             os.close(fd)
 
 
-def register(run, kind, thresholds, excluded=None):
-    """Before filtering, freeze the dated decision or fixed study configuration."""
-    plan = read(run, PLAN)
-    require("rule_registry" not in plan and "numeric_integrity" not in plan, "rules already locked")
+PREDICATES = {
+    "low_count": "support(count >= min_count) < min_samples",
+    "blacklist": "blacklist == true",
+    "min_completeness": "observed / libraries < min_completeness",
+    "min_per_group": "min(group_observed) < min_per_group",
+    "rank_deficient": "observed_rank < design_rank",
+    "no_residual_df": "observed - observed_rank <= 0",
+    "cell_qc": "outside registered metric limits or no retained library",
+    "unsupported_stratum": "below feature support, blacklisted, empty stratum or unestimable design",
+    "outside_intersection": "views < required",
+    "eligibility": "eligible_views < required",
+    "variance_cap": "incomplete, variance <= 0 or rank > max_features",
+    "approved_sample": (
+        "sample_id and reason match frozen intake exclusion with source measurement count and total; "
+        "protein requires observed nonzero signals < input features; "
+        "peaks require FRiP < 0.15, NSC < 1.05, RSC < 0.8 or bulk ATAC TSS enrichment < 6"
+    ),
+    "no_retained_samples": "retained_samples == 0",
+}
+
+
+def preregister(run, kind, thresholds, samples=None):
+    """Commit the permitted predicates before any empirical measurements are evaluated."""
     rules = {
         "bulk": ["low_count"],
         "peaks": ["blacklist", "low_count"],
@@ -211,12 +251,44 @@ def register(run, kind, thresholds, excluded=None):
         "cell": ["cell_qc", "unsupported_stratum"],
         "integration": ["outside_intersection", "eligibility", "variance_cap"]
     }[kind]
+    require(isinstance(thresholds,dict) and thresholds, "supply pre-QC filter thresholds")
+    if kind != "integration":
+        from validate_design import check_thresholds
+        check_thresholds(thresholds)
+    require(not any((run/path).exists() for path in (Q+"/qc_empirical.json",Q+"/qc_decision.json",
+            "02_harmonization/integration_audit.json",LOCK)),
+            "cannot register rules after empirical QC")
+    require(isinstance(samples or {},dict) and all(isinstance(v,str) and v.strip() for v in (samples or {}).values()),
+            "invalid predeclared exclusions")
+    rules.extend(["approved_sample", "no_retained_samples"])
+    commit_event(run,"policy.json",dict(kind=kind, thresholds=thresholds, samples=samples or {},
+                 predicates={key:PREDICATES[key] for key in rules}))
+
+
+def policy_thresholds(kind, thresholds):
+    if kind == "integration":
+        return {k:thresholds[k] for k in ("regime","feature_selection","max_features") if k in thresholds}
+    return thresholds
+
+
+def register(run, kind, thresholds, excluded=None):
+    """Bind the dated approval to the earlier policy without extending the allowed rules."""
+    plan = read(run, PLAN)
+    require("rule_registry" not in plan and "numeric_integrity" not in plan, "rules already locked")
+    require((anchor(run)/"policy.json").is_file(), "missing pre-QC policy")
+    policy = read(anchor(run),"policy.json")
+    require(policy["kind"] == kind and policy["thresholds"] == policy_thresholds(kind,thresholds),
+            "thresholds differ from pre-QC registration")
+    require(policy["samples"] == (excluded or {}), "sample exclusion absent from pre-QC registration")
+    rules = list(policy["predicates"])
     for key in ("thresholds", "qc_thresholds", "filter"):
         if key in plan:
             require(plan[key] == thresholds, "QC thresholds differ from execution plan")
+    decision = Q+"/qc_decision.json"
     registry = dict(kind=kind, thresholds=thresholds, samples=excluded or {},
+                    decision_sha256=digest(run,decision) if (run/decision).is_file() else None,
                     raw=raw_hashes(run), git=provenance(), initial_plan_sha256=digest(run,PLAN),
-                    rules=rules+["approved_sample", "no_retained_samples"])
+                    rules=rules, policy_sha256=digest(anchor(run),"policy.json"))
     if (run/RECEIPT).is_file():
         prior = read(run, RECEIPT)
         require(prior.get("plan_sha256") == registry["initial_plan_sha256"], "diagnostic plan changed")
@@ -228,6 +300,14 @@ def register(run, kind, thresholds, excluded=None):
 def validate_registry(run, plan, axes, parameters):
     registry = plan.get("rule_registry")
     require(registry and registry == read(anchor(run), "registry.json"), "missing or changed rule registry")
+    policy = read(anchor(run),"policy.json")
+    require(registry["policy_sha256"] == digest(anchor(run),"policy.json") and
+            policy["kind"] == registry["kind"] and policy["samples"] == registry["samples"] and
+            policy["thresholds"] == policy_thresholds(registry["kind"],registry["thresholds"]) and
+            policy["predicates"] == {rule:PREDICATES[rule] for rule in registry["rules"]},
+            "invalid pre-QC policy binding")
+    if registry["decision_sha256"]:
+        require(digest(run,Q+"/qc_decision.json")==registry["decision_sha256"],"changed QC decision")
     require(registry["raw"] == raw_hashes(run), "raw inputs changed since registration")
     require(registry["thresholds"] == parameters.get("thresholds", parameters.get("decision")),
             "thresholds differ from registry")
@@ -235,6 +315,27 @@ def validate_registry(run, plan, axes, parameters):
     require(parameters["kind"] == (kind if kind in ("cell","integration") else "bulk"), "rule family")
     if kind != "integration":
         require(axes["samples"]["excluded"] == registry["samples"], "undeclared sample exclusion")
+    if parameters["kind"] == "bulk":
+        matrices = parameters["matrices"]
+        if matrices:
+            require(len(matrices)>=2, "missing source or filtered matrix")
+            extra = []
+            if (run/D/"study_config.json").exists():
+                extra = [r for r in read(run,D+"/study_config.json")["samples"] if not r["include"]]
+            rebuilt, _, _ = bulk_evidence(run,vg.safe_path(run,matrices[0]),vg.safe_path(run,matrices[1]),
+                                          registry["samples"],extra)
+            require(rebuilt == axes, "source exclusion evidence mismatch")
+        else:
+            require(not any(a["excluded"] for a in axes.values()), "missing exclusion source")
+    elif kind == "cell":
+        validate_cell_evidence(run,axes,parameters)
+    elif kind == "integration":
+        from run_integration import diagnostic_views
+        doc = read(run,OUT+"/harmonized_manifest_locked.json")["manifest"]
+        fixture = plan.get("fixture",False)
+        views = diagnostic_views(doc,fixture)[0] if parameters["matrices"] else []
+        rebuilt = integration_evidence(run,doc,parameters["decision"],views)
+        require(rebuilt == axes, "integration trigger mismatch")
     for axis, record in axes.items():
         for key, reason in record["excluded"].items():
             item = record["evidence"][key]
@@ -274,7 +375,7 @@ def declare(run, axes, sources, matrices, **parameters):
         require(prior["status"] in ("PASS", "WARN"), "pre-model diagnostics blocked")
         require(prior.get("raw", {}) == raw_hashes(run), "raw files changed after diagnostics")
         parameters["diagnostics"] = prior["findings"]
-    validate_registry(run, plan, axes, parameters)
+    validate_registry(run, plan, axes, dict(parameters, matrices=matrices))
     if (run/RECEIPT).is_file():
         require(prior["attempts"] == 0 and prior.get("plan_sha256") in
                 (plan["rule_registry"]["initial_plan_sha256"], digest(run, PLAN))
@@ -295,7 +396,7 @@ def declare(run, axes, sources, matrices, **parameters):
     vg.safe_path(run, ATTEMPTS).mkdir()
 
 
-def declare_bulk(run, raw, matrix, excluded=None, extra=()):
+def bulk_evidence(run, raw, matrix, excluded=None, extra=()):
     from stats_diagnostics import table
     from validate_design import check_thresholds
     d, q = run/D, run/Q
@@ -311,13 +412,40 @@ def declare_bulk(run, raw, matrix, excluded=None, extra=()):
         require(key not in before, "duplicate intake ID")
         before[key] = row.get("unit") or key
     axes = cohort(before, after, excluded or {})
+    intake_values = x
+    if extra:
+        from run_geo import read_counts, subset
+        cfg = read(run,D+"/study_config.json")
+        archive = vg.safe_path(d,read(run,D+"/manifest.json")["archived_path"])
+        require(vg.sha256_file(archive) == cfg["file"]["sha256"], "changed intake archive")
+        sources.append(archive)
+        intake_values = subset(read_counts(archive,cfg),cfg["samples"])
+        require(intake_values[list(x)].eq(x).all().all(), "selected counts differ from source")
     for key, item in axes["samples"]["evidence"].items():
-        item["trigger"].update(measurements=int(x[key].notna().sum()) if key in x else 0,
-                               input_total=float(x[key].sum()) if key in x else None)
+        require(key in intake_values, "missing excluded sample source")
+        item["trigger"].update(measurements=int(intake_values[key].notna().sum()),
+                               input_total=float(intake_values[key].sum()))
+    if excluded and matrix.name == "peaks_qced.csv":
+        source = next(d.glob("original_metrics.*"))
+        sources.append(source)
+        from run_epigenomics import table as peak_table
+        metrics = peak_table(source).set_index("sample_id")
+        for key in excluded:
+            values = {k:float(metrics.loc[key,k]) for k in ("frip","tss_enrichment","nsc","rsc")}
+            require(values["frip"] < .15 or values["nsc"] < 1.05 or values["rsc"] < .8 or
+                    (read(run,D+"/config.json")["assay"] == "bulk_atac" and values["tss_enrichment"] < 6),
+                    "no source QC flag for excluded library")
+            axes["samples"]["evidence"][key]["trigger"].update(values)
+    if excluded and matrix.name == "intensities_qced.csv":
+        for key in excluded:
+            observed = int((x[key].notna() & x[key].ne(0)).sum())
+            require(observed < len(x), "excluded injection lacks missing-signal evidence")
+            axes["samples"]["evidence"][key]["trigger"].update(observed=observed, required=len(x))
     thresholds = read(run, Q+"/qc_thresholds.json")
     check_thresholds(thresholds)
     audit = q/"filter_audit.csv"
-    if audit.exists() and matrix.name in ("peaks_qced.csv", "intensities_qced.csv"):
+    if matrix.name in ("peaks_qced.csv", "intensities_qced.csv"):
+        require(audit.is_file(), "missing per-feature exclusion evidence")
         sources.append(audit)
         allowed = ({"blacklist", "low_count"} if matrix.name == "peaks_qced.csv" else
                    {"min_completeness", "min_per_group", "rank_deficient", "no_residual_df"})
@@ -340,7 +468,16 @@ def declare_bulk(run, raw, matrix, excluded=None, extra=()):
             complete = observed.mean(axis=1) >= thresholds["min_completeness"]
             sufficient = [observed[groups[contrast[k]]].sum(axis=1) >= thresholds["min_per_group"]
                           for k in ("numerator","denominator")]
-            design_rank = len(y.columns)-int(read(run,D+"/design_gate.json")["residual_df"])
+            import numpy as np
+            import pandas as pd
+            cfg = read(run,Q+"/model_config.json")
+            frame = pd.DataFrame(rows(meta)).set_index("sample_id").loc[list(y)]
+            terms = (["unit"] if cfg["use_donor_block"] else []) + (["batch"] if cfg["adjust_for_batch"] else []) + ["condition"]
+            design = pd.get_dummies(frame[terms],drop_first=True,dtype=float)
+            design["intercept"] = 1.
+            design_rank = design.shape[1]
+            require(design_rank == len(y.columns)-int(read(run,D+"/design_gate.json")["residual_df"]),
+                    "protein design mismatch")
             for key, decision in zip(x.index, decisions):
                 n = int(observed.loc[key].sum())
                 require(n == int(decision["observed"]), "invalid protein observed count")
@@ -349,7 +486,8 @@ def declare_bulk(run, raw, matrix, excluded=None, extra=()):
                 elif not all(mask[key] for mask in sufficient):
                     reason = "min_per_group"
                 else:
-                    rank = int(decision["observed_rank"])
+                    rank = int(np.linalg.matrix_rank(design.loc[observed.loc[key]].to_numpy()))
+                    require(rank == int(decision["observed_rank"]), "protein rank mismatch")
                     reason = ("rank_deficient" if rank < design_rank else
                               "no_residual_df" if n <= rank else "kept")
                 require(reason == decision["reason"], "protein filter trigger mismatch")
@@ -372,8 +510,13 @@ def declare_bulk(run, raw, matrix, excluded=None, extra=()):
     if (d/"salmon_gene_estimates.csv").is_file():
         sources.append(d/"salmon_gene_estimates.csv")
         matrices.append(d/"salmon_gene_estimates.csv")
+    return axes, sources, matrices
+
+
+def declare_bulk(run, raw, matrix, excluded=None, extra=()):
+    axes, sources, matrices = bulk_evidence(run,raw,matrix,excluded,extra)
     declare(run, axes, sources, [p.relative_to(run).as_posix() for p in matrices],
-            thresholds=thresholds, excluded=excluded or {}, kind="bulk")
+            thresholds=read(run,Q+"/qc_thresholds.json"), excluded=excluded or {}, kind="bulk")
 
 
 def locked(run):
@@ -384,10 +527,10 @@ def locked(run):
     require(vg.canonical_sha256(lock["axes"]) == config["axes_sha256"], "conservation baseline changed")
     require(read(anchor(run), "plan.json") == dict(plan_sha256=lock["plan_sha256"],
             axes_sha256=config["axes_sha256"]), "execution plan changed outside approval")
-    validate_registry(run, plan, lock["axes"], config)
     require(config["raw"] == raw_hashes(run), "raw inputs changed")
     for key, value in config["inputs"].items():
         require(value == digest(run, key), f"locked input changed {key}")
+    validate_registry(run, plan, lock["axes"], config)
     return plan, lock["axes"]
 
 
@@ -401,7 +544,7 @@ def chain(run, expected=None):
         state = read(run, CHECKPOINT)
         names = {p.name for p in folder.iterdir()}
         require(type(state["count"]) is int and state["count"] == len(names), "attempt count changed")
-        events = {"registry.json","plan.json",".lock"}
+        events = {"policy.json","registry.json","plan.json",".lock"}
         head = last = None
         for seq in range(1, len(names)+1):
             path = folder / f"attempt_{seq:04d}.json"
@@ -622,7 +765,12 @@ def validate_receipt(run, plan, last, result):
                 and 0 <= result["passing"] <= result["features_tested"], "invalid testing totals")
 
 
-def complete(run, plan, axes, findings, entry):
+def validate_primary_results(run, plan, axes, result=None):
+    """Recompute all denominators and reconcile the locked cohort without publishing evidence.
+
+    Completion uses the returned totals. Both initial review and release call check(),
+    which additionally compares those totals and row lists with the sealed receipt.
+    """
     summary = read(run, SUMMARY)
     if not plan.get("fixture"):
         markers = {m.lower() for m in MARKERS.findall(json.dumps(summary))}
@@ -686,12 +834,14 @@ def complete(run, plan, axes, findings, entry):
                         signs.setdefault(key, set()).add(effect > 0)
             if float(row.get("direction_concordance", 1)) < 1:
                 discordant.add(key)
-        require(any(k.lower() in ("p", "pvalue", "p_value") for k in values), "missing p-value vector")
-        require(any(k.lower() in ("fdr", "padj") for k in values), "missing FDR vector")
+        require(sum(k.lower() in ("p", "pvalue", "p_value") for k in values)==1,
+                "missing or ambiguous p-value vector")
+        require(sum(k.lower() in ("fdr", "padj") for k in values)==1,
+                "missing or ambiguous FDR vector")
         for column, vec in values.items():
             adjusted = column.lower() in ("padj","fdr")
             require((adjusted and (not vec or set(vec) == {1.0})) or
-                    (vec and (len(ids) == 1 or len(set(vec)) > 1)), f"collapsed {column} vector")
+                    (vec and len(set(vec)) > 1), f"collapsed {column} vector")
     require(not selected, "claim references missing primary row")
     observed = {}
     if primary:
@@ -763,13 +913,6 @@ def complete(run, plan, axes, findings, entry):
             actual = sorted(r["donor"] for r in rows(vg.safe_path(run, f"{OUT}/{folder}/donors.csv")))
             require(actual == donors and fits[label]["donors"] == len(actual), "fit donor IDs changed")
     require(observed == {k:v["retained"] for k,v in axes.items()}, "result axes mismatch")
-    tested = len(ids)-len(skipped) if primary else None
-    if not primary:
-        passing = None
-    require(summary.get("features_modeled", len(ids)) == len(ids), "modeled feature mismatch")
-    for field in ("features_tested", "features_fdr_available"):
-        require(summary.get(field, tested) == tested, f"{field} mismatch")
-    required_counts(summary, axes)
     if (run/D/"design_gate.json").exists():
         design = read(run, D+"/design_gate.json")
         if design.get("unit_level") == "cell":
@@ -779,7 +922,26 @@ def complete(run, plan, axes, findings, entry):
         if "biological_units_per_condition" in summary and "biological_units_per_condition" in design:
             require(summary["biological_units_per_condition"] == design.get("biological_units_per_condition"),
                     "per-condition donor mismatch")
+    tested = len(ids)-len(skipped) if primary else None
+    if not primary:
+        passing = None
+    require(summary.get("features_modeled", len(ids)) == len(ids), "modeled feature mismatch")
+    for field in ("features_tested", "features_fdr_available"):
+        require(summary.get(field, tested) == tested and type(summary.get(field,tested)) is type(tested),
+                f"{field} mismatch")
+    required_counts(summary, axes)
     require(summary.get("features_fdr_lt_0_05", passing) == passing, "FDR count mismatch")
+    require(summary.get("features_passing", passing) == passing and
+            type(summary.get("features_passing",passing)) is type(passing), "passing count mismatch")
+    if result is not None:
+        require(result["features_tested"] == tested and result["passing"] == passing and
+                result["skipped"] == sorted(skipped) and result["discordant"] == sorted(discordant),
+                "primary statistics differ from receipt")
+    return tables, observed, tested, passing, skipped, discordant
+
+
+def complete(run, plan, axes, findings, entry):
+    tables, observed, tested, passing, skipped, discordant = validate_primary_results(run, plan, axes)
     for seq in range(1, entry["seq"]):
         earlier = read(run, f"{ATTEMPTS}/attempt_{seq:04d}.json")
         findings.extend(earlier.get("findings", []))
@@ -799,7 +961,7 @@ def complete(run, plan, axes, findings, entry):
     receipt(run, findings, attempts=entry["seq"], features_tested=tested, passing=passing,
             skipped=sorted(skipped), plan_sha256=entry["plan_sha256"],
             discordant=sorted(discordant), artifacts={**hashes, **tables}, fixture=plan.get("fixture", False),
-            raw=config["raw"], git_sha=entry["git_sha"], git_dirty=entry["git_dirty"])
+            raw=plan["numeric_integrity"]["raw"], git_sha=entry["git_sha"], git_dirty=entry["git_dirty"])
 
 
 def exclusions(ledger):
@@ -859,6 +1021,7 @@ def check(run, *, fixture=False, expected=None, staging=None):
         require(fixture or (last["git_dirty"] is False and re.fullmatch("[a-f0-9]{40,64}", last["git_sha"])),
                 "unversioned code")
         validate_receipt(run, plan, last, result)
+        validate_primary_results(run, plan, axes, result)
         ledger = read(run, LEDGER)
         require(ledger["plan_sha256"] == last["plan_sha256"] and ledger["axes"] == axes and ledger["results"] == {k: a["retained"] for k, a in axes.items()},
                 "conservation mismatch")
@@ -928,17 +1091,103 @@ def declare_cell(run, raw, canon, original, filtered, groups, skipped, multi=Fal
                 if key not in tested:
                     reasons[key] = skipped.get(kind, {}).get("reason", "cell QC or unsupported pseudobulk stratum")
     axes["features"] = transition(before, tested, reasons)
-    qc_source = q/("filter_audit.csv" if multi else "cell_qc.csv")
+    qc_source = q/"cell_qc.csv"
     audit = {r["cell_id"]:r for r in rows(qc_source)}
     annotate(axes["cells"], "cell_qc", {k:dict(audit=audit[k], retained=0)
                                       for k in axes["cells"]["excluded"]})
     annotate(axes["features"], "unsupported_stratum", {k:dict(eligible_profiles=len(family.get(json.loads(k)[1], [])),
              tested=0) for k in reasons})
-    sources = [raw, canon, qc_source, q/"filter_audit.csv", q/"qc_decision.json", q/"qc_thresholds.json", q/"obs.csv", run/D/"samples.csv", *matrices]
+    sources = [raw, canon, run/D/("multiome_config.json" if multi else "sc_config.json"), qc_source, q/"filter_audit.csv", q/"qc_decision.json", q/"qc_thresholds.json", q/"obs.csv", run/D/"samples.csv", *matrices]
     sources.extend(sorted({p.with_name("donors.csv") for p in matrices}))
     declare(run, axes, sources, [p.relative_to(run).as_posix() for p in matrices], kind="cell",
             groups=family, thresholds=read(run, Q+"/qc_thresholds.json"),
+            cell_source=raw.relative_to(run).as_posix(), multi=multi,
             primary=["differential_accessibility.csv" if k == "atac" else "differential_expression.csv" for k in assays])
+
+
+def validate_cell_evidence(run, axes, config):
+    """Replay cell, feature and donor support from the original assay, not the keep flags."""
+    import numpy as np
+    import pandas as pd
+    multi, limits = config["multi"], config["thresholds"]
+    raw = vg.safe_path(run,config["cell_source"])
+    qc = run/Q/"cell_qc.csv"
+    audit = {r["cell_id"]:r for r in rows(qc)}
+    for cell,item in axes["cells"]["evidence"].items():
+        require(item == dict(rule_id="cell_qc",reason="cell QC",trigger=dict(audit=audit[cell],retained=0)),
+                "incorrect cell trigger")
+    for key,item in axes["features"]["evidence"].items():
+        group = json.loads(key)[1]
+        require(item["rule_id"]=="unsupported_stratum" and
+                item["trigger"]==dict(eligible_profiles=len(config["groups"].get(group,[])),tested=0),
+                "incorrect feature support trigger")
+    if multi:
+        import run_multiome
+        from chromatin import metrics, cell_filter, donor_design, unsupported, feature_filter
+        from multiome_models import aggregate
+        a, rna = run_multiome.read_pair(raw)
+        measurements = metrics(a,rna)
+        keep = cell_filter(measurements,limits).keep.to_numpy()
+        assays = {"atac":(a,feature_filter(a.X[keep],limits["min_cells_per_peak"],a.var.blacklist.to_numpy()))}
+        if rna is not None:
+            assays["rna"] = (rna,feature_filter(rna.X[keep],limits["min_cells_per_gene"],np.zeros(rna.n_vars,bool)))
+    else:
+        import run_sc
+        a, protein = run_sc.read_pair(raw)
+        total = np.asarray(a.X.sum(axis=1)).ravel()
+        mt = np.asarray(a.X[:,a.var.mt.to_numpy()].sum(axis=1)).ravel()
+        measurements = pd.DataFrame(dict(total_counts=total,n_genes_by_counts=a.X.getnnz(axis=1),
+            pct_counts_mt=np.divide(mt,total,out=np.full(len(total),np.nan),where=total>0)*100),index=a.obs_names)
+        # Scrublet scores are empirical inputs committed before the decision.
+        scores = pd.read_csv(qc,dtype={"cell_id":str},float_precision="round_trip").set_index("cell_id")
+        keep = ((total >= limits["min_counts"]) & (a.X.getnnz(axis=1) >= limits["min_genes"]) &
+                (measurements.pct_counts_mt.to_numpy() <= limits["max_pct_mt"]) &
+                (scores.loc[a.obs_names,"doublet_score"].to_numpy() <= limits["max_doublet_score"]))
+        if protein is not None:
+            measurements["adt_total_counts"] = np.asarray(protein.X.sum(axis=1)).ravel()
+            keep &= measurements.adt_total_counts.to_numpy() >= limits["min_adt_counts"]
+        genes = a.X[keep].getnnz(axis=0) >= limits["min_cells_per_gene"]
+        keep &= np.asarray(a.X[:,genes].sum(axis=1)).ravel()>0
+        assays = {"rna":(a,genes)}
+    require(sorted(a.obs_names)==axes["cells"]["input"] and sorted(a.obs_names[keep])==axes["cells"]["retained"],
+            "cell QC predicate mismatch")
+    for field in measurements:
+        if field in ("donor","cell_id","paired") or not pd.api.types.is_numeric_dtype(measurements[field]):
+            continue
+        actual = np.asarray([float(audit[k][field] or "nan") for k in a.obs_names])
+        require(np.allclose(actual,measurements[field],equal_nan=True), "cell source measurement mismatch")
+    cfg = read(run,D+("/multiome_config.json" if multi else "/sc_config.json"))
+    retained, all_keys, groups = [], [], {}
+    for kind in sorted(set(a.obs.cell_type)):
+        mask = keep & (a.obs.cell_type.to_numpy()==kind)
+        frame = a.obs.loc[mask]
+        for assay,(obj,_) in assays.items():
+            all_keys.extend(cell_key(assay,kind,k) for k in obj.var_names)
+        if frame.empty:
+            continue
+        if multi:
+            try:
+                meta, design = donor_design(frame,cfg["contrast"]["numerator"])
+            except ValueError:
+                continue
+        else:
+            terms = ["batch"] if cfg["batch"] else []
+            meta = frame.groupby("donor",observed=True)[["condition",*terms]].first()
+            if meta.condition.nunique()!=2 or meta.condition.value_counts().min()<2:
+                continue
+            if run_sc.fit_design(meta.to_dict("records"),"condition",terms,**cfg["contrast"])["errors"]:
+                continue
+        groups[kind] = sorted(meta.index)
+        for assay,(obj,selected) in assays.items():
+            x = obj.X[mask][:,selected]
+            if multi:
+                counts = pd.DataFrame(aggregate(x,frame.reset_index(drop=True),meta),index=meta.index)
+                supported = ~unsupported(counts,design)
+            else:
+                supported = np.asarray(x.sum(axis=0)).ravel()>0
+            retained.extend(cell_key(assay,kind,k) for k in obj.var_names[selected][supported])
+    require(groups == config["groups"] and sorted(all_keys)==axes["features"]["input"] and
+            sorted(retained)==axes["features"]["retained"], "feature eligibility mismatch")
 
 
 def verify_pseudobulk(run):
@@ -947,7 +1196,7 @@ def verify_pseudobulk(run):
         require(digest(run, name) == digest(run, target), f"pseudobulk differs from approved matrix {name}")
 
 
-def declare_integration(run, doc, decision, fixture, views):
+def integration_evidence(run, doc, decision, views):
     from stats_diagnostics import table
     folder = run/"02_harmonization/model_inputs"
     paths = sorted(folder.glob("*.matrix.csv"))
@@ -980,10 +1229,19 @@ def declare_integration(run, doc, decision, fixture, views):
         samples = {}
         reasons = {}
         eligible = Counter()
+        from run_integration import effects
+        source = {entry["assay_id"]:effects(entry,doc["regime"]=="A")[1].to_dict()
+                  for entry in doc["upstream_runs"]}
+        shared = set.intersection(*({k for k,v in why.items() if v=="eligible"} for why in source.values()))
+        expected = {(study,k):"outside_intersection" if v=="eligible" and k not in shared else v
+                    for study,why in source.items() for k,v in why.items()}
         for row in rows(folder/"row_eligibility.csv"):
+            require(expected.pop((row["study"],row["feature_id"]),None)==row["reason"],
+                    "incorrect eligibility reason")
             if row["reason"] in ("eligible", "outside_intersection"):
                 eligible[row["feature_id"]] += 1
             reasons.setdefault(row["feature_id"], set()).add(row["reason"])
+        require(not expected, "incomplete eligibility audit")
         before = list(reasons)
         retained = sorted({r["feature_id"] for r in rows(folder/"effects.csv")})
         required = len(doc["upstream_runs"])
@@ -1007,6 +1265,13 @@ def declare_integration(run, doc, decision, fixture, views):
                  required=len(views)) for k in samples-set(shared)})
     annotate(axes["features"], "variance_cap" if paths else "eligibility",
              triggers)
+    return axes
+
+
+def declare_integration(run, doc, decision, fixture, views):
+    folder = run/"02_harmonization/model_inputs"
+    paths = sorted(folder.glob("*.matrix.csv"))
+    axes = integration_evidence(run,doc,decision,views)
     require(read(run,PLAN).get("fixture",False) is fixture, "integration fixture mismatch")
     declare(run, axes, [*folder.glob("*.csv"), run/OUT/"harmonized_manifest_locked.json"],
             [p.relative_to(run).as_posix() for p in paths], kind="integration", regime=doc["regime"], decision=decision)

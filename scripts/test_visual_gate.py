@@ -108,6 +108,8 @@ def freeze_review(run: Path) -> dict:
 def build_run(run: Path) -> tuple[dict, dict]:
     """A consistent paired multiome run at the point where Gate A has passed and Stage 5 may package."""
     rng = np.random.default_rng(7)
+    import data_forensics as df
+    df.preregister(run,"bulk",{"min_count":10,"min_samples":2})
     emp = {"cells": 200, "donors": 6, "peaks": 120, "genes": 80, "source_feature_count": 200,
            "paired_barcodes": 200, "blacklist_peaks": 3}
     flow = {"cells": {"input": 200, "removed": 20, "retained": 180},
@@ -144,15 +146,22 @@ def build_run(run: Path) -> tuple[dict, dict]:
           pd.DataFrame({"feature_id": [f"chr1-{i}" for i in range(n)], "cell_type": kinds,
                         "n_donors": np.where(kinds == "T_cell", 6, 5), "log2FoldChange": lfc,
                         "voom_log2FoldChange": lfc + rng.normal(0, .2, n), "padj": rng.uniform(0, 1, n)}))
-    write(out / "differential_expression.csv", pd.DataFrame({"feature_id": ["G1"], "log2FoldChange": [0.4]}))
+
     write(out / "lsi_depth.csv", pd.DataFrame({"component": range(1, 11), "depth_r": rng.uniform(-1, 1, 10),
                                                "retained": [False] + [True] * 9}))
     write(out / "wnn_weights.csv", pd.DataFrame({"RNA.weight": rng.uniform(0, 1, 180)}))
     write(out / "cis_peak_gene_links.csv", pd.DataFrame({"cell_type": "T_cell", "n_donors": 6,
                                                          "spearman_rho": rng.uniform(-1, 1, 300)}))
-    write(out / "claims_table.csv", pd.DataFrame({
-        "assay": ["atac", "atac"], "cell_type": ["T_cell", "B_cell"], "feature_id": ["chr1-1", "chr1-2"],
-        "n_donors": [6, 5], "log2FoldChange": [1.2, -0.8], "padj": [0.01, 0.03]}))
+    # Project two T-cell rows for the six-donor primary fixture. The dense
+    # plot still exercises both the six- and five-donor strata independently.
+    access = pd.read_csv(out/"differential_accessibility.csv")
+    access["assay"] = "atac"
+    access.loc[[1,3],"log2FoldChange"] = [1.2,-.8]
+    access.loc[[1,3],"padj"] = [.01,.03]
+    write(out/"differential_accessibility.csv",access)
+    claims = access.loc[[1,3],["assay","cell_type","feature_id","n_donors","log2FoldChange","padj"]]
+    write(out/"claims_table.csv",claims)
+    write(out/"differential_expression.csv",claims.assign(pvalue=[.005,.03]))
     write(out / "runtime.json", {"contrast": ["treated", "control"]})
     write(run / "05_review/stage2_proposal.md", "# proposal\n")
     (out / "scripts").mkdir(parents=True)
@@ -1137,6 +1146,15 @@ def test_forked_and_interior(tmp: Path) -> None:
     assert vg.apply(passed)["release_status"] == vg.APPROVED, "the untouched original was affected"
 
 
+def test_effect_change(tmp):
+    run = approved_run(tmp, "EFFECT_CHANGE")
+    table = run/"04_results/differential_accessibility.csv"
+    frame = pd.read_csv(table)
+    frame["log2FoldChange"] = frame["log2FoldChange"] * 1.5 + .5
+    frame.to_csv(table, index=False)
+    assert vg.evaluate(run)["release_status"] == "BLOCKED_SCIENTIFIC_GATE"
+
+
 def repackage(run: Path) -> None:
     """A second package generation of the same run with the same report and page file names but different page
     bytes (the report palette changes), as a re-package after a fix would produce."""
@@ -1360,6 +1378,7 @@ def self_test() -> int:
         frozen = {f"agents/{p.name}" for p in (ROOT / ".claude/agents").glob("*.md")} | {"CLAUDE.md"}
         assert set(handoff["package"]["agent_instructions_sha256"]) == frozen
         test_default_blocked(run, handoff)
+        test_effect_change(tmp)
         test_text_only(run)
         test_valid_receipt(run)
         test_one_byte(run)

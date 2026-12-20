@@ -9,7 +9,21 @@ protected directory and environment for preparation, modeling and verification.
 Each run has a mode 0700 subdirectory keyed by the SHA-256 digest of its
 canonical JSON-encoded absolute path. Keep the path stable after registration.
 Back up this store separately. Restoring a run to an earlier attempt or losing
-a commitment blocks release.
+a commitment blocks release. Relative paths, paths inside the run, and symlinks
+at the root or along its path leave a persistent tamper marker. On macOS only,
+the standard /var and /tmp aliases may appear as ancestors.
+
+Preparation commits the allowed rules before empirical QC. Supply a numeric
+`filter` object in the intake configuration for proteomics, epigenomics,
+single-cell and multiome runs. For proteomics and epigenomics, list proposed
+sample exclusions in `exclude_samples` as a mapping from sample ID to reason.
+The dated decision must match the registered filters and exclusions. Verification
+replays the source measurements, including incomplete protein signal or a
+flagged peak-library QC metric for excluded samples. GEO uses its study
+configuration and Airway uses fixed thresholds. For paired integration,
+pass `--max-features N` during preparation to register a variance cap.
+The default keeps all variable features. Independent cohorts use the eligible
+intersection. Start a fresh run if the policy is missing or needs to change.
 
 The operator controls the store and the environment. The application uses
 fcntl locks and exclusive, append-only event publication for rule registration,
@@ -26,6 +40,8 @@ intercept are outside the detector's scope.
 
 Reports include **Null, Excluded & Discordant**. Long exclusion lists use
 a summary and the complete `numeric_integrity.txt` manifest. Release checks
-compare the disclosure with PDF text extracted by Poppler (`pdftotext`) and
-HTML body text. Text extraction cannot establish visual legibility or detect
-every CSS or PDF overlay. Inspect the rendered pages before approval.
+use Poppler (`pdftotext`, `pdftohtml`, `pdftoppm`) and Pillow to check PDF
+text, drawing attributes and raster contrast in the disclosure regions.
+HTML disclosure checks accept a restricted set of static markup and styles.
+These checks cannot establish legibility in every viewer. Inspect the
+rendered pages before approval.
