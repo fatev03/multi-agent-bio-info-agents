@@ -121,7 +121,7 @@ def predicates(clause, features=True, every=False, negated=False):
 def following(text, features, entity_next):
     """Predicates after a subject, including coordinated ones that do not introduce a new subject."""
     # An illustrative aside does not end the subject's clause.
-    text = re.sub(r"\(\s*(?:including|such as|e\.g\.)(?=\s|,)[^()]*\)", " ", text, flags=re.I)
+    text = re.sub(r"\(\s*(?:including|such as|e\.g\.|i\.e\.)(?=\s|,)[^()]*\)", " ", text, flags=re.I)
     parts = _JOINT.split(text)
     kinds, negated, waiting = [], False, False
     for i in range(0, len(parts), 2):
@@ -169,7 +169,8 @@ def preceding(text):
 
 def sentences(text):
     start = 0
-    for match in re.finditer(r"(?<=[.!?])\s+|\n|$", text):
+    # Fixed-width checks keep illustrative abbreviations attached to their clause.
+    for match in re.finditer(r"(?<=[.!?])(?<!\be\.g\.)(?<!\bi\.e\.)\s+|\n|$", text, re.I):
         if text[start:match.start()].strip():
             yield start, text[start:match.start()]
         start = match.end()

@@ -994,6 +994,24 @@ class Integrity(unittest.TestCase):
                 axes,_,_ = df.bulk_evidence(self.run,self.raw/"counts.csv",self.q/"peaks_qced.csv",{"g":"low FRiP"})
                 self.assertEqual(axes["samples"]["evidence"]["g"]["trigger"]["frip"],.06)
 
+        # ATAC archives the original annotations alongside its normalized sample sheet.
+        sheet = self.d/"original_samples.csv"
+        self.meta.assign(description="External reference pooled from 20 biological donors").to_csv(sheet,index=False)
+        manifest = self.d/"intake_manifest.json"
+        vg.write_json(manifest, {sheet.name: vg.sha256_file(sheet)})
+        thresholds = df.read(self.run,df.Q+"/qc_thresholds.json")
+        excluded = {"g":"low FRiP"}
+        df.preregister(self.run,"peaks",thresholds,excluded)
+        with patch.object(df, "provenance", return_value=dict(git_sha="a"*40,git_dirty=False)):
+            df.register(self.run,"peaks",thresholds,excluded)
+        df.declare_bulk(self.run,self.raw/"counts.csv",self.q/"peaks_qced.csv",excluded)
+        self.fit()
+        self.check()
+        self.assertEqual(self.gate()["gate_status"], "TEST_PASS")
+        vg.write_json(manifest, {})
+        with self.assertRaisesRegex(ValueError, "locked input changed"):
+            self.check()
+
     def test_compound_nouns_and_true_counts(self):
         self.declare()
         self.fit()
@@ -1099,6 +1117,8 @@ class Integrity(unittest.TestCase):
         import time
         count_claims.quantities("20 genes of 6 donors")
         start = time.perf_counter()
+        padded = "20 genes (e.g."+" "*2048+"G0) reached significance."
+        self.assertEqual(list(count_claims.sentences(padded)), [(0, padded)])
         found, _ = count_claims.quantities("20 genes"+" "*2000+"of 6 donors")
         self.assertLess(time.perf_counter()-start, .2)
         self.assertEqual(len(found), 2)
@@ -1122,6 +1142,46 @@ class Integrity(unittest.TestCase):
             path.write_text(page.replace(f"</{tag}>", f"</{tag}\u00a0>"))
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 nr.verify_reports(run, folder, specs)
+
+    def test_unbound_intake_manifest(self):
+        self.declare()
+        self.fit()
+        manifest = self.d/"intake_manifest.json"
+        self.assertNotIn("01_download/intake_manifest.json", df.read(self.run,df.PLAN)["numeric_integrity"]["inputs"])
+        for ext, sep in (("csv", ","), ("tsv", "\t")):
+            sheet = self.d/("original_samples."+ext)
+            sheet.write_text(f'sample_id{sep}description\na{sep}"20 biological donors"\n')
+            vg.write_json(manifest, {sheet.name: vg.sha256_file(sheet)})
+            with self.subTest(check=ext), self.assertRaisesRegex(ValueError, "original_samples"):
+                self.check()
+            with self.subTest(gate=ext), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.gate()["gate_status"], "TIER_A_BLOCK")
+            sheet.unlink()
+            manifest.unlink()
+
+    def test_count_abbreviations(self):
+        import count_claims
+        self.declare()
+        self.fit()
+        baseline = self.proposal.read_text()
+        claims = [f"20 genes ({abbr} G0) reached significance"
+                  for abbr in ("e.g.", "i.e.", "e.g.,", "i.e.,", "E.G.", "I.E.,")]
+        for claim in claims:
+            self.proposal.write_text(baseline+"\n"+claim)
+            with self.subTest(gate=claim), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.gate()["gate_status"], "TIER_A_BLOCK")
+        controls = "0 of 20 genes passed FDR. 20 genes were tested. 6 donors were retained."
+        self.assertEqual(len(list(count_claims.sentences(controls))), 3)
+        self.proposal.write_text(baseline+"\n"+controls)
+        self.check()
+        self.assertEqual(self.gate()["gate_status"], "TEST_PASS")
+        gate_verify.verify_gate(self.run, "stage2", fixture=True)
+        for claim in claims:
+            self.proposal.write_text(baseline+"\n"+claim)
+            with self.subTest(check=claim), self.assertRaisesRegex(ValueError, "SANITY_FAIL"):
+                self.check()
+            with self.subTest(verify=claim), self.assertRaisesRegex(ValueError, "Numeric gate blocked"):
+                gate_verify.verify_gate(self.run, "stage2", fixture=True)
 
     def test_source_description(self):
         for name in ("samples.csv", "intake_samples.csv"):

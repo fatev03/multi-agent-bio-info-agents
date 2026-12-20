@@ -465,7 +465,7 @@ def bulk_evidence(run, raw, matrix, excluded=None, extra=()):
         require(set(removed.values()) <= allowed, "undeclared filter rule")
         if matrix.name == "peaks_qced.csv":
             black = {r["peak_id"] for r in rows(d/"regions.csv") if r["blacklist"] == "True"}
-            sources.append(d/"regions.csv")
+            sources.extend([d/"regions.csv", d/"intake_manifest.json"])
             support = (x[list(y)] >= thresholds["min_count"]).sum(axis=1)
             require(removed == {k:"blacklist" if k in black else "low_count" for k,n in support.items()
                                 if k in black or n < thresholds["min_samples"]}, "peak filter trigger mismatch")

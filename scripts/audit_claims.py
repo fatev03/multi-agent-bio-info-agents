@@ -1369,8 +1369,10 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 # recognized sample sheets bound to intake, never arbitrary notes.
                 if name in ("samples.csv", "intake_samples.csv", "obs.csv") and df.D+"/"+name in inputs:
                     continue
-                if path.stem == "original_samples" and (root/"intake_manifest.json").is_file():
-                    manifest = df.read(run, df.D+"/intake_manifest.json")
+                manifest_key = df.D+"/intake_manifest.json"
+                if (path.stem == "original_samples" and manifest_key in inputs
+                        and df.digest(run, manifest_key) == inputs[manifest_key]):
+                    manifest = df.read(run, manifest_key)
                     if manifest.get(name) == df.digest(run, df.D+"/"+name):
                         continue
             if root not in (out,review):
