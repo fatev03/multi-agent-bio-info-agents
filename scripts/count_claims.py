@@ -50,7 +50,7 @@ STARTS = re.compile(rf"\s*(?:(?:they|these|those|which|that|who|it|each|an?)\s+)
 _JOINT = re.compile(r"(\s*(?:[,;:()–—]|\s-\s|\b(?:and|but|or|nor|yet|then)\b)+\s*)", re.I)
 _BARE_AUX = re.compile(rf"^\s*(?:{_AUX}\s*)*$", re.I)
 
-_LEAD = (r"(?:\s+(?:the|a\s+total\s+of|another|only|just|additional|all|these|those|at\s+least|more\s+than|over|about|"
+_LEAD = (r"(?:\s+(?:the|both|a\s+total\s+of|another|only|just|additional|all|these|those|at\s+least|more\s+than|over|about|"
          r"approximately|nearly|almost|around|exactly))*")
 _VERBS = {
     "removed": (r"(?:exclud(?:ed|es?|ing)|remov(?:ed|es?|ing)|drop(?:ped|s|ping)?|discard(?:ed|s|ing)?|"
@@ -74,7 +74,7 @@ AT_LEAST = re.compile(r"\b(?:at\s+least|no\s+fewer\s+than|a\s+minimum\s+of)\s*$"
 MORE = re.compile(r"\b(?:more\s+than|over)\s*$", re.I)
 _METRIC = re.compile(r"\b(?:p|padj|fdr|q|[pq]-?val(?:ue)?s?|log2?fc|effect)\s*[:=]\s*$", re.I)
 WINDOW = 400  # characters of context on each side, so that long unpunctuated text stays linear
-_COORDINATED = re.compile(r"\s*(?:,|and|or|plus|as\s+well\s+as|&|\s)+\s*", re.I)
+_COORDINATED = re.compile(r"(?:,|and|or|plus|as\s+well\s+as|&|\s)+", re.I)
 
 
 def axis(noun):
@@ -120,6 +120,8 @@ def predicates(clause, features=True, every=False, negated=False):
 
 def following(text, features, entity_next):
     """Predicates after a subject, including coordinated ones that do not introduce a new subject."""
+    # An illustrative aside does not end the subject's clause.
+    text = re.sub(r"\(\s*(?:including|such as|e\.g\.)(?=\s|,)[^()]*\)", " ", text, flags=re.I)
     parts = _JOINT.split(text)
     kinds, negated, waiting = [], False, False
     for i in range(0, len(parts), 2):
@@ -133,7 +135,7 @@ def following(text, features, entity_next):
         if i and not waiting and not STARTS.match(chunk):
             # Skip an aside between commas: "D5, the last control, was excluded".
             aside = not kinds and "," in joint and i+1 < len(parts) and "," in parts[i+1] and re.match(
-                r"\s*(?:an?|the|our|like|as|with|per|for|by|on|after|following|due|owing|because|despite)\b", chunk, re.I)
+                r"\s*(?:an?|the|our|including|like|as|with|per|for|by|on|after|following|due|owing|because|despite)\b", chunk, re.I)
             if chunk.strip() and not aside:
                 break
             continue
@@ -202,6 +204,8 @@ def quantities(sentence, last=None):
         if part and part["total"]:
             item["total"] = int(part["total"].replace(",", ""))
         if noun:
+            if word and re.match(r"\s*[:=]", after[shift+noun.end():]):
+                continue  # Keep the whole label for the following numeric value.
             item["end"] = match.end()+shift+noun.end()
             item["key"] = axis(noun["noun"])
             item["adj"] = noun["adj"].lower()
@@ -210,6 +214,10 @@ def quantities(sentence, last=None):
                 item["modifiers"].append("sig")
         else:
             end = part.end() if part and part["total"] else 0
+            if part and word and not part["total"]:
+                pronoun = re.match(r"(?:them|which|whom|these|those)\b", after[part.end():], re.I)
+                if pronoun:
+                    end = part.end() + pronoun.end()
             label = LABEL.search(item["prefix"]) if not word else None
             if not STARTS.match(after[end:]) and not label:
                 continue
@@ -220,6 +228,10 @@ def quantities(sentence, last=None):
         before = sentence[found[i-1]["end"] if i else 0:item["start"]]
         more = i+1 < len(found)
         after = sentence[item["end"]:found[i+1]["start"] if more else len(sentence)]
+        # Normalize the gaps, not the sentence: offsets must still address
+        # the caller's original text after a soft line wrap.
+        before = re.sub(r"\s+", " ", before)
+        after = re.sub(r"\s+", " ", after)
         features = item["key"] in (None, "features")
         item["before"], label = preceding(before[-WINDOW:])
         item["after"] = following(after[:WINDOW], features, more and len(after) <= WINDOW)
@@ -267,7 +279,7 @@ def id_claims(sentence, known):
         more = i+1 < len(groups)
         after = sentence[group["end"]:groups[i+1]["start"] if more else len(sentence)]
         more, after = more and len(after) <= WINDOW, after[:WINDOW]
-        kinds = following(after, False, more)[:1] or preceding(before)[0]
+        kinds = following(after, False, more) or preceding(before)[0]
         listed = re.search(rf"\b{REMOVED}\b(?:\s+\w+){{0,3}}?\s*(?:[:=]|\b(?:were|was|are|is|includ\w+|comprised?)\b)\s*$", before, re.I)
         if listed and not _NEGATION.search(before):
             kinds = ["removed"]

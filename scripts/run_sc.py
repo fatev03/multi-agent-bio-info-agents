@@ -164,6 +164,42 @@ def decision(run):
     return cfg, dec
 
 
+def check_donor_counts(q, notes, retained):
+    """Check donor cell quantities before locking the decision. The model audit rechecks the full prose."""
+    if not notes:
+        return
+    import audit_claims
+    import count_claims
+
+    kept = set(retained)
+    by_donor = {donor: [] for donor in notes}
+    for row in integrity.rows(q / "cell_qc.csv"):
+        if row["donor"] in by_donor:
+            by_donor[row["donor"]].append(row)
+    for donor, note in notes.items():
+        text = audit_claims.cardinal_counts(re.sub(r"\s+", " ", note))
+        for _, sentence in count_claims.sentences(text):
+            for item in count_claims.quantities(sentence)[0]:
+                if item["key"] != "cells" or not item["number"] or item["per_unit"]:
+                    continue
+                rows = by_donor[donor]
+                adj = item["adj"].strip()
+                if re.search(r"\bzero[- ]depth$", adj):
+                    rows = [r for r in rows if float(r["total_counts"]) == 0]
+                elif re.search(r"\b(?:un)?scored$", adj):
+                    scored = not adj.endswith("unscored")
+                    rows = [r for r in rows if bool(r["doublet_score"]) == scored]
+                kinds = item["before"] + item["after"] + item["modifiers"]
+                if "removed" in kinds:
+                    rows = [r for r in rows if r["cell_id"] not in kept]
+                elif "retained" in kinds or ("input" not in kinds and not adj):
+                    rows = [r for r in rows if r["cell_id"] in kept]
+                value = int(item["number"].replace(",", ""))
+                valid = (value <= len(rows) if count_claims.AT_LEAST.search(item["prefix"]) else
+                         value < len(rows) if count_claims.MORE.search(item["prefix"]) else value == len(rows))
+                require(valid, f"donor_justifications {donor}: unsupported cell count {value}")
+
+
 def approve(run):
     q, d = run / Q, run / D
     require(not (q / "threshold_gate.json").exists(), "Already approved")
@@ -176,6 +212,7 @@ def approve(run):
             "Stale intake design")
     original = read_pair(raw)
     rna, prot = filter_pair(q, *original, dec, cfg["isotypes"])
+    check_donor_counts(q, dec.get("donor_justifications"), rna.obs_names)
     rna.obs.to_csv(q / "obs.csv", index=False)
     write_pair(canon, rna, prot)
     gate = d / "filtered_design.json"

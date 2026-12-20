@@ -19,6 +19,8 @@ def generate(folder, assay, extension):
     group = np.arange(n) % 2
     meta = pd.DataFrame({"sample_id": ids, "donor": donors, "condition": np.where(group, "treated", "control"),
                          "acquisition_order": np.arange(n) if paired else rng.permutation(n)})
+    if paired:
+        meta["description"] = "External reference pooled from 3 donors"
     if not paired:
         meta["batch"] = np.arange(n) // 6
     meta.to_csv(folder / "samples.csv", index=False)

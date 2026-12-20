@@ -93,8 +93,8 @@ def visible_html(source, expected):
     # Reporters emit none of them, so every "<" must open a canonical tag.
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", source):
         raise ValueError("control character in HTML")
-    markup = re.sub(r"\A\s*<!doctype html>", "", source, flags=re.I)
-    if "<" in re.sub(r"""<[a-zA-Z][a-zA-Z0-9]*(?:\s+[a-zA-Z][a-zA-Z0-9-]*="[^"<>]*")*\s*/?>|</[a-zA-Z][a-zA-Z0-9]*\s*>""",
+    markup = re.sub(r"\A[ \t\n\f\r]*<!doctype html>", "", source, flags=re.I)
+    if "<" in re.sub(r"""<[a-zA-Z][a-zA-Z0-9]*(?:[ \t\n\f\r]+[a-zA-Z][a-zA-Z0-9-]*="[^"<>]*")*[ \t\n\f\r]*/?>|</[a-zA-Z][a-zA-Z0-9]*[ \t\n\f\r]*>""",
                      "", markup):
         raise ValueError("ambiguous HTML markup")
 
@@ -389,7 +389,7 @@ def report_prose(path, media, expected):
         source = path.read_text()
         visible_html(source,expected)
         if "<body" in source.lower():
-            body = re.search(r"<body\b[^>]*>.*?</body>", source, re.I | re.S)
+            body = re.search(r"<body(?=[ \t\n\f\r>])[^>]*>.*?</body[ \t\n\f\r]*>", source, re.I | re.S)
             if not body:
                 raise ValueError("malformed report body")
             source = body.group()

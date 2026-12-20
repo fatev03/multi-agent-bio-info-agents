@@ -1083,6 +1083,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
         return text
 
     def inspect(text, label, fid="", source="", extra=(), loose=False):
+        # Preserve sentence boundaries but collapse layout padding before any context window.
+        text = re.sub(r"[^\S\n]+", " ", text)
         for pattern in exact:
             text = pattern.sub(" ",text)
         if excluded and re.search(r"\b(no|zero|0)\b[^.\n]{0,20}\bexclu|\ball (samples|donors) (were )?retained",text,re.I):
@@ -1264,14 +1266,13 @@ def numeric_errors(run, embedded=(), *, staging=None):
     if notes and donor_cells:
         cohort_cells, cohort_count = axes["cells"], counts["cells"]
         for donor, note in notes.items():
-            members, start = set(donor_cells[donor]), len(errors)
+            members = set(donor_cells[donor])
             kept = [k for k in cohort_cells["retained"] if k in members]
             lost = {k: v for k,v in cohort_cells["excluded"].items() if k in members}
             axes["cells"], counts["cells"] = df.transition(sorted(members), kept, lost), len(kept)
-            inspect(note, "donor_justifications")
-            if len(errors) == start:
-                exact.append(re.compile(r"\s+".join(map(re.escape, f"{donor!r}: {note!r}".split()))))
-            del errors[start:]
+            inspect(note, f"donor_justifications {donor}")
+            # This exact projection has already been audited in its own donor scope.
+            exact.append(re.compile(r"\s+".join(map(re.escape, f"{donor!r}: {note!r}".split()))))
         axes["cells"], counts["cells"] = cohort_cells, cohort_count
 
     # A sample ID in a verified intake statistic is not a disclosure of why
@@ -1363,6 +1364,15 @@ def numeric_errors(run, embedded=(), *, staging=None):
             prose = None
             base = run if path.is_relative_to(run) else root
             safe = df.vg.safe_path(base, path.relative_to(base).as_posix())
+            if root == run/df.D and path.parent == root:
+                # Deposited annotations describe external populations too. Only exempt
+                # recognized sample sheets bound to intake, never arbitrary notes.
+                if name in ("samples.csv", "intake_samples.csv", "obs.csv") and df.D+"/"+name in inputs:
+                    continue
+                if path.stem == "original_samples" and (root/"intake_manifest.json").is_file():
+                    manifest = df.read(run, df.D+"/intake_manifest.json")
+                    if manifest.get(name) == df.digest(run, df.D+"/"+name):
+                        continue
             if root not in (out,review):
                 # Matrices and measurement tables have no prose column, so only their header is read.
                 with safe.open(encoding="utf-8-sig", newline="") as stream:

@@ -107,6 +107,24 @@ def exercise(root):
             save(path, dec)
             blocked(lambda: approve(run), "donor_justifications")
             dec["donor_justifications"] = {"D0": "Retain the 79 scored cells after removing one zero-depth cell."}
+            if tag == "scrna" and i == 0:
+                from unittest.mock import patch
+                import data_forensics as df
+                legacy = case("wrong-donor", mod)
+                wrong = {"D0": "Retain the 319 scored cells after removing one zero-depth cell."}
+                save(path, {**dec, "donor_justifications": wrong})
+                blocked(lambda: approve(run), "donor_justifications")
+                # Simulate a previously accepted decision in a separate run. Both
+                # downstream checks must independently reject its locked contents.
+                save(legacy / Q / "qc_decision.json", {**dec, "donor_justifications": wrong,
+                     "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                     "empirical_sha256": sha256(legacy / Q / "qc_empirical.json")})
+                with patch("run_sc.check_donor_counts"):
+                    approve(legacy)
+                model(legacy)
+                blocked(lambda: df.check(legacy, fixture=True), "donor_justifications D0")
+                blocked(lambda: critic(legacy, "--fixture", "--gemini-adapter", "mock",
+                                       "--codex-adapter", "mock"), "donor_justifications D0")
             # Neither a missing justification nor a threshold outside the policy may lock the rule registry.
             save(path, {**dec, "filter": {**f, "min_genes": 4}})
             blocked(lambda: approve(run), "thresholds differ from pre-QC registration")

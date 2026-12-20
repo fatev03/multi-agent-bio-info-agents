@@ -1067,11 +1067,82 @@ class Integrity(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(audit_claims.numeric_errors(self.run,[("report",text)]))
 
+    def test_bound_clauses_at_gate(self):
+        self.declare()
+        self.fit()
+        baseline = self.proposal.read_text()
+        pad = " " * 401
+        claims = ("20 genes (including G0) reached significance",
+                      "20 genes, all of which were upregulated",
+                      "20 genes were tested; all of them reached significance",
+                      "All significant genes: 20", "6 donors, all of whom failed QC",
+                      "We excluded both D4 and D5.", "D5 was retained but later excluded.",
+                      "D5 was initially retained and then excluded.",
+                      "20 genes"+pad+"were upregulated", "D5"+pad+"was excluded",
+                      "six"+pad+"patients dropped", "Significant genes:"+pad+"20")
+        for claim in claims:
+            with self.subTest(gate=claim), contextlib.redirect_stderr(io.StringIO()):
+                self.proposal.write_text(baseline+"\n"+claim)
+                self.assertEqual(self.gate()["gate_status"], "TIER_A_BLOCK")
+        self.proposal.write_text(baseline)
+        self.assertEqual(self.gate()["gate_status"], "TEST_PASS")
+        for claim in claims:
+            with self.subTest(claim=claim):
+                self.proposal.write_text(baseline+"\n"+claim)
+                with self.assertRaisesRegex(ValueError, "SANITY_FAIL"):
+                    self.check()
+                with self.assertRaisesRegex(ValueError, "Numeric gate blocked"):
+                    gate_verify.verify_gate(self.run, "stage2", fixture=True)
+
+    def test_coordination_padding(self):
+        import count_claims
+        import time
+        count_claims.quantities("20 genes of 6 donors")
+        start = time.perf_counter()
+        found, _ = count_claims.quantities("20 genes"+" "*2000+"of 6 donors")
+        self.assertLess(time.perf_counter()-start, .2)
+        self.assertEqual(len(found), 2)
+
+    def test_html_ascii_markup(self):
+        import numeric_report as nr
+        import test_visual_gate as tv
+        run = self.run.parent/"multiome"
+        run.mkdir()
+        tv.build_run(run)
+        flow = df.read(run, "04_results/model_attrition.json")["flow"]
+        page = nr.schematic(run, tv.multiome_report.schematic(flow, False))
+        folder = run/"final_handoff"
+        folder.mkdir()
+        (folder/"numeric_integrity.txt").write_text(df.report(run, full=True))
+        path = folder/"flow.html"
+        specs = [dict(file=path.name, media_type="html")]
+        path.write_text(page)
+        nr.verify_reports(run, folder, specs)
+        for tag in ("style", "title"):
+            path.write_text(page.replace(f"</{tag}>", f"</{tag}\u00a0>"))
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                nr.verify_reports(run, folder, specs)
+
+    def test_source_description(self):
+        for name in ("samples.csv", "intake_samples.csv"):
+            path = self.d/name
+            meta = pd.read_csv(path)
+            meta["description"] = "External reference pooled from 3 donors"
+            meta.to_csv(path, index=False)
+        vg.tier_a_report(self.run, "01_download/design_gate.json", "design",
+                         {"counts": "02_qc_and_prep/counts_qced.csv", "metadata": "01_download/samples.csv"},
+                         contrast_estimable=True, biological_units=6)
+        self.declare()
+        self.fit()
+        self.check()
+        self.assertEqual(self.gate()["gate_status"], "TEST_PASS")
+
     def test_claim_tables_in_every_stage(self):
         self.declare()
         self.fit()
         self.check()
-        for folder in ("01_download","02_qc_and_prep","03_confounders","final_handoff","final_handoff/cleaned_tables"):
+        for folder in ("01_download","02_qc_and_prep","03_confounders","04_results/derived",
+                       "05_review","final_handoff","final_handoff/cleaned_tables"):
             (self.run/folder).mkdir(parents=True,exist_ok=True)
             for ext,sep in (("csv",","),("tsv","\t")):
                 path = self.run/folder/("notes."+ext)
@@ -1079,7 +1150,7 @@ class Integrity(unittest.TestCase):
                     path.write_text(sep.join(("row",key))+"\n"+sep.join(("1","20 biological donors"))+"\n")
                     with self.subTest(folder=folder,key=key,ext=ext), self.assertRaisesRegex(ValueError,"notes"):
                         self.check()
-                path.write_text(sep.join(("row","comment"))+"\n"+sep.join(("1",'"6 biological donors%s"' % ("" if "final" in folder else ", 2 h treatment")))+"\n")
+                path.write_text(sep.join(("row","comment"))+"\n"+sep.join(("1",'"6 biological donors%s"' % ("" if folder.startswith(("04_", "05_", "final")) else ", 2 h treatment")))+"\n")
                 self.check()
                 path.unlink()
             # Count matrices carry identifiers and numbers, never prose.
