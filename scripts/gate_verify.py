@@ -8,7 +8,8 @@ file, the Tier A deterministic reports and, for a Stage 3 integration run, every
 
 verify_claims() does the same for Stage 4: once a run holds interpreted claims, release needs a passing claim audit
 receipt (scripts/audit_claims.py) that still matches every input, the audit itself is run again from the files, and
-its report files, receipt and auditor script hashes must equal what that run and the real scripts give.
+its report files, receipt and auditor script hashes must equal what that run and the real scripts give. Claims that rest
+on database files also need a hash-bound review of the selectors behind them (selector_review_errors).
 
 scripts/run_critic.py (which writes the records) and scripts/visual_gate.py (which re-checks them at final visual
 release) both import it, so neither imports the other's heavier dependencies.
@@ -169,6 +170,10 @@ CLAIM_RECEIPT_REL = f"{CLAIM_AUDIT_DIR}/claim_audit_receipt.json"
 CLAIM_RECEIPT_SCHEMA = "claim_audit_receipt/1"
 PACKAGED_CLAIMS = "claim_audit"                          # folder inside final_handoff/
 CLAIM_OUTPUTS = ("claim_audit.csv", "claim_audit_summary.json", "trace.md")
+DERIVATIONS_REL = "04_results/db_queries/derivations.json"
+SELECTOR_REVIEW_REL = f"{CLAIM_AUDIT_DIR}/selector_review.json"
+SELECTOR_REVIEW_SCHEMA = "selector_review/1"
+CLAIM_AUTHORS = ("bio-interpreter", "handoff-compiler")  # they write or package the claims, so they cannot review them
 # The scripts that decide a claim audit. Every model run freezes them with its evidence (data_forensics.complete).
 AUDITOR_SCRIPTS = ("audit_claims.py", "count_claims.py", "db_proxy.py", "gate_verify.py")
 
@@ -183,14 +188,61 @@ def auditor_sha256() -> dict[str, str]:
     return {name: sha256_file(ROOT / "scripts" / name) for name in AUDITOR_SCRIPTS}
 
 
+def frozen_auditors(run_dir: Path, *, fixture=False) -> list[dict[str, str]]:
+    """Auditor hashes frozen by each approval that still verifies in full. verify_gate() re-hashes every reviewed file, so
+    a hash counts only while the frozen script itself has it; it never calls verify_claims(). Gate B applies only to a
+    run that declares an integration."""
+    import data_forensics
+    import visual_gate
+    frozen = []
+    for stage in ("stage2", "stage3"):
+        if stage == "stage3" and not (run_dir / HARMONIZATION_REL).is_file():
+            continue
+        try:
+            verify_gate(run_dir, stage, fixture=fixture, project_root=visual_gate.project_root_of(run_dir))
+            files = reviewed_evidence(run_dir, stage, fixture=fixture)
+            frozen.append({n: files[rel] for n in AUDITOR_SCRIPTS if (rel := f"run/04_results/scripts/{n}") in files
+                           and sha256_file(run_dir / rel.removeprefix("run/")) == files[rel]})
+        except data_forensics.ERRORS:
+            continue
+    return frozen
+
+
 def auditor_errors(run_dir: Path, recorded: dict, *, fixture=False) -> list[str]:
-    """Each recorded auditor hash must be the repository script or the copy frozen with an approved gate. The frozen copy
-    keeps an approved run valid after a repository update, because the audit is still regenerated with today's scripts."""
+    """Each recorded auditor hash must be the repository script or the copy frozen with a verified approval. The frozen
+    copy keeps an approved run valid after a repository update: the audit is still regenerated with today's scripts."""
     current = auditor_sha256()
-    frozen = [reviewed_evidence(run_dir, stage, fixture=fixture) for stage in ("stage2", "stage3")]
-    return [f"the claim audit was not made by the repository's {name}, nor by its frozen copy: run "
-            "scripts/audit_claims.py again" for name in AUDITOR_SCRIPTS
-            if recorded[name] not in {current[name], *(f.get(f"run/04_results/scripts/{name}") for f in frozen)} - {None}]
+    other = [name for name in AUDITOR_SCRIPTS if recorded[name] != current[name]]
+    frozen = frozen_auditors(run_dir, fixture=fixture) if other else []
+    return [f"the claim audit was not made by the repository's {name}, nor by its copy frozen in a verified approval: run "
+            "scripts/audit_claims.py again" for name in other if all(f.get(name) != recorded[name] for f in frozen)]
+
+
+def selector_review_errors(run_dir: Path, subject: dict | None, *, fixture=False, record=None) -> list[str]:
+    """Why the database selectors behind the claims count as unreviewed. subject is audit_claims.selector_subject() of the
+    files as they are now; the review must repeat all of it, so a changed selector, response or claim needs a new one."""
+    import visual_gate
+    if subject is None:
+        return []
+    if record is None:
+        path = visual_gate.safe_path(run_dir, SELECTOR_REVIEW_REL)
+        if not path.is_file():
+            return ["claims rest on database lookups whose selectors nobody reviewed: run scripts/audit_claims.py "
+                    "--selectors, then --attest-selectors"]
+        record = visual_gate.load_receipt_file(path)
+    digest = visual_gate.canonical_sha256(subject)
+    body = {k: v for k, v in record.items() if k != "review_sha256"}
+    if record.get("schema") != SELECTOR_REVIEW_SCHEMA or visual_gate.canonical_sha256(body) != record.get("review_sha256") \
+            or visual_gate.parse_utc(record.get("reviewed_at_utc")) is None:
+        return ["the selector review is malformed or was edited"]
+    if record.get("run_id") != run_dir.name or record.get("fixture") is not fixture:
+        return ["the selector review belongs to another run or mode"]
+    reviewer = record.get("reviewer")
+    if not isinstance(reviewer, str) or not reviewer.strip() or reviewer.strip().casefold() in CLAIM_AUTHORS:
+        return [f"the selector review needs a named reviewer other than {' or '.join(CLAIM_AUTHORS)}"]
+    if record.get("subject_sha256") != digest or any(record.get(k) != v for k, v in subject.items()):
+        return ["the selector review is stale (derivations.json, a receipt or a database claim changed): review again"]
+    return [] if record.get("verdict") == "PASS" else ["the selector review did not pass"]
 
 
 def verify_claims(run_dir: Path, *, fixture=False) -> list[str]:
@@ -241,7 +293,17 @@ def verify_claims(run_dir: Path, *, fixture=False) -> list[str]:
                and receipt.get(key) != expected.get(key)]
     errors += [f"{CLAIM_AUDIT_DIR}/{name} differs from the regenerated audit" for name in CLAIM_OUTPUTS
                if saved[name] != outputs[name]]
+    try:
+        errors += selector_review_errors(run_dir, audit_claims.selector_subject(run_dir, ctx, rows4), fixture=fixture)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        errors.append(f"the selector review cannot be verified: {exc}")
     return errors
+
+
+def packaged_claim_files(run_dir: Path) -> list[str]:
+    """Run files that final_handoff/claim_audit/ repeats: the claims, their audit and, if any, the reviewed selectors."""
+    return [CLAIMS_REL, CLAIM_RECEIPT_REL, f"{CLAIM_AUDIT_DIR}/claim_audit.csv",
+            *(rel for rel in (DERIVATIONS_REL, SELECTOR_REVIEW_REL) if (run_dir / rel).is_file())]
 
 
 def freeze_claims(run_dir: Path, folder: Path, *, fixture=False) -> None:
@@ -253,7 +315,7 @@ def freeze_claims(run_dir: Path, folder: Path, *, fixture=False) -> None:
         return
     dest = folder / PACKAGED_CLAIMS
     dest.mkdir()
-    for rel in (CLAIMS_REL, CLAIM_RECEIPT_REL, f"{CLAIM_AUDIT_DIR}/claim_audit.csv"):
+    for rel in packaged_claim_files(run_dir):
         shutil.copyfile(run_dir / rel, dest / Path(rel).name)
 
 
@@ -267,7 +329,10 @@ def release_claim_errors(run_dir: Path, *, fixture=False, approved=()) -> list[s
         return ["interpreted claims were added or removed since packaging: re-package"]
     audited = set()
     if packaged.is_dir():
-        for rel in (CLAIMS_REL, CLAIM_RECEIPT_REL, f"{CLAIM_AUDIT_DIR}/claim_audit.csv"):
+        rels = packaged_claim_files(run_dir)
+        if {p.name for p in packaged.iterdir()} != {Path(rel).name for rel in rels}:
+            return [f"final_handoff/{PACKAGED_CLAIMS}/ must hold exactly {', '.join(Path(r).name for r in rels)}: re-package"]
+        for rel in rels:
             if sha256_file(run_dir / rel) != sha256_file(packaged / Path(rel).name):
                 return [f"{rel} differs from the packaged copy: re-package"]
         audited = set(json.loads((run_dir / CLAIM_RECEIPT_REL).read_text(encoding="utf-8"))["claim_ids"])

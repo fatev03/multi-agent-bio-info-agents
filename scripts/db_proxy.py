@@ -26,7 +26,8 @@ pass credentials in URLs, parameters, bodies or headers, and every stored string
 
 Lookup tables. A CSV built from saved responses is evidence only when derive() wrote it: 04_results/db_queries/
 derivations.json then names the receipts, the record path and one selector per column, and derived_tables() rebuilds
-the table from the receipted bytes and requires identical bytes. No row can be dropped and no value typed in.
+the table from the receipted bytes and requires identical bytes. No row can be dropped and no value typed in. Fields
+in which a response repeats its request (is_echo) describe the question, so only query_* columns may hold them.
 
     python3 scripts/db_proxy.py derive --run-dir runs/<run> --table hits.csv --receipts 2,3 \\
         --records resultList.result --column query_term=query:query --column hit_count='$hitCount' --column title=title
@@ -48,6 +49,7 @@ import re
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -502,6 +504,44 @@ def verify_ledger(out_dir) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ derived tables
+# Request settings. Their values (page=1) say nothing about the search, so an equal result is no echo; the names are.
+SETTINGS = frozenset({"retmax", "retstart", "pagesize", "perpage", "page", "pagenumber", "limit", "offset", "cursormark"})
+ECHO = re.compile(r"(?:original|input|user|search|raw|effective|parsed|submitted|normali[sz]ed|echoed)?"
+                  r"(?:quer(?:y|ies)|requests?)(?:strings?|str|texts?|terms?|translations?|param(?:eter)?s?|args|arguments|"
+                  r"variables|url|uri|key|id|item|index|value|input|body|header|echo|details?|info|type)?|"
+                  r"search(?:terms?|text|strings?|param(?:eter)?s?|url)|translation(?:set|stack)|param(?:eter)?s?|args|q")
+
+
+def _plain(name) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKC", str(name)).casefold() if c.isalnum())
+
+
+def is_echo(path: str) -> bool:
+    """True when a dotted path runs through a field where databases repeat the request (request.queryString,
+    esearchresult.querytranslation, responseHeader.params.q). Case and punctuation are ignored."""
+    return any(ECHO.fullmatch(part) or part in SETTINGS for part in map(_plain, path.split(".")))
+
+
+def request_values(query: dict) -> set[str]:
+    """Every value the stored request sent, whole and split at list separators, except the SETTINGS."""
+    found = set(query["endpoint"].split("/")[3:])
+
+    def walk(value, name=""):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, k)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, name)
+        elif _plain(name) not in SETTINGS:
+            found.update((str(value), *re.split(r"[,;|\n]", str(value))))
+    walk(request_params(query))
+    body = query.get("body") or {}
+    if body.get("kind") != "form":
+        walk(body.get("value", ""))
+    return {v.strip(" \t\r\n\"'") for v in found} - {""}
+
+
 COLUMN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 SPEC_KEYS = frozenset({"table", "table_sha256", "receipts", "records", "columns"})
 
@@ -537,6 +577,8 @@ def _response_records(body: bytes, where: str) -> tuple[object, list[tuple[str, 
         raise ValueError(f"no records at {where!r}")
     if text.lstrip()[:1] == "<" or where not in ("", "lines"):
         raise ValueError(f"no records at {where!r}: only JSON and delimited text can be read (request JSON)")
+    if re.search(r"\r(?!\n)", text):
+        raise ValueError("the response has a bare carriage return, so its rows are ambiguous")
     how = {"delimiter": "\t", "quoting": csv.QUOTE_NONE} if "\t" in text.split("\n", 1)[0] else {}
     rows = [r for r in csv.reader(io.StringIO(text, newline=""), **how) if r]
     header = [str(i) for i in range(max(map(len, rows), default=0))] if where else rows.pop(0) if rows else []
@@ -545,13 +587,18 @@ def _response_records(body: bytes, where: str) -> tuple[object, list[tuple[str, 
     return {}, [(str(i), dict(zip(header, r))) for i, r in enumerate(rows)]
 
 
-def _cell(selector: str, column: str, receipt: dict, doc, key: str, position: int, record) -> str:
-    """One value. query_* columns describe the request and every other column comes from the response. A response may echo
-    the request (Europe PMC: request.queryString), so a reviewer still reads the selectors in derivations.json."""
+def _cell(selector: str, column: str, receipt: dict, doc, where: str, key: str, position: int, record) -> str:
+    """One value. query_* columns describe the request, also where the response repeats it (is_echo), and every other
+    column comes from the response. An echo under an unknown name is left to the audit (request_values) and to the
+    reviewer who signs the selectors in derivations.json."""
     source, _, name = selector.partition(":")
     asks = source in ("query", "receipt")
+    if not asks:
+        field = name if source == "mapped" else selector
+        asks = is_echo(field[1:] if field.startswith("$") else f"{where}.{key}" + ("" if field.startswith("@") else f".{field}"))
     if asks != column.startswith("query_"):
-        raise ValueError(f"column {column!r}: query_* columns, and only they, take query:<parameter> or receipt:<field>")
+        raise ValueError(f"column {column!r}: query_* columns, and only they, take query:<parameter>, receipt:<field> or a "
+                         f"field that repeats the request ({selector!r})")
     if source == "query":
         value = request_params(receipt["query"]).get(name)
     elif source == "receipt":
@@ -577,9 +624,7 @@ def _derive(home: Path, spec: dict, receipts: dict[str, dict]) -> tuple[bytes, l
         raise ValueError("columns must map plain names to selectors")
     if not isinstance(spec["receipts"], list) or not spec["receipts"]:
         raise ValueError("no receipt is named")
-    out = io.StringIO(newline="")
-    writer = csv.writer(out, lineterminator="\n")
-    writer.writerow(columns)
+    table = [list(columns)]
     for link in spec["receipts"]:
         rec = receipts.get(link.get("receipt_sha256")) if isinstance(link, dict) else None
         if rec is None or link != {k: rec[k] for k in ("receipt_sha256", "response_sha256")}:
@@ -594,7 +639,13 @@ def _derive(home: Path, spec: dict, receipts: dict[str, dict]) -> tuple[bytes, l
             raise ValueError(f"receipt {rec['seq']}: the response changed")
         doc, records = _response_records(body, spec["records"])
         for position, (key, record) in enumerate(records, 1):
-            writer.writerow([_cell(sel, col, rec, doc, key, position, record) for col, sel in columns.items()])
+            table.append([_cell(sel, col, rec, doc, spec["records"], key, position, record) for col, sel in columns.items()])
+    # The CRLF terminator makes the writer quote both CR and LF inside a value ("\n" alone leaves a bare CR unquoted, which
+    # readers take for a new row). Reading the text back must give exactly these rows and cells.
+    out = io.StringIO(newline="")
+    csv.writer(out, lineterminator="\r\n").writerows(table)
+    if list(csv.reader(io.StringIO(out.getvalue(), newline=""), strict=True)) != table:
+        raise ValueError("a value does not survive as one CSV cell")
     return out.getvalue().encode(), used
 
 
@@ -893,7 +944,7 @@ def self_test() -> int:
         assert literature_records(state["receipts"][0], Path(rec["path"]).read_bytes()) == {"1": {"title": "T", "doi": ""}}
         assert fetch(url, out, params={"db": "pubmed", "id": "1"}, mode="replay")["replayed"]
         derive(out, "papers.csv", [1], {"query_id": "query:id", "pmid": "@key", "title": "title"}, "result.*")
-        assert (out / "papers.csv").read_text() == "query_id,pmid,title\n1,1,T\n"
+        assert (out / "papers.csv").read_text() == "query_id,pmid,title\n1,1,T\n"  # universal newlines
         assert list(derived_tables(out, state["receipts"])[0]) == ["papers.csv"]
         (out / "papers.csv").write_text("query_id,pmid,title\n1,1,Other\n")
         assert derived_tables(out, state["receipts"]) == ({}, ["papers.csv: the table differs from its receipted responses"])

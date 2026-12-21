@@ -164,6 +164,12 @@ def test_guard(h: Harness) -> None:
         assert not guard(h, "handoff-compiler", cmd, tool="Bash"), cmd
         assert guard(h, "handoff-compiler", cmd, tool="Bash", main_thread=True), cmd
     assert guard(h, "handoff-compiler", f"python3 scripts/visual_gate.py verify --run-dir {r}", tool="Bash")
+    # The selector review belongs to a reviewer, never to the role that wrote or packages the claims.
+    for flag in ("--attest-selectors", "--attest"):
+        cmd = f"python3 scripts/audit_claims.py --run-dir {r} {flag} {'0' * 64} --reviewer codex"
+        assert not guard(h, "bio-interpreter", cmd, tool="Bash"), cmd
+        assert guard(h, "bio-interpreter", cmd, tool="Bash", main_thread=True), cmd
+    assert guard(h, "bio-interpreter", f"python3 scripts/audit_claims.py --run-dir {r} --selectors", tool="Bash")
     assert guard(h, "qc-analyst", "ls runs/", tool="Bash")
     # Unparseable payloads fail closed.
     rc, out, _ = h.call("pretool_guard.py", "not json")

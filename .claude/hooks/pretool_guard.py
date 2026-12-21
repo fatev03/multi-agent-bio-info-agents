@@ -49,6 +49,7 @@ PROTECTED = ("01_download/design_gate.json", "02_qc_and_prep/threshold_gate.json
 RELEASE_CLAIM = re.compile(r'"release_status"\s*:\s*"APPROVED"|"visual_inspection"\s*:\s*"PASS"')
 HANDOFF_CLAIM = re.compile(RELEASE_CLAIM.pattern + r'|"status"\s*:\s*"APPROVED"')
 CLAIM_VALUES = {"release_status": "APPROVED", "visual_inspection": "PASS", "status": "APPROVED"}
+SELECTOR_SIGNOFF = re.compile(r"audit_claims\.py\b[^;&|]*--attest")          # argparse accepts shortened options
 VISUAL_SIGNOFF = re.compile(r"visual_gate\.py\b[^;&|]*\battest\b|run_critic\.py\b[^;&|]*--visual-pages\b")
 ROLE_SCOPE = {
     "gatekeeper-scout": ("01_download/*", "execution_plan.json"),
@@ -191,6 +192,9 @@ def decide(payload: dict | None) -> str | None:
     tool_input = payload.get("tool_input") or {}
     if payload.get("tool_name") == "Bash":
         command = tool_input.get("command")
+        if isinstance(command, str) and SELECTOR_SIGNOFF.search(command):
+            return (f"{agent} may not sign the selector review: a reviewer other than the claim's author does, through the "
+                    "orchestrator. Return the derived tables and STATUS: NEEDS_USER.")
         if isinstance(command, str) and VISUAL_SIGNOFF.search(command):
             return (f"{agent} may not sign off visual inspection: a human attests with visual_gate.py attest and the "
                     "orchestrator runs run_critic.py --visual-pages. Return STATUS: NEEDS_USER with the release "

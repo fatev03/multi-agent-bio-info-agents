@@ -3,6 +3,8 @@
 
 Usage:
   audit_claims.py --run-dir <run> [--fixture] [--out-dir <dir>]
+  audit_claims.py --run-dir <run> --selectors                                   show what a selector review signs
+  audit_claims.py --run-dir <run> --attest-selectors <digest> --reviewer <name> [--verdict FAIL]
   audit_claims.py --self-test
 
 CSV metric_key forms (Stage 4 summary/database claims):
@@ -20,7 +22,10 @@ Only titles confirmed by a receipted literature record get that exemption.
 Citations and database lookups are checked against the receipt ledger written by scripts/db_proxy.py: a PMID counts
 only when a receipted PubMed or Europe PMC response holds its record and the bib title matches. A claim may cite a file
 in 04_results/db_queries/ only when it is a receipted response or a table db_proxy.py rebuilds from receipted responses
-("db_proxy.py derive"). A live audit refuses fixture receipts; --fixture (offline test runs) accepts them.
+("db_proxy.py derive"). A live audit refuses fixture receipts; --fixture (offline test runs) accepts them. A field that
+repeats the request, or a number the request sent, is never evidence. Whether a selector means what its column says is a
+judgement: release needs 05_review/claim_audit/selector_review.json, written by --attest-selectors for exactly these
+selectors, receipts and claims (gate_verify.selector_review_errors).
 
 Causal wording FAILs unless 01_download/study_design.json (study_design/1, see validate_design.py) was frozen in the
 approved Gate A, declares an interventional design, and the claim is a gene-level result (FDR <= 0.05) of the contrast
@@ -58,6 +63,9 @@ import visual_gate  # noqa: E402
 from validate_design import study_design_errors  # noqa: E402
 
 TIERS = {"REPLICATED_CONSISTENT", "HETEROGENEOUS_MIXED", "SINGLE_STUDY_ONLY", "EXPLORATORY_HYPOTHESIS"}
+# The part of a claim that says which database value it uses, and as what.
+SELECTOR_FIELDS = ("claim_id", "statement", "source_table", "feature_id", "symbol", "effect_column", "fdr_column",
+                   "metric_key", "metric_value")
 INTEGRATION_TIERS = {"REPLICATED_CONSISTENT", "HETEROGENEOUS_MIXED"}
 S4_COLS = ["claim_id", "statement", "evidence_tier", "source_table", "feature_id", "symbol", "effect_column",
            "effect_size", "fdr_column", "fdr", "metric_key", "metric_value", "loso_stable", "citation_keys", "caveats"]
@@ -161,10 +169,15 @@ def fmt(x):
 
 
 def read_csv(path: Path):
+    """(columns, rows). A row that is longer or shorter than the header is refused, never padded."""
     with open(path, newline="", encoding="utf-8-sig") as f:
-        rd = csv.DictReader(f)
-        rows = [{(k or "").strip(): (v if v is not None else "") for k, v in r.items()} for r in rd]
-        cols = [(c or "").strip() for c in (rd.fieldnames or [])]
+        rd = csv.reader(f)
+        cols = [c.strip() for c in next(rd, [])]
+        rows = []
+        for cells in filter(None, rd):
+            if len(cells) != len(cols):
+                raise ValueError(f"{path.name} line {rd.line_num}: {len(cells)} cells under {len(cols)} columns")
+            rows.append(dict(zip(cols, cells)))
     return cols, rows
 
 
@@ -439,6 +452,7 @@ def check_provenance(run, ctx, A):
     src = f"{REL['dbdir']}/{db_proxy.LEDGER}"
     home, fixture = run / REL["dbdir"], ctx["fixture"]
     ctx["database"] = evidence = database_evidence(run, fixture)
+    ctx["database_claims"], ctx["sent"] = [], {}
     state, receipts, ctx["literature"], ctx["sources"] = evidence["state"], evidence["receipts"], evidence["literature"], {}
     ctx["ledger"] = {k: state[k] for k in ("mode", "ledger_id", "head_sha256")}
     ctx["ledger"]["receipts"] = len(state["receipts"])
@@ -484,6 +498,19 @@ def db_source(ctx, rel, add):
     add("db_source_receipted", "a receipted response, or a table rebuilt from receipted responses",
         "receipts " + ",".join(str(r["seq"]) for r in used) if good else "unregistered", "PASS" if good else "FAIL",
         "" if good else f"{rel} is not derived from any verified query receipt: build it with scripts/db_proxy.py derive")
+
+
+def echo_error(ctx, rel, path, value):
+    """Why a value of a database file is the question and not an answer, or None. Known echo fields go by name, any other
+    field by value: a number the request itself sent proves nothing about the database."""
+    if db_proxy.is_echo(path) or path.split(".")[-1].startswith("query_"):
+        return f"{path} repeats the request (query_* columns, request.*, querytranslation, ...), so it is not a finding"
+    if rel not in ctx["sent"]:
+        ctx["sent"][rel] = {fnum(v) for r in ctx["database"]["files"].get(rel, [])
+                            for v in db_proxy.request_values(r["query"])} - {None}
+    if fnum(value) in ctx["sent"][rel]:
+        return f"{path} = {value} equals a value sent in the request, so it cannot count as a finding"
+    return None
 
 
 def check_pmids(ctx, text, add):
@@ -660,15 +687,6 @@ def load_context(run: Path, fixture=False):
     return ctx
 
 
-def row_numbers(row):
-    out = []
-    for v in row.values():
-        n = fnum(v)
-        if n is not None:
-            out.append(n)
-    return out
-
-
 def check_stage2(run, ctx, A, de, mc, idmap):
     src = REL["claims2"]
     if ctx["integration"] or ctx["modality"] not in ("bulk_rnaseq", "proteomics"):
@@ -792,7 +810,7 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
         else:
             add("tier_requires_integration", "n/a", tier, "PASS")
         # source table
-        stbl, jdata, tbl, database = r["source_table"].strip(), None, None, False
+        stbl, jdata, tbl, database, rel = r["source_table"].strip(), None, None, False, ""
         try:
             sp = safe_path(run, stbl)
             ok = sp.is_file()
@@ -815,7 +833,15 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
             database = "db_queries" in rel.casefold().split("/")
             if database:
                 db_source(ctx, rel, add)
-        cands = [fnum(r["effect_size"]), fnum(r["fdr"]), fnum(r["metric_value"]), fnum(fid)] + [float(x) for x in ctx["numbers"]] \
+                ctx["database_claims"].append({k: r[k].strip() for k in SELECTOR_FIELDS})
+
+        def echoed(column, value):
+            return echo_error(ctx, rel, column, value) if database else None
+
+        def numbers(row):
+            return [x for k, x in ((k, fnum(v)) for k, v in row.items()) if x is not None and not echoed(k, x)]
+        cands = [fnum(r["effect_size"]), fnum(r["fdr"]), fnum(r["metric_value"]),
+                 None if echoed("feature_id", fid) else fnum(fid)] + [float(x) for x in ctx["numbers"]] \
             + CONSTANTS
         gene = bool(fid and (r["effect_column"].strip() or r["fdr_column"].strip()))
         metric = bool(r["metric_key"].strip())
@@ -830,7 +856,7 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
             else:
                 add("gene_feature_exists", "1 row", "1 row", "PASS")
                 row = hit[0]
-                cands += row_numbers(row)
+                cands += numbers(row)
                 for lab, ccol, vcol in (("effect", "effect_column", "effect_size"), ("fdr", "fdr_column", "fdr")):
                     col = r[ccol].strip()
                     if not col:
@@ -840,9 +866,9 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
                     if col not in row:
                         add(f"gene_{lab}_match", f"column {col}", "absent", "FAIL")
                         continue
-                    a, b = fnum(r[vcol]), fnum(row[col])
-                    add(f"gene_{lab}_match", row[col], r[vcol], "PASS" if eq(a, b) else "FAIL",
-                        "" if eq(a, b) else f"stored {vcol} differs from {col}")
+                    a, b, echo = fnum(r[vcol]), fnum(row[col]), echoed(col, row[col])
+                    add(f"gene_{lab}_match", row[col], r[vcol], "PASS" if eq(a, b) and not echo else "FAIL",
+                        echo or ("" if eq(a, b) else f"stored {vcol} differs from {col}"))
         if fid and fid.isdigit() and (gene or sym):
             im = idmap.find(fid) if idmap else []
             mapped = [x for x in im if x.get("status", "").strip() == "mapped"]
@@ -862,21 +888,23 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
                 try:
                     val, parent = json_path(jdata, key)
                     if isinstance(parent, dict):
-                        cands += [x for x in (fnum(v) for v in parent.values()) if x is not None]
-                    good = (eq(fnum(val), fnum(mv)) if fnum(val) is not None and fnum(mv) is not None
+                        cands += numbers(parent)
+                    echo = echoed(key, val)
+                    good = not echo and (eq(fnum(val), fnum(mv)) if fnum(val) is not None and fnum(mv) is not None
                             else str(val).lower() == mv.lower() and not isinstance(val, (dict, list)))
-                    add("metric_match", fmt(val), mv, "PASS" if good else "FAIL", "" if good else "differs from JSON value")
+                    add("metric_match", fmt(val), mv, "PASS" if good else "FAIL",
+                        echo or ("" if good else "differs from JSON value"))
                 except KeyError:
                     add("metric_match", "dotted key resolves", key, "FAIL", "key path not found")
             else:
                 val, hit, err = resolve_csv_metric(tbl, key, fid)
-                if database and not err and not key.startswith("@count") and key.rsplit(":", 1)[-1].startswith("query_"):
-                    err = "a query_* column holds the request, not a finding"
+                if not err and not key.startswith("@count"):
+                    err = echoed(key.rsplit(":", 1)[-1], val)
                 if err:
                     add("metric_match", "metric_key resolves", key, "FAIL", err)
                 else:
                     if len(hit) == 1:
-                        cands += row_numbers(hit[0])
+                        cands += numbers(hit[0])
                     good = (eq(fnum(val), fnum(mv)) if fnum(val) is not None and fnum(mv) is not None else val.strip() == mv)
                     add("metric_match", val, mv, "PASS" if good else "FAIL",
                         ("" if good else "differs from table value") + (f" ({len(hit)} rows agree)" if len(hit) > 1 else ""))
@@ -1807,6 +1835,48 @@ def audit_outputs(run: Path, A, summary, ctx, rows4) -> dict[str, bytes]:
             "trace.md": trace_text(run, ctx, A, rows4).encode()}
 
 
+def selector_subject(run: Path, ctx, rows4) -> dict | None:
+    """What a selector review signs: derivations.json by hash, the selectors in it, the receipts behind every database
+    file in use and every claim that cites one. None when no claim rests on a database file."""
+    if not rows4 or not (ctx["sources"] or ctx["database_claims"]):
+        return None
+    path = visual_gate.safe_path(run, REL["derived"])
+    tables = visual_gate.load_json_strict(path)["tables"] if path.is_file() else []
+    return {"derivations_sha256": sha256_file(path) if path.is_file() else None,
+            "tables": [{k: t[k] for k in ("table", "records", "columns")} for t in tables],
+            "database_sources": ctx["sources"], "claims": ctx["database_claims"]}
+
+
+def reviewed_subject(run: Path, fixture=False) -> dict:
+    """selector_subject of a run whose audit passes; a failing one has nothing to review yet."""
+    A, _, ctx, rows4 = compute_audit(run, fixture)
+    if A.fails():
+        raise ValueError(f"the claim audit fails first: {A.fails()[0]['check']}: {A.fails()[0]['detail']}")
+    subject = selector_subject(run, ctx, rows4)
+    if subject is None:
+        raise ValueError("no claim rests on a database file: there is no selector to review")
+    return subject
+
+
+def attest_selectors(run: Path, digest: str, reviewer: str, verdict="PASS", fixture=False) -> dict:
+    """Record that a reviewer read every selector shown by --selectors. digest names exactly what was shown."""
+    run = Path(run).resolve()
+    subject = reviewed_subject(run, fixture)
+    if digest != visual_gate.canonical_sha256(subject):
+        raise ValueError("the selectors changed since they were shown: run --selectors again")
+    record = {"schema": gate_verify.SELECTOR_REVIEW_SCHEMA, "run_id": run.name, "fixture": fixture is True,
+              "reviewer": reviewer, "verdict": verdict, "subject_sha256": digest, **subject,
+              "reviewed_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    record["review_sha256"] = visual_gate.canonical_sha256(record)
+    errors = gate_verify.selector_review_errors(run, subject, fixture=fixture, record=record)
+    if errors and verdict == "PASS":
+        raise ValueError(errors[0])
+    path = visual_gate.safe_path(run, gate_verify.SELECTOR_REVIEW_REL)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    visual_gate.write_json(path, record)
+    return record
+
+
 def audit_receipt(run: Path, fixture, summary, outputs, auditors) -> dict:
     receipt = {"schema": gate_verify.CLAIM_RECEIPT_SCHEMA, "run_id": run.name, "fixture": fixture is True,
                **{k: summary[k] for k in ("status", "checks_total", "warn", "fail", "study_design", "ledger", "claim_ids",
@@ -2156,6 +2226,10 @@ def main():
     ap.add_argument("--out-dir")
     ap.add_argument("--fixture", action="store_true", help="offline test run: accept fixture receipts and TEST_PASS gates")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--selectors", action="store_true", help="show the database selectors and their digest")
+    ap.add_argument("--attest-selectors", metavar="DIGEST", help="sign the selectors that --selectors showed")
+    ap.add_argument("--reviewer")
+    ap.add_argument("--verdict", choices=("PASS", "FAIL"), default="PASS")
     a = ap.parse_args()
     if a.self_test:
         from test_anchors import isolated_anchors
@@ -2165,6 +2239,19 @@ def main():
     if not a.run_dir:
         ap.error("--run-dir required")
     run = Path(a.run_dir).resolve()
+    if a.selectors or a.attest_selectors:
+        try:
+            if a.attest_selectors:
+                record = attest_selectors(run, a.attest_selectors, a.reviewer or "", a.verdict, a.fixture)
+                print(f"selector review {record['verdict']} by {record['reviewer']}, subject {record['subject_sha256']}")
+            else:
+                subject = reviewed_subject(run, a.fixture)
+                print(json.dumps(subject, indent=2))
+                print(f"digest {visual_gate.canonical_sha256(subject)}")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"selector review REFUSED: {exc}", file=sys.stderr)
+            return 2
+        return 0
     out = Path(a.out_dir).resolve() if a.out_dir else run / gate_verify.CLAIM_AUDIT_DIR
     try:
         A, s = run_audit(run, out, a.fixture)

@@ -4,7 +4,7 @@
 No test opens a network connection: sockets are disabled for the whole module, "live" answers come from a patched
 transport (db_proxy._open_live) and everything else from fixture files. Every value is synthetic.
 
-    python3 -W error -B scripts/test_db_provenance.py [Ledger] [Credentials] [Claims] [Design] [Release] [Blockers]
+    python3 -W error -B scripts/test_db_provenance.py [Ledger] [Credentials] [Claims] [Design] [Release] [Blockers] [Selectors]
 """
 from __future__ import annotations
 
@@ -101,6 +101,13 @@ def live_lookups(run):
     shutil.rmtree(run / dp.DB_REL)
     get(run / dp.DB_REL)
     ac.build_lookups(run, live_fetch)
+
+
+def audited(run, fixture=False):
+    """Audit the claims, then sign their database selectors as an independent reviewer would."""
+    result = ac.run_audit(run, fixture=fixture)[1]
+    ac.attest_selectors(run, vg.canonical_sha256(ac.reviewed_subject(run, fixture)), "codex", fixture=fixture)
+    return result
 
 
 def edit_json(path: Path, **changes):
@@ -655,7 +662,7 @@ class ReleaseBase(ClaimBase):
 class Release(ReleaseBase):
     def test_audited_claims_release_and_every_change_blocks(self):
         run = self.run_dir
-        ac.run_audit(run)
+        audited(run)
         self.assertEqual(self.package(run)["release_status"], vg.APPROVED)
         edit_json(run / "final_handoff/HANDOFF.json", approved_scientific_claims=["C1", {"claim_id": "C2"}])
         self.assertEqual(vg.evaluate(run)["release_status"], vg.APPROVED)
@@ -704,7 +711,7 @@ class Release(ReleaseBase):
         self.assertEqual(self.package(self.run_dir)["release_status"], vg.APPROVED)     # no Stage 4: unaffected
         claims.write_bytes(saved)
         self.blocked(self.run_dir, "no audit receipt")
-        ac.run_audit(self.run_dir)
+        audited(self.run_dir)
         self.blocked(self.run_dir, "re-package")
 
     def test_failing_or_fixture_audits_cannot_be_packaged(self):
@@ -723,7 +730,7 @@ class Release(ReleaseBase):
     def test_fixture_run_stays_fixture_only(self):
         run = self.tmp / "fx" / "runs" / self.run_dir.name
         clone_run(self.template, run)
-        ac.run_audit(run, fixture=True)
+        audited(run, fixture=True)
         self.assertEqual(self.package(run, fixture=True)["release_status"], vg.FIXTURE_ONLY)
         # The same receipts relabelled as a live audit are refused.
         ac.run_audit(run)
@@ -753,11 +760,18 @@ class Release(ReleaseBase):
         audit = subprocess.run([sys.executable, "-W", "error", "-B", str(ROOT / "scripts/audit_claims.py"), "--run-dir",
                                 str(self.run_dir)], capture_output=True, text=True)
         self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        sign = [sys.executable, "-W", "error", "-B", str(ROOT / "scripts/audit_claims.py"), "--run-dir", str(self.run_dir)]
+        shown = subprocess.run([*sign, "--selectors"], capture_output=True, text=True)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        digest = shown.stdout.split()[-1]
+        for reviewer, value, code in (("bio-interpreter", digest, 2), ("codex", "0" * 64, 2), ("codex", digest, 0)):
+            signed = subprocess.run([*sign, "--attest-selectors", value, "--reviewer", reviewer], capture_output=True, text=True)
+            self.assertEqual(signed.returncode, code, signed.stderr)
         after = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(after.returncode, 0, after.stderr)
 
     def test_audit_never_breaks_a_seal(self):
-        ac.run_audit(self.run_dir)
+        audited(self.run_dir)
         self.package(self.run_dir)
         with self.assertRaisesRegex(ValueError, "break its seal"):
             ac.run_audit(self.run_dir, self.run_dir / "final_handoff")
@@ -768,8 +782,8 @@ class Release(ReleaseBase):
 PROSE = "note\n99 donors\nDonor u0 was excluded\n"         # an unsupported count and an unsupported exclusion
 
 
-class Blockers(ReleaseBase):
-    """Counterexamples that once reached APPROVED. Packaging is not allowed to refuse here, so release alone decides."""
+class CounterBase(ReleaseBase):
+    """For counterexamples that once reached APPROVED. Packaging is not allowed to refuse, so release alone decides."""
     def released(self, run):
         with mock.patch.object(gv, "verify_claims", lambda *a, **k: []):
             self.package(run)
@@ -786,6 +800,16 @@ class Blockers(ReleaseBase):
         self.assertNotIn(status, vg.RELEASED)
         self.assertIn(needle, reasons)
 
+    def reseal(self, run, **changes):
+        path = run / gv.CLAIM_RECEIPT_REL
+        receipt = json.loads(path.read_text())
+        receipt.pop("receipt_sha256")
+        for key, value in changes.items():
+            receipt[key] = value(receipt[key]) if callable(value) else value
+        vg.write_json(path, {**receipt, "receipt_sha256": vg.canonical_sha256(receipt)})
+
+
+class Blockers(CounterBase):
     # P0-1
     def test_one_receipt_does_not_authorise_another_table(self):
         run = self.run_dir
@@ -866,16 +890,8 @@ class Blockers(ReleaseBase):
                 self.assertIn("claim_audit.csv", reasons)
 
     # P0-3
-    def reseal(self, run, **changes):
-        path = run / gv.CLAIM_RECEIPT_REL
-        receipt = json.loads(path.read_text())
-        receipt.pop("receipt_sha256")
-        for key, value in changes.items():
-            receipt[key] = value(receipt[key]) if callable(value) else value
-        vg.write_json(path, {**receipt, "receipt_sha256": vg.canonical_sha256(receipt)})
-
     def test_resealed_audit_receipts_are_refused(self):
-        ac.run_audit(self.run_dir)
+        audited(self.run_dir)
 
         def forge(name):
             def attack(run):
@@ -971,6 +987,244 @@ class Blockers(ReleaseBase):
                     self.blocked(run, "Numeric gate blocked", "unsupported count 99", needle)
                 claims.assert_called()
                 numeric.assert_called()
+
+
+class Selectors(CounterBase):
+    """What a derived table may say about a response, who reviewed it, and which auditor scripts count."""
+    def lookup(self, params, body, columns=None, records="", run=None):
+        """Receipt one answer; returns the source path of the response, or of attack.csv derived from it."""
+        run = run or self.run_dir
+        rec = live_fetch(run, "epmc", EPMC, params, body)
+        if columns is None:
+            return f"{dp.DB_REL}/{Path(rec['path']).name}"
+        dp.derive(run / dp.DB_REL, "attack.csv", [rec["receipt_seq"]], columns, records)
+        return f"{dp.DB_REL}/attack.csv"
+
+    def count_claim(self, source, key, value):
+        self.claim("C5", source_table=source, metric_key=key, metric_value=value,
+                   statement=f"The literature query returned {value} records.")
+
+    def assert_blocked(self, check, needle):
+        """The audit fails on this check of C5, and packaging anyway does not get the claim released."""
+        audit, result = ac.run_audit(self.run_dir)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn((check, "C5"), {(r["check"], r["claim_id"]) for r in audit.fails()})
+        with self.assertRaisesRegex(ValueError, "claim audit fails first"):
+            ac.reviewed_subject(self.run_dir)
+        self.refused(self.run_dir, needle)
+
+    def assert_released(self, run=None):
+        run = run or self.run_dir
+        self.assertEqual(gv.verify_claims(run), [])
+        self.assertEqual(self.released(run)[0], vg.APPROVED)
+
+    # P0: row injection
+    def test_line_breaks_cannot_forge_a_row(self):
+        source = self.lookup({"query": "milk", "q": "other\r777"}, {"hitCount": 22},
+                             {"hit_count": "$hitCount", "query_key": "query:q", "query_term": "query:query"})
+        self.assertEqual(ac.read_csv(self.run_dir / source)[1], [{"hit_count": "22", "query_key": "other\r777", "query_term": "milk"}])
+        self.count_claim(source, "query_key=milk:hit_count", "777")
+        self.assert_blocked("metric_match", "C5 metric_match: no row matches")
+
+    def test_every_value_stays_in_its_cell(self):
+        for i, text in enumerate(("a\rb", "a\nb", "a\r\nb", "\r", "\n", "a\r", '"\r"', 'a,"b"\r777,milk', "a\u2028b", "a\x85b",
+                                  "a\x0bb\x0cc\x1cd", " a ", "")):
+            with self.subTest(repr(text)):
+                source = self.lookup({"query": f"cell{i}"}, {"list": [{"a": text, "b": "1"}, {"a": "x", "b": text}]},
+                                     {"a": "a", "b": "b"}, "list")
+                self.assertEqual(ac.read_csv(self.run_dir / source)[1], [{"a": text, "b": "1"}, {"a": "x", "b": text}])
+                self.assertEqual(self.checks(), set())
+
+    def test_ragged_rows_are_refused(self):
+        for text in ("a,b\n1\n", "a,b\n1,2,3\n", "a,b\n1,2\r3\n"):
+            with self.subTest(text):
+                path = self.tmp / "t.csv"
+                path.write_bytes(text.encode())
+                with self.assertRaisesRegex(ValueError, "cells under 2 columns"):
+                    ac.read_csv(path)
+        for text in ("a\tb\n1\t2\r3\t4\n", "a,b\n1,2\r3,4\n"):
+            with self.subTest(text), self.assertRaisesRegex(ValueError, "bare carriage return"):
+                self.lookup({"query": text}, text.encode(), {"a": "a"})
+
+    # P1: the question is not an answer
+    def test_echoed_requests_are_not_evidence(self):
+        body = {"hitCount": 22, "request": {"queryString": "777", "string": "777", "terms": ["777"]}, "meta": {"sought": "777"},
+                "esearchresult": {"count": "22", "querytranslation": "777"}, "responseHeader": {"params": {"q": "777"}}}
+        named = ("request.queryString", "request.string", "request.terms.0", "esearchresult.querytranslation",
+                 "responseHeader.params.q")
+        raw = self.lookup({"query": "777"}, body)
+        for key in named + ("meta.sought",):
+            with self.subTest(raw=key):
+                self.count_claim(raw, key, "777")
+                self.assertIn(("metric_match", "C5"), self.fails())
+        # A claim about the real count may not quote the echoed number either.
+        self.claim("C5", metric_key="esearchresult.count", metric_value="22", statement="The query returned 777 records.")
+        self.assertIn(("statement_numbers", "C5"), self.fails())
+        for path in named:
+            for selector, records in ((f"${path}", ""), (path, ""), (f"mapped:{path}", ""),
+                                      (path.rpartition(".")[2], path.rpartition(".")[0] if "terms" not in path else "request")):
+                with self.subTest(derived=selector, records=records), self.assertRaisesRegex(ValueError, "repeats the request"):
+                    self.lookup({"query": "777"}, body, {"hit_count": selector}, records)
+        self.lookup({"query": "777"}, body, {"query_text": "$request.queryString", "hit_count": "$hitCount"})   # honest name
+        source = self.lookup({"query": "777"}, body, {"rank": "@rank", "hit_count": "$meta.sought"})            # unknown echo
+        self.count_claim(source, "rank=1:hit_count", "777")
+        self.assertIn(("metric_match", "C5"), self.fails())
+        self.claim("C5", feature_id="1", effect_column="hit_count", effect_size="777", metric_key="", metric_value="")
+        self.assertIn(("gene_effect_match", "C5"), self.fails())
+
+    def test_derived_query_echo_is_not_released(self):
+        body = {"hitCount": 22, "request": {"queryString": "777"}}
+        source = self.lookup({"query": "777"}, body, {"rank": "@rank", "hit_count": "$hitCount"})
+        # The registration is edited as a process outside the tools could: rebuilt bytes and hash agree with it.
+        path, spec = self.run_dir / source, self.run_dir / dp.DB_REL / dp.DERIVATIONS
+        path.write_bytes(path.read_bytes().replace(b"22", b"777"))
+        doc = json.loads(spec.read_text())
+        table = next(t for t in doc["tables"] if t["table"] == "attack.csv")
+        table["columns"]["hit_count"], table["table_sha256"] = "$request.queryString", vg.sha256_file(path)
+        spec.write_text(json.dumps(doc))
+        self.count_claim(source, "rank=1:hit_count", "777")
+        self.assert_blocked("db_source_receipted", "repeats the request")
+
+    def test_raw_query_echo_is_not_released(self):
+        self.count_claim(self.lookup({"query": "777"}, {"hitCount": 22, "request": {"queryString": "777"}}),
+                         "request.queryString", "777")
+        self.assert_blocked("metric_match", "request.queryString repeats the request")
+
+    def test_answers_are_still_evidence(self):
+        for path in ("hitCount", "resultList.result.0.title", "esearchresult.count", "result.100.name", "report.results.search.hits",
+                     "queryCoverage", "requester", "parametric"):
+            self.assertFalse(dp.is_echo(path), path)
+        body = {"hitCount": 22, "request": {"queryString": "777", "pageSize": 22}}
+        source = self.lookup({"query": "777", "pageSize": "22"}, body)      # an equal page size is a coincidence
+        self.count_claim(source, "hitCount", "22")
+        self.assertEqual(audited(self.run_dir)["status"], "PASS")
+        self.assert_released()
+
+    # P1: the selectors are reviewed
+    def test_database_claims_need_a_selector_review(self):
+        run = self.run_dir
+        ac.run_audit(run)
+        self.refused(self.clone("unreviewed"), "selectors nobody reviewed")
+        audited(run)
+        self.assertEqual(self.package(run)["release_status"], vg.APPROVED)
+        packaged = run / "final_handoff" / gv.PACKAGED_CLAIMS
+        sealed = json.loads((run / "final_handoff/HANDOFF.json").read_text())["package"]["artifact_sha256"]
+        for rel in (gv.DERIVATIONS_REL, gv.SELECTOR_REVIEW_REL):
+            name = Path(rel).name
+            self.assertEqual((packaged / name).read_bytes(), (run / rel).read_bytes())
+            self.assertIn(vg.sha256_file(run / rel), sealed.values())
+        review = json.loads((run / gv.SELECTOR_REVIEW_REL).read_text())
+        self.assertEqual(review["derivations_sha256"], vg.sha256_file(run / gv.DERIVATIONS_REL))
+
+        def rewrite(**changes):
+            def attack(r):
+                doc = {**json.loads((r / gv.SELECTOR_REVIEW_REL).read_text()), **changes}
+                doc.pop("review_sha256")
+                vg.write_json(r / gv.SELECTOR_REVIEW_REL, {**doc, "review_sha256": vg.canonical_sha256(doc)})
+            return attack
+
+        def reselect(r):
+            home = r / dp.DB_REL
+            spec = next(t for t in json.loads((home / dp.DERIVATIONS).read_text())["tables"] if t["table"] == "hits.csv")
+            seqs = [rec["seq"] for link in spec["receipts"] for rec in dp.verify_ledger(home)["receipts"]
+                    if rec["receipt_sha256"] == link["receipt_sha256"]]
+            dp.derive(home, "hits.csv", seqs, {**spec["columns"], "pmid": "title"}, spec["records"])
+            ac.run_audit(r)
+
+        def reword(r):
+            ac._mutate_claims(r, "C5", statement="The disease query returned 22 records.")
+            ac.run_audit(r)
+        attacks = {
+            "review deleted": (lambda r: (r / gv.SELECTOR_REVIEW_REL).unlink(), "selectors nobody reviewed"),
+            "derivations deleted": (lambda r: (r / gv.DERIVATIONS_REL).unlink(), "claim audit"),
+            "review edited": (lambda r: edit_json(r / gv.SELECTOR_REVIEW_REL, reviewer="x"), "malformed or was edited"),
+            "selector changed": (reselect, "selector review is stale"),
+            "claim reworded": (reword, "selector review is stale"),
+            "other derivations": (rewrite(derivations_sha256="0" * 64), "selector review is stale"),
+            "author review": (rewrite(reviewer="Bio-Interpreter"), "reviewer other than"),
+            "nameless review": (rewrite(reviewer=" "), "named reviewer"),
+            "failed review": (rewrite(verdict="FAIL"), "did not pass"),
+            "fixture review": (rewrite(fixture=True), "another run or mode"),
+            "other run": (rewrite(run_id="X"), "another run or mode"),
+        }
+        for i, (name, (attack, needle)) in enumerate(attacks.items()):
+            with self.subTest(name):
+                clone = self.clone(f"review{i}")
+                attack(clone)
+                self.assertIn(needle, " ".join(gv.verify_claims(clone)))
+                self.blocked(clone, needle)
+        for name in (Path(gv.DERIVATIONS_REL).name, Path(gv.SELECTOR_REVIEW_REL).name):
+            with self.subTest(unpackaged=name):
+                clone = self.clone(f"no_{name}")
+                (clone / "final_handoff" / gv.PACKAGED_CLAIMS / name).unlink()
+                self.blocked(clone, "must hold exactly")
+
+    def test_claims_without_a_database_need_no_review(self):
+        path = self.run_dir / gv.CLAIMS_REL
+        cols, rows = ac.read_csv(path)
+        ac._write_csv(path, cols, [r for r in rows if r["claim_id"] == "C3"])
+        (self.run_dir / ac.REL["idmap"]).unlink()
+        edit_json(self.run_dir / gv.DERIVATIONS_REL, tables=[])
+        self.assertEqual(ac.run_audit(self.run_dir)[1]["status"], "PASS")
+        self.assert_released()
+
+    # P1: whose auditor hash counts
+    def gate(self, run, stage, files, **changes):
+        vg.write_json(run / f"05_review/evidence_manifest_{stage}_r1.json", {"files": files})
+        record = {**json.loads((run / "05_review/critic_gate_stage2_r1.json").read_text()), "stage": stage,
+                  "bundle_sha256": vg.canonical_sha256(files), **changes}
+        vg.write_json(run / f"05_review/critic_gate_{stage}_r1.json", {k: v for k, v in record.items() if v is not None})
+
+    def frozen(self, run):
+        """Evidence entries for the auditor copies frozen with this run, as run_critic freezes them."""
+        return [{"path": f"run/04_results/scripts/{n}", "sha256": vg.sha256_file(run / "04_results/scripts" / n), "bytes": 1,
+                 "copied": True} for n in gv.AUDITOR_SCRIPTS]
+
+    def test_forged_stage3_cannot_vouch_for_an_auditor(self):
+        zero = [{"path": "run/04_results/scripts/db_proxy.py", "sha256": "0" * 64, "bytes": 1, "copied": True}]
+        bare = dict(numeric_integrity=None, reviewers=None)
+
+        def integration(run):
+            (run / gv.HARMONIZATION_REL).write_text("{}")
+            vg.tier_a_report(run, "04_results/integration_gate.json", "integration", {"harmonization": gv.HARMONIZATION_REL})
+        reviewed = json.loads((self.run_dir / "05_review/evidence_manifest_stage2_r1.json").read_text())["files"]
+        for i, (name, files, changes, prepare) in enumerate((
+                ("exact counterexample", zero, bare, None), ("with reviewers", reviewed + zero, {}, None),
+                ("with an integration", reviewed + zero, {}, integration))):
+            with self.subTest(name):
+                run = self.clone(f"forged{i}")
+                if prepare:
+                    prepare(run)
+                self.gate(run, "stage3", files, **changes)
+                audited(run)
+                self.gate(run, "stage3", files, **changes)
+                self.assertEqual(gv.verify_claims(run), [])
+                self.reseal(run, auditor_sha256=lambda a: {**a, "db_proxy.py": "0" * 64})
+                self.refused(run, "not made by the repository's db_proxy.py")
+
+    def test_verified_approvals_vouch_for_their_frozen_auditors(self):
+        """After a repository update the recorded hashes are historical: a verified Gate A or B that froze them is enough."""
+        run = self.run_dir
+        reviewed = json.loads((run / "05_review/evidence_manifest_stage2_r1.json").read_text())["files"]
+        updated = {n: "f" * 64 for n in gv.AUDITOR_SCRIPTS}
+        runs = {"none": self.clone("none"), "stage2": self.clone("stage2"), "stage3": self.clone("stage3")}
+        self.gate(runs["stage2"], "stage2", reviewed + self.frozen(run))
+        both = runs["stage3"]
+        (both / gv.HARMONIZATION_REL).write_text("{}")
+        vg.tier_a_report(both, "04_results/integration_gate.json", "integration", {"harmonization": gv.HARMONIZATION_REL})
+        self.gate(both, "stage3", reviewed + self.frozen(run))
+        for name, r in runs.items():
+            with self.subTest(name):
+                audited(r)
+                self.assertEqual(gv.verify_claims(r), [])
+                with mock.patch.object(gv, "auditor_sha256", lambda: updated):
+                    self.assertEqual("not made by" in " ".join(gv.verify_claims(r)), name == "none")
+                    if name == "none":
+                        continue
+                    self.assert_released(r)
+                    script = r / "04_results/scripts/db_proxy.py"
+                    script.write_bytes(script.read_bytes() + b"#")        # the frozen bytes no longer match their digest
+                    self.assertIn("not made by the repository's db_proxy.py", " ".join(gv.verify_claims(r)))
 
 
 if __name__ == "__main__":
