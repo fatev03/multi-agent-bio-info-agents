@@ -973,7 +973,7 @@ class Blockers(CounterBase):
 
     # P1-2
     def test_neither_gate_masks_the_other(self):
-        ac.run_audit(self.run_dir)
+        audited(self.run_dir)
         self.package(self.run_dir)
         faults = {"deleted": (lambda r: (r / gv.CLAIM_RECEIPT_REL).unlink(), "no audit receipt"),
                   "edited": (lambda r: edit_json(r / gv.CLAIM_RECEIPT_REL, claim_ids=[]), "malformed or was edited")}
