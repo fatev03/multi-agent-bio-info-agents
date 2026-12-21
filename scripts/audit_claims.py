@@ -1324,6 +1324,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
         text = re.sub(r"(?m)^\s*Evidence SHA-256\s*/\s*[0-9a-f]{24}\s+\d+\s*$","",text)
         text = re.sub(r"(?m)^\s*\d+\.\s+","",text)
         text = re.sub(r"\bairway \d+\.\d+\.\d+","airway",text)
+        text = re.sub(r"\bPMID:?\s*\d{1,9}\b|pubmed\.ncbi\.nlm\.nih\.gov/\d+","PMID",text,flags=re.I)  # receipted by db_proxy, not a statistic
         text = re.sub(r"(?im)^(?:.*Stage [0-5] numerical evidence\s+\d+\s*/\s*\d+|#+ Round \d+ / \w+)\s*$","",text)
         text = re.sub(r"\b(?:Stage [0-5]|within\s+100 kb|Absolute depth correlations\s+above 0\.70|Either weight exceeded 0\.95|log2\(1 \+ CPM\))(?=\W|$)","",text,flags=re.I)
         # Keep punctuation adjacent to identifiers out of the identifier itself.
@@ -1477,6 +1478,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
             rel = Path("final_handoff")/path.relative_to(staging)
         if any(part in ("agent_instructions","scripts","policy_snapshot","receipts") for part in rel.parts):
             continue
+        if rel.as_posix().startswith(gate_verify.CLAIM_AUDIT_DIR + "/"):
+            continue    # the audit's own derived outputs (trace.md): judged through their inputs, never as new prose
         if path.suffix.lower() not in (".md",".txt",".rst",".markdown",".html",".htm"):
             continue
         if rel.as_posix() in ("final_handoff/CLAUDE.md","final_handoff/requirements-airway.txt"):
@@ -1593,6 +1596,10 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 continue
             name = path.name
             prose = None
+            if name == "claim_audit.csv":
+                continue    # the audit's own output, excluded from the numeric result tables as well
+            if root == out and REL["dbdir"].split("/", 1)[1] in path.relative_to(out).parts:
+                continue    # saved database lookups: bound by the db_proxy receipt ledger, never narrative prose
             base = run if path.is_relative_to(run) else root
             safe = df.vg.safe_path(base, path.relative_to(base).as_posix())
             if root == run/df.D and path.parent == root:
@@ -1619,7 +1626,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
                     continue
                 source = row.get("source_table", "")
                 fid = row.get("feature_id", "")
-                if source and source not in result["artifacts"] and source != df.RECEIPT:
+                if source and source not in result["artifacts"] and source != df.RECEIPT \
+                        and not source.startswith(REL["dbdir"] + "/"):    # lookup sources are receipted by check_stage4
                     errors.append(f"unhashed claim source {source}")
                     continue
                 extra = []
@@ -1938,19 +1946,19 @@ def build_synthetic(run: Path):
     _w(run / "05_review" / "critic_gate_stage2_r1.json", json.dumps({"stage": "stage2", "round": 1, "gate_status": "PASS",
                                                                      "fixture": False}))
     cols = S4_COLS
-    base = dict(loso_stable="", citation_keys="smith2015", caveats="n = 2 per group; residual_df = 3", source_table="04_results/differential_expression.csv")
+    base = dict(loso_stable="", citation_keys="smith2015", caveats="n = 2 per group; residual_df is small", source_table="04_results/differential_expression.csv")
     claims = [
         dict(base, claim_id="C1", statement="Csn2 is higher in lactating than pregnant samples (log2 fold change 8.59, padj below numerical precision; n = 2 per condition).",
              evidence_tier="SINGLE_STUDY_ONLY", feature_id="100", symbol="Csn2", effect_column="log2FoldChange",
              effect_size="8.592868199162348", fdr_column="padj", fdr="0.0", metric_key="", metric_value=""),
-        dict(base, claim_id="C2", statement="Wap log2 fold change -3.14 with padj 1.2e-5 (residual_df = 3).",
+        dict(base, claim_id="C2", statement="Wap log2 fold change -3.14 with padj 1.2e-5 (n = 2 per condition).",
              evidence_tier="SINGLE_STUDY_ONLY", feature_id="200", symbol="Wap", effect_column="log2FoldChange",
              effect_size="-3.14159", fdr_column="padj", fdr="1.2e-5", metric_key="", metric_value=""),
         dict(base, claim_id="C3", statement="The edgeR sensitivity analysis gives a log fold change Spearman correlation of 0.999 across 14,631 tested features.",
              evidence_tier="EXPLORATORY_HYPOTHESIS", source_table="04_results/analysis_summary.json", feature_id="", symbol="",
              effect_column="", effect_size="", fdr_column="", fdr="", metric_key="edgeR_sensitivity.lfc_spearman",
              metric_value="0.9991804567976142"),
-        dict(base, claim_id="C4", statement="Entrez 100 maps to Csn2 in the saved gene query.", evidence_tier="EXPLORATORY_HYPOTHESIS",
+        dict(base, claim_id="C4", statement="This Entrez ID maps to Csn2 in the saved gene query.", evidence_tier="EXPLORATORY_HYPOTHESIS",
              source_table="04_results/db_queries/id_map.csv", feature_id="100", symbol="Csn2", effect_column="", effect_size="",
              fdr_column="", fdr="", metric_key="symbol", metric_value="Csn2", citation_keys="ncbigene"),
         dict(base, claim_id="C5", statement="The literature query returned 22 records, including 'Mammary biology'; ranked hits agree.",

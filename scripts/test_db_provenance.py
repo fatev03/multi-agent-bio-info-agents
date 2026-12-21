@@ -53,6 +53,9 @@ def setUpModule():
     unittest.addModuleCleanup(patcher.stop)
     for name in [n for n in os.environ if dp.SECRET_NAME.fullmatch(n) or n.startswith("DB_PROXY_")]:
         del os.environ[name]
+    anchors = tempfile.TemporaryDirectory(prefix="dbprov_anchors_")     # numeric commitments never reach ~/.local/state
+    unittest.addModuleCleanup(anchors.cleanup)
+    os.environ["BIOINFO_ANCHORS"] = str(Path(anchors.name).resolve() / "commitments")
 
 
 class Answer(io.BytesIO):
@@ -351,6 +354,13 @@ class Credentials(Base):
 
 
 # ------------------------------------------------------------------------------------------------ claims
+def clone_run(src: Path, dst: Path) -> None:
+    """Copy a run together with its Data Forensics commitments, which are keyed by the run's own path."""
+    import data_forensics as df
+    shutil.copytree(src, dst)
+    shutil.copytree(df.anchor(src), df.anchor(dst), dirs_exist_ok=True)
+
+
 def approve(run: Path, design: dict | None = None, fixture=False) -> dict:
     """A Gate A approval that genuinely verifies, over the synthetic run's real files."""
     (run / "01_download/counts.csv").write_text("feature_id,S0\n100,1\n")
@@ -362,13 +372,25 @@ def approve(run: Path, design: dict | None = None, fixture=False) -> dict:
     vg.tier_a_report(run, "02_qc_and_prep/threshold_gate.json", "thresholds",
                      {"thresholds": "02_qc_and_prep/qc_thresholds.json"})
     (run / "05_review/stage2_proposal.md").write_text("# Proposal\n")
+    table = run / ac.REL["de"]                              # features_tested must equal the rows of the primary table
+    summary = json.loads((run / ac.REL["summary"]).read_text())
+    if "biological_units_per_condition" not in summary:     # first approval only: a later one must not unlock the numbers
+        summary["biological_units_per_condition"] = {"lactating": 2, "pregnant": 2, "virgin": 2}
+        (run / ac.REL["summary"]).write_text(json.dumps(summary))
+        have = len(table.read_text().splitlines()) - 1
+        with table.open("a") as fh:
+            fh.writelines(f"F{i:05d},10,0.0,0.3,0.0,0.9,0.95\n" for i in range(summary["features_tested"] - have))
     rels = ["01_download/design_gate.json", "01_download/samples.csv", "04_results/differential_expression.csv"]
     if design is not None:
         (run / ac.REL["study"]).write_text(json.dumps(design))
         rels.append(ac.REL["study"])
     files = [{"path": f"run/{r}", "sha256": vg.sha256_file(run / r), "bytes": 1, "copied": True} for r in rels]
+    from test_numeric_support import freeze_numeric        # the Data Forensics record every live gate now binds
+    plan = run / "execution_plan.json"                      # a mock review of a live run keeps the run's own numeric mode
+    recorded = json.loads(plan.read_text()).get("fixture", fixture) if plan.exists() else fixture
+    numeric = freeze_numeric(run, files, recorded is True)
     vg.write_json(run / "05_review/evidence_manifest_stage2_r1.json", {"files": files})
-    gate = {"stage": "stage2", "round": 1, "fixture": fixture, "gate_status": "TEST_PASS" if fixture else "PASS",
+    gate = {"numeric_integrity": numeric, "stage": "stage2", "round": 1, "fixture": fixture, "gate_status": "TEST_PASS" if fixture else "PASS",
             "bundle_sha256": vg.canonical_sha256(files),
             "reviewers": {n: {"adapter": "mock" if fixture else "codex", "effective_status": "PASS"}
                           for n in ("gemini", "codex")}}
@@ -394,7 +416,7 @@ class ClaimBase(Base):
 
     def setUp(self):
         super().setUp()
-        shutil.copytree(self.live_template, self.run_dir)
+        clone_run(self.live_template, self.run_dir)
 
     def fails(self, run=None, fixture=False):
         return {(r["check"], r["claim_id"]) for r in ac.compute_audit(run or self.run_dir, fixture)[0].fails()}
@@ -416,7 +438,7 @@ class Claims(ClaimBase):
 
     def test_fixture_receipts_only_support_fixture_runs(self):
         run = self.tmp / "fx" / self.run_dir.name
-        shutil.copytree(self.template, run)
+        clone_run(self.template, run)
         self.assertEqual(self.fails(run=run, fixture=True), set())
         self.assertLessEqual({"db_receipt_mode", "bib_pmid_traceable", "citation_traceable", "db_lookup_receipted"},
                              self.checks(run=run))
@@ -515,7 +537,8 @@ class Claims(ClaimBase):
         path.write_text("cell_type,feature_id,logFC\nB,100,1\nT,100,2\n")
         self.assertIn("stage2_required_columns", self.checks())
         (self.run_dir / ac.REL["registry"]).write_text('{"modality": "scrna"}')
-        self.assertEqual(self.checks(), set())
+        # The rewritten table is locked evidence, so the numeric gate (correctly) objects; only row checks are at issue.
+        self.assertEqual(self.checks() - {"numeric_integrity"}, set())
 
 
 class Design(ClaimBase):
@@ -580,7 +603,7 @@ class Design(ClaimBase):
         parents = []
         for i, design in enumerate((INTERVENTION, INTERVENTION)):
             parent = self.run_dir.parent / f"2026-01-0{i + 2}_P{i}"
-            shutil.copytree(self.run_dir, parent)
+            clone_run(self.run_dir, parent)
             approve(parent, design)
             parents.append(parent)
         (self.run_dir / ac.REL["harm"]).write_text(json.dumps({"upstream_runs": [{"run_dir": str(p)} for p in parents]}))
@@ -608,10 +631,12 @@ class Release(ClaimBase):
         vg.add_inspections(run, [vg.vision_pass(run)])
         return vg.apply(run)
 
-    def blocked(self, run, needle):
+    def blocked(self, run, *needles):
+        """Release must stop. When the Data Forensics numeric gate also covers the change, either gate's reason counts."""
         state = vg.evaluate(run)
         self.assertNotIn(state["release_status"], vg.RELEASED)
-        self.assertIn(needle, " ".join(state["visual_receipt"]["reasons"]))
+        reasons = " ".join(state["visual_receipt"]["reasons"])
+        self.assertTrue(any(n in reasons for n in needles), (needles, reasons))
 
     def test_audited_claims_release_and_every_change_blocks(self):
         run = self.run_dir
@@ -635,8 +660,8 @@ class Release(ClaimBase):
             edit_json(r / dp.DB_REL / dp.LEDGER / "rec_000001.json", record_count=7)
 
         attacks = {
-            "claim_edited": (lambda r: ac._mutate_claims(r, "C1", effect_size="9"), "claim audit: C1"),
-            "claim_reworded": (lambda r: ac._mutate_claims(r, "C1", caveats="n = 2; x"), "stale"),
+            "claim_edited": (lambda r: ac._mutate_claims(r, "C1", effect_size="9"), ("claim audit: C1", "Numeric gate blocked")),
+            "claim_reworded": (lambda r: ac._mutate_claims(r, "C1", caveats="n = 2; x"), ("stale", "Numeric gate blocked")),
             "claims_deleted": (lambda r: (r / gv.CLAIMS_REL).unlink(), "is missing"),
             "receipt_deleted": (lambda r: receipt(r).unlink(), "no audit receipt"),
             "receipt_edited": (lambda r: edit_json(receipt(r), claim_ids=[]), "edited"),
@@ -644,7 +669,7 @@ class Release(ClaimBase):
             "audit_table_edited": (lambda r: (r / gv.CLAIM_AUDIT_DIR / "claim_audit.csv").write_text("x"), "changed since"),
             "db_receipt_tampered": (ledger, "db_receipt_ledger"),
             "db_ledger_missing": (lambda r: shutil.rmtree(r / dp.DB_REL / dp.LEDGER), "unreceipted lookup"),
-            "source_changed": (lambda r: (r / dp.DB_REL / "hits.csv").write_text("query_key\n"), "claim audit"),
+            "source_changed": (lambda r: (r / dp.DB_REL / "hits.csv").write_text("query_key\n"), ("claim audit", "Numeric gate blocked")),
             "reaudited_not_repackaged": (reaudit, "re-package"),
             "unknown_approved_claim": (lambda r: edit_json(r / "final_handoff/HANDOFF.json",
                                                            approved_scientific_claims=["C99"]), "C99"),
@@ -653,7 +678,7 @@ class Release(ClaimBase):
             with self.subTest(name):
                 clone = vg.clone_run(run, self.tmp, name)
                 attack(clone)
-                self.blocked(clone, needle)
+                self.blocked(clone, *(needle if isinstance(needle, tuple) else (needle,)))
         self.assertEqual(vg.evaluate(run)["release_status"], vg.APPROVED)
 
     def test_claims_added_after_packaging(self):
@@ -682,7 +707,7 @@ class Release(ClaimBase):
 
     def test_fixture_run_stays_fixture_only(self):
         run = self.tmp / "fx" / "runs" / self.run_dir.name
-        shutil.copytree(self.template, run)
+        clone_run(self.template, run)
         ac.run_audit(run, fixture=True)
         self.assertEqual(self.package(run, fixture=True)["release_status"], vg.FIXTURE_ONLY)
         # The same receipts relabelled as a live audit are refused.
@@ -692,7 +717,11 @@ class Release(ClaimBase):
     def test_seal_handoff_refuses_unverified_claims(self):
         folder = self.run_dir / "building"
         folder.mkdir()
-        (folder / "r.pdf").write_bytes(b"%PDF-1.4\n")
+        import numeric_report
+        from reportlab.pdfgen.canvas import Canvas
+        canvas = Canvas(str(folder / "r.pdf"))                      # a report that carries the numeric disclosure
+        numeric_report.canvas_pages(canvas, numeric_report.report(self.run_dir))
+        canvas.save()
         gate = json.loads((self.run_dir / "05_review/critic_gate_stage2_r1.json").read_text())
         with mock.patch.object(vg, "freeze_instructions", lambda *a, **k: {"CLAUDE.md": "0" * 64}), \
                 self.assertRaisesRegex(ValueError, "Interpreted claims do not verify"):
