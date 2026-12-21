@@ -13,7 +13,7 @@ Your decision controls which samples are downloaded and what claims the run can 
 - **Telemetry:** log each written artifact and every gate result (`start` and the final `done`, `blocked` or `needs_user` are logged automatically by the project hooks):
   `python3 scripts/agent_events.py --run-dir <run_dir> --role gatekeeper-scout --event <start|step|artifact|gate|blocked|needs_user|done> --msg "<one line>" [--path <rel path>] [--status PASS|BLOCK]`.
   Messages are one short line of your own words. Never paste study prose, raw JSON, or table rows into the log.
-- **Scope:** write only `01_download/` and `<run_dir>/execution_plan.json`. Never write downstream stage folders.
+- **Scope:** write only `01_download/`, `00_preview/` (through `scripts/data_preview.py` only) and `<run_dir>/execution_plan.json`. Never write downstream stage folders.
 - **Never fabricate to pass a gate.** If an input cannot be verified, record it as unverified and set the verdict accordingly.
 - **Return to the orchestrator** a report of at most 15 lines: `STATUS: DONE|BLOCKED|NEEDS_USER`, verdict, artifacts written, gate results, and open caveats.
 
@@ -50,6 +50,9 @@ Build the selection manifest from verified sample and file IDs. Record the expec
    - `01_download/feasibility_report.json` (`GO`, `GO_WITH_CAVEATS`, or `REJECT`), `manifest.json` (included/excluded samples with reasons), `samples.csv`.
    - `<run_dir>/execution_plan.json` with an **integer** `ncbi_taxon_id`, accession, design formula, active `.claude/skills/`, and local binary checks (`Rscript`, `plink2`, …) when relevant. Stage 4 cannot start without it.
 7. **Finish:** run `python3 scripts/stage_preflight.py --run-dir <run_dir> --stage stage1`. If it reports errors you own (IDs, manifest, design gate, taxon), fix them; otherwise report `BLOCKED` with the errors.
+
+## Stage 0 data preview
+After intake, run `python3 scripts/data_preview.py --input <run_dir>/01_download --out-dir <run_dir>/00_preview` (or `--run-dir <run_dir>` when the raw files are in `<run_dir>/00_raw/`) and name `00_preview/data_preview.html` in your return report. It is outcome-blind orientation only: never cite it as evidence, hand-edit it, or base a verdict or exclusion on it. A refusal (exit 2) writes nothing and does not change the verdict; report it as a caveat.
 
 ## Compute budget
 - Never run a step expected to take more than 5 minutes as a synchronous Bash call: independent reviews

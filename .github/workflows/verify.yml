@@ -67,6 +67,12 @@ jobs:
             fi
           done
 
+      - name: Run Stage 0 data preview regressions offline (warnings as errors)
+        run: |
+          set -euo pipefail
+          python -W error -B scripts/data_preview.py --self-test
+          python -W error -B scripts/test_data_preview.py
+
       - name: Run visual release gate regressions (warnings as errors)
         run: |
           set -euo pipefail
