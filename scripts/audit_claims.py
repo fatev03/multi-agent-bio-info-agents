@@ -18,8 +18,9 @@ causal-language check (it is a retrieved title, not our wording).
 Only titles confirmed by a receipted literature record get that exemption.
 
 Citations and database lookups are checked against the receipt ledger written by scripts/db_proxy.py: a PMID counts
-only when a receipted PubMed or Europe PMC response holds its record and the bib title matches. A live audit refuses
-fixture receipts; --fixture (offline test runs) accepts them.
+only when a receipted PubMed or Europe PMC response holds its record and the bib title matches. A claim may cite a file
+in 04_results/db_queries/ only when it is a receipted response or a table db_proxy.py rebuilds from receipted responses
+("db_proxy.py derive"). A live audit refuses fixture receipts; --fixture (offline test runs) accepts them.
 
 Causal wording FAILs unless 01_download/study_design.json (study_design/1, see validate_design.py) was frozen in the
 approved Gate A, declares an interventional design, and the claim is a gene-level result (FDR <= 0.05) of the contrast
@@ -36,6 +37,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -72,7 +74,6 @@ CAUSAL_FAIL = re.compile(
 # Words that are often descriptive ("induced genes"): WARN.
 CAUSAL_WARN = re.compile(r"\b(cause|drive|driven|driving|induce|induced|regulate|regulated|mediate|trigger|"
                          r"due\s+to|attributable\s+to)\b", re.I)
-PMID_TEXT = re.compile(r"(?:\bPMIDs?\b[:#\s]*|pubmed\.ncbi\.nlm\.nih\.gov/|/pubmed/)(\d+)", re.I)
 UP = re.compile(r"\b(?:higher|increased|increases|elevated|greater|enriched|up-?regulated)\b", re.I)
 DOWN = re.compile(r"\b(?:lower|decreased|decreases|reduced|depleted|down-?regulated)\b", re.I)
 CAUSAL_UP = re.compile(r"\b(?:(?:induced|activated)\s+by|induces|activates|promotes)\b", re.I)
@@ -94,6 +95,7 @@ REL = {
     "registry": "02_qc_and_prep/matrix_registry.json",
     "qlog": "04_results/db_queries/query_log.json",
     "dbdir": "04_results/db_queries",
+    "derived": f"04_results/db_queries/{db_proxy.DERIVATIONS}",
     "design": "01_download/design_gate.json",
     "samples": "01_download/samples.csv",
     "manifest": "01_download/manifest.json",
@@ -309,12 +311,12 @@ def _ival(s):
     return int(s.replace("−", "-").replace("–", "-"))
 
 
-def extract_numbers(statement: str, drop_terms=()):
-    """Standalone numeric tokens: list of dicts(text, value, dec, exp, pct, signed)."""
+def extract_numbers(statement: str, drop_terms=(), pmids=()):
+    """Standalone numeric tokens: list of dicts(text, value, dec, exp, pct, signed). pmids: receipted citations."""
     s = statement
     for t in sorted({t for t in drop_terms if t}, key=len, reverse=True):
         s = s.replace(t, " ")
-    s = re.sub(r"\bPMID:?\s*\d+", " ", s, flags=re.I)
+    s = count_claims.citations(s, pmids)[0]
     s = re.sub(r"\bPMC\d+", " ", s)
     s = re.sub(r"\b(?:Fig(?:ure)?s?|Tables?|Supplementary)\.?\s*S?\d+[A-Za-z]?", " ", s, flags=re.I)
     s = re.sub(r"\[[^\]]*\]", " ", s)  # bracketed citation keys
@@ -411,21 +413,44 @@ def plain_text(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
 
 
+def database_evidence(run, fixture):
+    """What the verified receipt ledger supports, re-derived from the files. The only source of database evidence for
+    the claim checks and the numeric gate: the ledger state, the usable receipts, the receipted literature records and
+    files = {run-relative path: receipts}, which holds receipted responses and tables rebuilt from them."""
+    home = run / REL["dbdir"]
+    state = db_proxy.verify_ledger(home)
+    receipts = [] if state["mode"] == "fixture" and not fixture else state["receipts"]
+    literature, files = {}, {}
+    for r in receipts:
+        files.setdefault(f"{REL['dbdir']}/{r['response_file']}", []).append(r)
+        if r["ok"]:
+            for key, rec in db_proxy.literature_records(r, (home / r["response_file"]).read_bytes()).items():
+                literature.setdefault(key, []).append(rec)
+                if rec["doi"]:
+                    literature.setdefault(f"doi:{rec['doi']}", []).append(rec)
+    tables, errors = db_proxy.derived_tables(home, receipts) if home.is_dir() else ({}, [])
+    files.update({f"{REL['dbdir']}/{name}": used for name, used in tables.items()})
+    return {"state": state, "receipts": receipts, "literature": literature, "files": files, "tables": tables,
+            "errors": errors}
+
+
 def check_provenance(run, ctx, A):
-    """Verify the db_proxy ledger, match every logged lookup to a receipt and index receipted literature records."""
+    """Verify the db_proxy ledger, match every logged lookup to a receipt and rebuild every derived table."""
     src = f"{REL['dbdir']}/{db_proxy.LEDGER}"
     home, fixture = run / REL["dbdir"], ctx["fixture"]
-    state = db_proxy.verify_ledger(home)
+    ctx["database"] = evidence = database_evidence(run, fixture)
+    state, receipts, ctx["literature"], ctx["sources"] = evidence["state"], evidence["receipts"], evidence["literature"], {}
     ctx["ledger"] = {k: state[k] for k in ("mode", "ledger_id", "head_sha256")}
     ctx["ledger"]["receipts"] = len(state["receipts"])
-    ctx["literature"] = {}
     for error in state["errors"][:10]:
         A.add(src, "", "", "", "db_receipt_ledger", "verifiable receipt ledger", "corrupt", "FAIL", error)
-    receipts = state["receipts"]
+    for error in evidence["errors"][:10]:
+        A.add(REL["derived"], "", "", "", "db_table_derived", "table rebuilt from receipted responses", "differs", "FAIL", error)
+    if (run / REL["idmap"]).exists():                   # symbols are judged against it, whatever table a claim cites
+        db_source(ctx, REL["idmap"], lambda *row: A.add(REL["idmap"], "", "", "", *row))
     if state["mode"] == "fixture" and not fixture:
         A.add(src, "", "", "", "db_receipt_mode", "live receipts", "fixture", "FAIL",
               "fixture receipts cannot support a live run")
-        receipts = []
     elif state["present"] and not state["errors"]:
         A.add(src, "", "", "", "db_receipt_ledger", "verifiable receipt ledger",
               f"{len(receipts)} {state['mode']} receipts", "PASS")
@@ -448,23 +473,28 @@ def check_provenance(run, ctx, A):
         A.add(rel, "", "", "", "db_lookup_receipted", f"{len(entries)} lookups with a receipt",
               f"{len(entries) - len(bad)} receipted", "FAIL" if bad else "PASS",
               f"unreceipted lookup: {bad[0]}" if bad else "")
-    for r in receipts:
-        if r["ok"]:
-            records = db_proxy.literature_records(r, (home / r["response_file"]).read_bytes())
-            for key, rec in records.items():
-                ctx["literature"].setdefault(key, []).append(rec)
-                if rec["doi"]:
-                    ctx["literature"].setdefault(f"doi:{rec['doi']}", []).append(rec)
-    ctx["receipted"] = bool(receipts)
+
+
+def db_source(ctx, rel, add):
+    """A database file is evidence only through the receipts it is, or is rebuilt from. Binds rel to their hashes."""
+    used = ctx["database"]["files"].get(rel, [])
+    good = bool(used) and any(r["ok"] for r in used)
+    if good:
+        ctx["sources"][rel] = [{k: r[k] for k in ("receipt_sha256", "response_sha256")} for r in used]
+    add("db_source_receipted", "a receipted response, or a table rebuilt from receipted responses",
+        "receipts " + ",".join(str(r["seq"]) for r in used) if good else "unregistered", "PASS" if good else "FAIL",
+        "" if good else f"{rel} is not derived from any verified query receipt: build it with scripts/db_proxy.py derive")
 
 
 def check_pmids(ctx, text, add):
-    """PMIDs written in prose need a receipted record, like those in the bibliography."""
-    found = sorted({str(int(p)) for p in PMID_TEXT.findall(plain_text(text))})
-    missing = [p for p in found if p not in ctx["literature"]]
-    if found:
-        add("inline_pmid_receipted", f"{len(found)} PMIDs with a receipted record", f"missing {missing}" if missing else "all",
-            "FAIL" if missing else "PASS", f"PMID {missing[0]} has no receipted literature record" if missing else "")
+    """PMIDs written in prose need a receipted record, like those in the bibliography, and may not carry a count."""
+    _, cited, counts = count_claims.citations(plain_text(text), ctx["literature"])
+    missing = sorted({p for p in cited if p not in ctx["literature"]})
+    if cited or counts:
+        add("inline_pmid_receipted", f"{len(set(cited))} PMIDs with a receipted record",
+            f"counts {counts[:4]}" if counts else f"missing {missing}" if missing else "all", "FAIL" if missing or counts else "PASS",
+            f"{counts[0]} is written as a citation but reads as a count: end the citation before the next word" if counts else
+            f"PMID {missing[0]} has no receipted literature record" if missing else "")
 
 
 def load_study_design(run, ctx, A):
@@ -762,7 +792,7 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
         else:
             add("tier_requires_integration", "n/a", tier, "PASS")
         # source table
-        stbl, jdata, tbl = r["source_table"].strip(), None, None
+        stbl, jdata, tbl, database = r["source_table"].strip(), None, None, False
         try:
             sp = safe_path(run, stbl)
             ok = sp.is_file()
@@ -781,10 +811,10 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
             except Exception as e:  # noqa: BLE001
                 ok = False
                 add("source_table_readable", "parseable", stbl, "FAIL", str(e)[:120])
-            if sp.is_relative_to(os.path.realpath(run / REL["dbdir"])):
-                add("db_source_receipted", "verified query receipts", "present" if ctx["receipted"] else "absent",
-                    "PASS" if ctx["receipted"] else "FAIL",
-                    "" if ctx["receipted"] else "database-derived table without any usable query receipt")
+            rel = sp.relative_to(os.path.realpath(run)).as_posix()
+            database = "db_queries" in rel.casefold().split("/")
+            if database:
+                db_source(ctx, rel, add)
         cands = [fnum(r["effect_size"]), fnum(r["fdr"]), fnum(r["metric_value"]), fnum(fid)] + [float(x) for x in ctx["numbers"]] \
             + CONSTANTS
         gene = bool(fid and (r["effect_column"].strip() or r["fdr_column"].strip()))
@@ -840,6 +870,8 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
                     add("metric_match", "dotted key resolves", key, "FAIL", "key path not found")
             else:
                 val, hit, err = resolve_csv_metric(tbl, key, fid)
+                if database and not err and not key.startswith("@count") and key.rsplit(":", 1)[-1].startswith("query_"):
+                    err = "a query_* column holds the request, not a finding"
                 if err:
                     add("metric_match", "metric_key resolves", key, "FAIL", err)
                 else:
@@ -850,7 +882,7 @@ def check_stage4(run, ctx, A, de, idmap, bib, confirmed):
                         ("" if good else "differs from table value") + (f" ({len(hit)} rows agree)" if len(hit) > 1 else ""))
         # statement numbers
         keys = [k for k in re.split(r"[;,|\s]+", r["citation_keys"].strip()) if k]
-        toks = extract_numbers(r["statement"], list(keys) + [cid, fid if not fid.isdigit() else ""])
+        toks = extract_numbers(r["statement"], list(keys) + [cid, fid if not fid.isdigit() else ""], ctx["literature"])
         bad = [t["text"] for t in toks if not token_matches(t, cands)]
         add("statement_numbers", f"{len(toks)} numeric tokens verified", f"{len(toks) - len(bad)} verified",
             "FAIL" if bad else "PASS", ("unverified number: " + ", ".join(bad[:6])) if bad else "")
@@ -953,8 +985,11 @@ def cardinal_counts(text):
     return _WORD_COUNT.sub(convert,text)
 
 
-def numeric_errors(run, embedded=(), *, staging=None):
-    """Check proposals and subsequent interpretation against frozen artifacts only."""
+def numeric_errors(run, embedded=(), *, staging=None, claim_audit=True):
+    """Check proposals and subsequent interpretation against frozen artifacts only.
+
+    claim_audit=False ignores the claim audit's own output files: only for compute_audit, whose callers overwrite them
+    or compare them themselves."""
     import data_forensics as df
     from collections import defaultdict
     result = df.read(run, df.RECEIPT)
@@ -1002,6 +1037,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
                         by_feature[row[key]].append((path, record))
                 index[path].append(record)
     errors = []
+    database = database_evidence(run, result["fixture"])
     summary_record = {_METRICS[k.lower()]: fnum(v) for k, v in summary.items() if k.lower() in _METRICS}
     if summary_record:
         index[df.SUMMARY].append(summary_record)
@@ -1324,7 +1360,6 @@ def numeric_errors(run, embedded=(), *, staging=None):
         text = re.sub(r"(?m)^\s*Evidence SHA-256\s*/\s*[0-9a-f]{24}\s+\d+\s*$","",text)
         text = re.sub(r"(?m)^\s*\d+\.\s+","",text)
         text = re.sub(r"\bairway \d+\.\d+\.\d+","airway",text)
-        text = re.sub(r"\bPMID:?\s*\d{1,9}\b|pubmed\.ncbi\.nlm\.nih\.gov/\d+","PMID",text,flags=re.I)  # receipted by db_proxy, not a statistic
         text = re.sub(r"(?im)^(?:.*Stage [0-5] numerical evidence\s+\d+\s*/\s*\d+|#+ Round \d+ / \w+)\s*$","",text)
         text = re.sub(r"\b(?:Stage [0-5]|within\s+100 kb|Absolute depth correlations\s+above 0\.70|Either weight exceeded 0\.95|log2\(1 \+ CPM\))(?=\W|$)","",text,flags=re.I)
         # Keep punctuation adjacent to identifiers out of the identifier itself.
@@ -1336,6 +1371,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
         if re.search(r"\b(?:p|padj|fdr|log2fc|effect size|n)\s*[=:]\s*[+-]?(?:inf(?:inity)?|nan)\b", text, re.I):
             errors.append(f"{label} nonfinite assertion")
         text = text.replace("**", "").replace("`", "").replace("−", "-")
+        text = count_claims.citations(text, database["literature"])[0]  # a receipted PMID is not a statistic
         text = re.sub(r"(?<![\w.])\.(?=\d)", "0.", text)
         text = re.sub(r"(\d)\s+%", r"\1%", text)
         text = _POW.sub(lambda m: m["m"]+"e"+str(_ival(m["e"])), text)
@@ -1468,6 +1504,29 @@ def numeric_errors(run, embedded=(), *, staging=None):
                     errors.append(f"{label} unsupported {[(k, tok['text']) for k,tok,_ in matches]}")
 
     out, review = run/"04_results", run/"05_review"
+    handoff = [p for p in {run/"final_handoff", Path(staging or run/"final_handoff").resolve()} if p.is_dir()]
+
+    def shown(path):
+        """Run-relative path, with a handoff under construction shown as final_handoff/."""
+        home = next((p for p in handoff if path.is_relative_to(p)), None)
+        return "final_handoff/"+path.relative_to(home).as_posix() if home else path.relative_to(run).as_posix()
+
+    # The claim auditor's own files hold quoted checks, not prose. Each is exempt at its exact path, and only while its
+    # bytes are what the auditor writes for the files as they are now.
+    own = {f"{gate_verify.CLAIM_AUDIT_DIR}/{n}": n for n in ("claim_audit.csv", "trace.md")}
+    own[f"final_handoff/{gate_verify.PACKAGED_CLAIMS}/claim_audit.csv"] = "claim_audit.csv"
+    regenerated = {}
+
+    def audit_output(path):
+        name = own.get(shown(path))
+        if name is None:
+            return False
+        if claim_audit:
+            if not regenerated:
+                regenerated.update(audit_outputs(run, *compute_audit(run, result["fixture"], numeric=False)))
+            if path.is_symlink() or path.read_bytes() != regenerated[name]:
+                errors.append(f"{shown(path)} is not the current claim audit: run scripts/audit_claims.py again")
+        return True
     narratives = []
     for path in run.rglob("*"):
         rel = path.relative_to(run)
@@ -1478,9 +1537,9 @@ def numeric_errors(run, embedded=(), *, staging=None):
             rel = Path("final_handoff")/path.relative_to(staging)
         if any(part in ("agent_instructions","scripts","policy_snapshot","receipts") for part in rel.parts):
             continue
-        if rel.as_posix().startswith(gate_verify.CLAIM_AUDIT_DIR + "/"):
-            continue    # the audit's own derived outputs (trace.md): judged through their inputs, never as new prose
         if path.suffix.lower() not in (".md",".txt",".rst",".markdown",".html",".htm"):
+            continue
+        if path.is_file() and audit_output(path):
             continue
         if rel.as_posix() in ("final_handoff/CLAUDE.md","final_handoff/requirements-airway.txt"):
             continue
@@ -1588,7 +1647,6 @@ def numeric_errors(run, embedded=(), *, staging=None):
     inspect_fields(summary)
     claim_column = re.compile(r"(?:^|[ _-])(text|claims?|comments?|descriptions?|findings?|results?|statements?|notes?|"
                               r"narrative|summary|interpretation|conclusions?|prose)$", re.I)
-    handoff = [p for p in {run/"final_handoff", Path(staging or run/"final_handoff").resolve()} if p.is_dir()]
     metadata = [run/k for k in (df.D, df.Q, "02_harmonization", "03_confounders")]
     for root in (out, review, *handoff, *metadata):
         for path in sorted(root.rglob("*")):
@@ -1596,10 +1654,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 continue
             name = path.name
             prose = None
-            if name == "claim_audit.csv":
-                continue    # the audit's own output, excluded from the numeric result tables as well
-            if root == out and REL["dbdir"].split("/", 1)[1] in path.relative_to(out).parts:
-                continue    # saved database lookups: bound by the db_proxy receipt ledger, never narrative prose
+            if audit_output(path) or shown(path) in database["files"]:
+                continue    # receipted database responses, and tables just rebuilt from them, are not our prose
             base = run if path.is_relative_to(run) else root
             safe = df.vg.safe_path(base, path.relative_to(base).as_posix())
             if root == run/df.D and path.parent == root:
@@ -1617,7 +1673,8 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 # Matrices and measurement tables have no prose column, so only their header is read.
                 with safe.open(encoding="utf-8-sig", newline="") as stream:
                     header = next(csv.reader(stream, delimiter="\t" if path.suffix.lower() == ".tsv" else ","), [])
-                prose = {k for k in header if claim_column.search(k)}
+                prose = {k for k in header if claim_column.search(k)
+                         or root in handoff and k in ("expected","observed","detail")}  # the text columns of an audit
                 if not prose:
                     continue
             for row in df.rows(safe):
@@ -1627,7 +1684,7 @@ def numeric_errors(run, embedded=(), *, staging=None):
                 source = row.get("source_table", "")
                 fid = row.get("feature_id", "")
                 if source and source not in result["artifacts"] and source != df.RECEIPT \
-                        and not source.startswith(REL["dbdir"] + "/"):    # lookup sources are receipted by check_stage4
+                        and source not in database["files"]:
                     errors.append(f"unhashed claim source {source}")
                     continue
                 extra = []
@@ -1673,16 +1730,16 @@ def check_interpretation(run, ctx, A):
             "possible causal wording in prose; only the structured claims are gated")
 
 
-def compute_audit(run: Path, fixture=False):
+def compute_audit(run: Path, fixture=False, *, numeric=True):
     """Run every check on the files as they are now and write nothing except a ledger tamper marker.
-    Returns (Audit, summary, context, Stage 4 rows)."""
+    Returns (Audit, summary, context, Stage 4 rows). numeric=False leaves out the numeric gate, for that gate itself."""
     run = Path(run).resolve()
     _TABLES.clear()                                     # never judge a table cached from earlier bytes
     A = Audit()
     import data_forensics as df
-    if any((run/k).exists() for k in (df.RECEIPT, df.LOCK, df.LEDGER)):
+    if numeric and any((run/k).exists() for k in (df.RECEIPT, df.LOCK, df.LEDGER)):
         try:
-            df.check(run, fixture=fixture)
+            df.check(run, fixture=fixture, claim_audit=False)
         except df.ERRORS as exc:
             A.add(df.RECEIPT, "", "", "", "numeric_integrity", "grounded", str(exc), "FAIL")
     ctx = load_context(run, fixture)
@@ -1731,10 +1788,32 @@ def compute_audit(run: Path, fixture=False):
         ("stage4_tiers", dict(Counter(r["evidence_tier"] for r in rows4))),
         ("integration_present", ctx["integration"]),
         ("fixture", fixture), ("study_design", ctx["causal"]["design"]), ("ledger", ctx["ledger"]),
+        ("database_sources", ctx["sources"]),
         ("claim_ids", [r["claim_id"].strip() for r in rows4]),
         ("inputs_sha256", inputs),
     ])
     return A, summary, ctx, rows4
+
+
+def audit_outputs(run: Path, A, summary, ctx, rows4) -> dict[str, bytes]:
+    """The audit files, as a pure function of compute_audit's result (and summary["checked_at_utc"] once it is set).
+    Release and the numeric gate regenerate them, so a file that says anything else is refused."""
+    table = io.StringIO(newline="")
+    w = csv.DictWriter(table, fieldnames=AUDIT_COLS)
+    w.writeheader()
+    w.writerows(A.rows)
+    return {"claim_audit.csv": table.getvalue().encode(),
+            "claim_audit_summary.json": (json.dumps(summary, indent=2) + "\n").encode(),
+            "trace.md": trace_text(run, ctx, A, rows4).encode()}
+
+
+def audit_receipt(run: Path, fixture, summary, outputs, auditors) -> dict:
+    receipt = {"schema": gate_verify.CLAIM_RECEIPT_SCHEMA, "run_id": run.name, "fixture": fixture is True,
+               **{k: summary[k] for k in ("status", "checks_total", "warn", "fail", "study_design", "ledger", "claim_ids",
+                                          "database_sources", "inputs_sha256", "checked_at_utc")},
+               "auditor_sha256": auditors,
+               "outputs_sha256": {n: hashlib.sha256(body).hexdigest() for n, body in outputs.items()}}
+    return {**receipt, "receipt_sha256": visual_gate.canonical_sha256(receipt)}
 
 
 def run_audit(run: Path, out_dir: Path | None = None, fixture=False):
@@ -1747,23 +1826,13 @@ def run_audit(run: Path, out_dir: Path | None = None, fixture=False):
         raise ValueError("final_handoff/ is already packaged: writing into it would break its seal")
     A, summary, ctx, rows4 = compute_audit(run, fixture)
     summary["checked_at_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    outputs = audit_outputs(run, A, summary, ctx, rows4)
     for folder in dict.fromkeys((home, out_dir)):
         folder.mkdir(parents=True, exist_ok=True)
-        with open(folder / "claim_audit.csv", "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=AUDIT_COLS)
-            w.writeheader()
-            w.writerows(A.rows)
-        (folder / "claim_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        write_trace(run, folder, ctx, A, rows4)
-    receipt = {"schema": gate_verify.CLAIM_RECEIPT_SCHEMA, "run_id": run.name, "fixture": fixture is True,
-               **{k: summary[k] for k in ("status", "checks_total", "warn", "fail", "study_design", "ledger", "claim_ids",
-                                          "inputs_sha256", "checked_at_utc")},
-               "auditor_sha256": {n: sha256_file(Path(__file__).resolve().parent / n)
-                                  for n in ("audit_claims.py", "db_proxy.py", "gate_verify.py")},
-               "outputs_sha256": {n: sha256_file(home / n) for n in ("claim_audit.csv", "claim_audit_summary.json",
-                                                                     "trace.md")}}
+        for name, body in outputs.items():
+            (folder / name).write_bytes(body)
     visual_gate.write_json(run / gate_verify.CLAIM_RECEIPT_REL,
-                           {**receipt, "receipt_sha256": visual_gate.canonical_sha256(receipt)})
+                           audit_receipt(run, fixture, summary, outputs, gate_verify.auditor_sha256()))
     return A, summary
 
 
@@ -1772,7 +1841,7 @@ def _md(s):
     return str(s).replace("|", "\\|").replace("\n", " ").strip()
 
 
-def write_trace(run, out_dir, ctx, A, rows4):
+def trace_text(run, ctx, A, rows4) -> str:
     L = []
     c = lambda rel: f" [`{rel}`]"  # noqa: E731
     man, summ, des, plan = ctx["manifest"], ctx["summary"], ctx["design"], ctx["plan"]
@@ -1883,7 +1952,7 @@ def write_trace(run, out_dir, ctx, A, rows4):
         L.append(f"- No Stage 2 proposal at `{REL['proposal']}`.")
     L.append(f"- Integration across studies: {'present' if ctx['integration'] else 'none (single study; replicated tiers not permitted)'}"
              f"{c(REL['harm'])}")
-    (out_dir / "trace.md").write_text("\n".join(L) + "\n", encoding="utf-8")
+    return "\n".join(L) + "\n"
 
 
 # --------------------------------------------------------------- self-test
@@ -1900,15 +1969,43 @@ def _write_csv(p: Path, cols, rows):
         w.writerows(rows)
 
 
-def fetch_summary(run: Path, pmid: str, title: str):
-    """Receipt one PubMed summary from a fixture answer (no network). Returns the query log record."""
-    url, params = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi", {"db": "pubmed", "id": pmid}
+ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+# Synthetic answers behind the two lookup tables of the synthetic run: (tag, url, params, body).
+LOOKUPS = (
+    ("gene", ESUMMARY, {"db": "gene", "id": "100,200"}, {"result": {"uids": ["100", "200"], **{
+        uid: {"uid": uid, "name": symbol, "description": name, "organism": {"taxid": 10090}}
+        for uid, symbol, name in (("100", "Csn2", "casein beta"), ("200", "Wap", "whey acidic protein"))}}}),
+    ("milk", EPMC, {"query": "milk"}, {"hitCount": 22, "resultList": {"result": [
+        {"title": "Mammary biology"}, {"title": "Other"}, {"title": "Third"}]}}),
+    ("other", EPMC, {"query": "other"}, {"hitCount": 7, "resultList": {"result": [{"title": "Elsewhere"}]}}))
+LOOKUP_TABLES = (
+    ("id_map.csv", ("gene",), "result.*", {
+        "entrez_id": "uid", "symbol": "name", "name": "description", "taxid": "organism.taxid", "status": "mapped:name",
+        "query_database": "receipt:database", "query_date_utc": "receipt:date_utc"}),
+    ("hits.csv", ("milk", "other"), "resultList.result", {
+        "query_key": "query:query", "hit_count": "$hitCount", "rank": "@rank", "pmid": "pmid", "title": "title"}))
+
+
+def fixture_fetch(run: Path, tag, url, params, body):
+    """Receipt one fixture answer (no network). Returns the query log record."""
     with tempfile.TemporaryDirectory() as tmp:
         fixtures = Path(tmp) / "fixtures.json"
         fixtures.write_text(json.dumps({"schema": db_proxy.FIXTURE_SCHEMA, "recorded_utc": "2026-12-11T01:00:00+00:00",
-                                        "responses": [{"url": url, "params": params, "body": {"result": {
-                                            "uids": [pmid], pmid: {"uid": pmid, "title": title}}}}]}))
-        return db_proxy.fetch(url, run / REL["dbdir"], params=params, tag="pubmed", mode="fixture", fixtures=fixtures)
+                                        "responses": [{"url": url, "params": params, "body": body}]}))
+        return db_proxy.fetch(url, run / REL["dbdir"], params=params, tag=tag, mode="fixture", fixtures=fixtures)
+
+
+def fetch_summary(run: Path, pmid: str, title: str):
+    return fixture_fetch(run, "pubmed", ESUMMARY, {"db": "pubmed", "id": pmid},
+                         {"result": {"uids": [pmid], pmid: {"uid": pmid, "title": title}}})
+
+
+def build_lookups(run: Path, fetch=fixture_fetch):
+    """Receipt the synthetic lookups and derive id_map.csv and hits.csv from them."""
+    seq = {tag: fetch(run, tag, url, params, body)["receipt_seq"] for tag, url, params, body in LOOKUPS}
+    for table, tags, records, columns in LOOKUP_TABLES:
+        db_proxy.derive(run / REL["dbdir"], table, [seq[t] for t in tags], columns, records)
 
 
 def build_synthetic(run: Path):
@@ -1927,13 +2024,8 @@ def build_synthetic(run: Path):
     _write_csv(d / "claims_table.csv", ["feature_id", "log2FoldChange", "lfcSE", "padj"], [
         dict(feature_id="100", log2FoldChange="8.592868199162348", lfcSE="0.19467054778440213", padj="0.0"),
         dict(feature_id="200", log2FoldChange="-3.14159", lfcSE="0.5", padj="1.2e-5")])
-    _write_csv(d / "db_queries" / "id_map.csv", ["entrez_id", "symbol", "ensembl_gene_id", "name", "taxid", "source",
-                                                 "source_version", "query_date_utc", "status"], [
-        dict(entrez_id="100", symbol="Csn2", ensembl_gene_id="ENSMUSG1", name="casein beta", taxid="10090", source="ncbi",
-             source_version="v", query_date_utc="2026-12-11", status="mapped"),
-        dict(entrez_id="200", symbol="Wap", ensembl_gene_id="ENSMUSG2", name="whey acidic protein", taxid="10090", source="ncbi",
-             source_version="v", query_date_utc="2026-12-11", status="mapped")])
     fetch_summary(run, "12345678", "Mammary biology")
+    build_lookups(run)
     _w(d / "citation.bib", "@article{smith2015,\n title={Mammary biology},\n author={Smith, A},\n year={2015},\n pmid={12345678}\n}\n"
        "@misc{ncbigene,\n title={NCBI Gene},\n note={Accessed 2026-12-11},\n urldate={2026-12-11}\n}\n")
     _w(d / "analysis_summary.json", json.dumps({"features_tested": 14631, "edgeR_sensitivity": {"lfc_spearman": 0.9991804567976142,
@@ -1968,11 +2060,6 @@ def build_synthetic(run: Path):
              evidence_tier="EXPLORATORY_HYPOTHESIS", source_table="04_results/db_queries/hits.csv", feature_id="", symbol="",
              effect_column="", effect_size="", fdr_column="", fdr="", metric_key="@count[query_key=milk&rank<=2]", metric_value="2"),
     ]
-    _write_csv(d / "db_queries" / "hits.csv", ["query_key", "hit_count", "rank", "pmid", "title"], [
-        dict(query_key="milk", hit_count="22", rank="1", pmid="", title="Mammary biology"),
-        dict(query_key="milk", hit_count="22", rank="2", pmid="", title="Other"),
-        dict(query_key="milk", hit_count="22", rank="3", pmid="", title="Third"),
-        dict(query_key="other", hit_count="7", rank="1", pmid="", title="Elsewhere")])
     _write_csv(d / "scientific_claims.csv", cols, claims)
 
 
@@ -2028,6 +2115,10 @@ def self_test():
         case("metric", lambda r: _mutate_claims(r, "C3", metric_value="0.5"), "metric_match")
         case("sel_value", lambda r: _mutate_claims(r, "C5", metric_value="23"), "metric_match")
         case("sel_none", lambda r: _mutate_claims(r, "C5", metric_key="query_key=nope:hit_count"), "metric_match")
+        case("typed_table", lambda r: _w(r / REL["dbdir"] / "hits.csv", "query_key,hit_count\nmilk,22\n"), "db_source_receipted")
+        case("request_as_result", lambda r: _mutate_claims(r, "C5", metric_key="query_key=milk:query_key", metric_value="milk"),
+             "metric_match")
+        case("pmid_count", lambda r: _mutate_claims(r, "C5", caveats="PMID 12345678 genes"), "inline_pmid_receipted")
         case("sel_disagree", lambda r: _mutate_claims(r, "C5", metric_key="rank>=1:hit_count"), "metric_match")
         case("count", lambda r: _mutate_claims(r, "C6", metric_value="3"), "metric_match")
         case("count_syntax", lambda r: _mutate_claims(r, "C6", metric_key="@count(query_key=milk)"), "metric_match")
@@ -2039,10 +2130,11 @@ def self_test():
         shutil.rmtree(tt / REL["dbdir"] / db_proxy.LEDGER)
         (tt / REL["qlog"]).unlink()
         fetch_summary(tt, "12345678", "Prolactin loss results in impaired lactation")
+        build_lookups(tt)
         _w(tt / "04_results" / "citation.bib", (tt / "04_results" / "citation.bib").read_text()
            .replace("Mammary biology", "Prolactin loss results in impaired lactation"))
         _mutate_claims(tt, "C5", statement="The query returned 22 records, including 'Prolactin loss results in impaired lactation'.")
-        assert not [x for x in audit(tt).fails() if x["check"] == "causal_language"], "cited title should be exempt"
+        assert not audit(tt).fails(), "cited title should be exempt"
         # symlink escape
         def symlink(r):
             outside = td / "outside.csv"
@@ -2051,7 +2143,8 @@ def self_test():
             _mutate_claims(r, "C2", source_table="04_results/link.csv")
         case("symlink", symlink, "source_table_in_run")
         # number tokenizer sanity
-        toks = extract_numbers("GSE60450 Csn2 (Smith 2015) PMID: 123 1.2e-5, 1.2 × 10^-5, 6,603, 98%, -3.1, virgin-mouse-1", [])
+        toks = extract_numbers("GSE60450 Csn2 (Smith 2015) PMID: 123, 1.2e-5, 1.2 × 10^-5, 6,603, 98%, -3.1, virgin-mouse-1",
+                               pmids={"123"})
         assert sorted(t["text"] for t in toks) == sorted(["1.2e-5", "1.2 × 10^-5", "6,603", "98%", "-3.1"]), \
             [t["text"] for t in toks]
     print("Claim audit regression checks passed.")

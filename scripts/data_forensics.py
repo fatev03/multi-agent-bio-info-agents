@@ -725,7 +725,7 @@ def required_counts(summary, axes):
 def result_tables(run):
     return {p.relative_to(run).as_posix(): digest(run, p.relative_to(run).as_posix())
             for p in sorted((run/OUT).glob("*")) if (p.suffix.lower() in (".csv", ".tsv") or p.name in ("model_attrition.json","runtime.json","sensitivity_summary.json"))
-            and p.name not in ("scientific_claims.csv", "claim_audit.csv")}
+            and p.name != "scientific_claims.csv"}
 
 
 def primary_tables(config):
@@ -969,7 +969,8 @@ def complete(run, plan, axes, findings, entry):
         findings.append(finding("MODEL", warning, severity="WARN"))
     archive = vg.safe_path(run, OUT+"/scripts")
     archive.mkdir(exist_ok=True)
-    for name in ("data_forensics.py", "numeric_report.py", "audit_claims.py", "count_claims.py", "stats_diagnostics.py"):
+    from gate_verify import AUDITOR_SCRIPTS
+    for name in ("data_forensics.py", "numeric_report.py", "stats_diagnostics.py", *AUDITOR_SCRIPTS):
         target = vg.safe_path(run, OUT+"/scripts/"+name)
         source = Path(__file__).with_name(name)
         if source.resolve() != target:
@@ -1022,8 +1023,9 @@ def disclose(run, proposal):
         stream.write("\n## " + report(run))
 
 
-def check(run, *, fixture=False, expected=None, staging=None):
-    """Validate history first, including when a stale evidence manifest would also block."""
+def check(run, *, fixture=False, expected=None, staging=None, claim_audit=True):
+    """Validate history first, including when a stale evidence manifest would also block.
+    claim_audit is passed to audit_claims.numeric_errors."""
     with attempt_lock(run):
         state, last = chain(run, expected and expected["attempt_ledger"])
         require(last and last["status"] == "SUCCESS", "unfinished model")
@@ -1055,7 +1057,7 @@ def check(run, *, fixture=False, expected=None, staging=None):
         require(result["artifacts"] == {**result_tables(run), **{k: digest(run, k) for k in (PLAN, SUMMARY, LEDGER)}},
                 "Reviewed evidence changed: artifact hashes changed")
         from audit_claims import numeric_errors
-        errors = numeric_errors(run, staging=staging)
+        errors = numeric_errors(run, staging=staging, claim_audit=claim_audit)
         require(not errors, " / ".join(errors[:5]))
         binding = dict(attempt_ledger=state, git_sha=last["git_sha"], git_dirty=last["git_dirty"],
                        raw_sha256=plan["numeric_integrity"]["raw"], receipt_sha256=last["receipt_sha256"])

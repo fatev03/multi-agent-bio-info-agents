@@ -4,7 +4,7 @@
 No test opens a network connection: sockets are disabled for the whole module, "live" answers come from a patched
 transport (db_proxy._open_live) and everything else from fixture files. Every value is synthetic.
 
-    python3 -W error -B scripts/test_db_provenance.py [Ledger] [Credentials] [Claims] [Design] [Release]
+    python3 -W error -B scripts/test_db_provenance.py [Ledger] [Credentials] [Claims] [Design] [Release] [Blockers]
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -25,6 +26,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import audit_claims as ac  # noqa: E402
+import count_claims  # noqa: E402
+import data_forensics as df  # noqa: E402
 import db_proxy as dp  # noqa: E402
 import gate_verify as gv  # noqa: E402
 import visual_gate as vg  # noqa: E402
@@ -86,6 +89,18 @@ def summary(pmid="12345678", title="Mammary biology", **extra):
 def get(out, pmid="12345678", url=ESUMMARY, body=None, db="pubmed", **kw):
     with live(summary(pmid) if body is None else body):
         return dp.fetch(url, out, params={"db": db, "id": pmid}, tag="pubmed", min_interval=0, retries=0, **kw)
+
+
+def live_fetch(run, tag, url, params, body):
+    with live(body):
+        return dp.fetch(url, run / dp.DB_REL, params=params, tag=tag, min_interval=0, retries=0)
+
+
+def live_lookups(run):
+    """Give this run its own live ledger: receipt 1 is the cited paper, then the lookups behind id_map.csv and hits.csv."""
+    shutil.rmtree(run / dp.DB_REL)
+    get(run / dp.DB_REL)
+    ac.build_lookups(run, live_fetch)
 
 
 def edit_json(path: Path, **changes):
@@ -356,7 +371,6 @@ class Credentials(Base):
 # ------------------------------------------------------------------------------------------------ claims
 def clone_run(src: Path, dst: Path) -> None:
     """Copy a run together with its Data Forensics commitments, which are keyed by the run's own path."""
-    import data_forensics as df
     shutil.copytree(src, dst)
     shutil.copytree(df.anchor(src), df.anchor(dst), dirs_exist_ok=True)
 
@@ -407,10 +421,7 @@ class ClaimBase(Base):
         ac.build_synthetic(cls.template)                # receipts come from fixtures
         cls.live_template = cls.template.parent.parent / "live" / cls.template.name
         shutil.copytree(cls.template, cls.live_template)
-        db = cls.live_template / dp.DB_REL
-        shutil.rmtree(db / dp.LEDGER)
-        (db / "query_log.json").unlink()
-        get(db)
+        live_lookups(cls.live_template)
         for run in (cls.template, cls.live_template):
             approve(run, fixture=run is cls.template)
 
@@ -504,11 +515,11 @@ class Claims(ClaimBase):
         self.assertIn("db_lookup_receipted", self.checks())
         # Dropping the newest receipt and rebuilding the checkpoint still leaves its log entry without a receipt.
         log.write_text(json.dumps(entries))
-        get(self.run_dir / dp.DB_REL, "2")
+        last = get(self.run_dir / dp.DB_REL, "2")["receipt_seq"]
         ledger = self.run_dir / dp.DB_REL / dp.LEDGER
-        (ledger / "rec_000002.json").unlink()
-        edit_json(ledger / dp.HEAD_NAME, count=2,
-                  head_sha256=json.loads((ledger / "rec_000001.json").read_text())["receipt_sha256"])
+        (ledger / f"rec_{last:06d}.json").unlink()
+        edit_json(ledger / dp.HEAD_NAME, count=last,
+                  head_sha256=json.loads((ledger / f"rec_{last - 1:06d}.json").read_text())["receipt_sha256"])
         self.assertEqual(dp.verify_ledger(ledger.parent)["errors"], [])
         self.assertIn("db_lookup_receipted", self.checks())
 
@@ -604,6 +615,7 @@ class Design(ClaimBase):
         for i, design in enumerate((INTERVENTION, INTERVENTION)):
             parent = self.run_dir.parent / f"2026-01-0{i + 2}_P{i}"
             clone_run(self.run_dir, parent)
+            live_lookups(parent)                        # a ledger is bound to its run
             approve(parent, design)
             parents.append(parent)
         (self.run_dir / ac.REL["harm"]).write_text(json.dumps({"upstream_runs": [{"run_dir": str(p)} for p in parents]}))
@@ -618,7 +630,7 @@ class Design(ClaimBase):
 
 
 # ------------------------------------------------------------------------------------------------ release
-class Release(ClaimBase):
+class ReleaseBase(ClaimBase):
     def package(self, run, fixture=False):
         """A sealed, hashed package over the run's real gate, claims and audit (see visual_gate.make_demo_package)."""
         def gate_and_claims(target, *, fixture=False, stage="stage2"):
@@ -632,12 +644,15 @@ class Release(ClaimBase):
         return vg.apply(run)
 
     def blocked(self, run, *needles):
-        """Release must stop. When the Data Forensics numeric gate also covers the change, either gate's reason counts."""
+        """Release must stop, and every needle must be among the reasons."""
         state = vg.evaluate(run)
         self.assertNotIn(state["release_status"], vg.RELEASED)
         reasons = " ".join(state["visual_receipt"]["reasons"])
-        self.assertTrue(any(n in reasons for n in needles), (needles, reasons))
+        for needle in needles:
+            self.assertIn(needle, reasons)
 
+
+class Release(ReleaseBase):
     def test_audited_claims_release_and_every_change_blocks(self):
         run = self.run_dir
         ac.run_audit(run)
@@ -660,8 +675,8 @@ class Release(ClaimBase):
             edit_json(r / dp.DB_REL / dp.LEDGER / "rec_000001.json", record_count=7)
 
         attacks = {
-            "claim_edited": (lambda r: ac._mutate_claims(r, "C1", effect_size="9"), ("claim audit: C1", "Numeric gate blocked")),
-            "claim_reworded": (lambda r: ac._mutate_claims(r, "C1", caveats="n = 2; x"), ("stale", "Numeric gate blocked")),
+            "claim_edited": (lambda r: ac._mutate_claims(r, "C1", effect_size="9"), "claim audit: C1"),
+            "claim_reworded": (lambda r: ac._mutate_claims(r, "C1", caveats="n = 2; x"), "stale"),
             "claims_deleted": (lambda r: (r / gv.CLAIMS_REL).unlink(), "is missing"),
             "receipt_deleted": (lambda r: receipt(r).unlink(), "no audit receipt"),
             "receipt_edited": (lambda r: edit_json(receipt(r), claim_ids=[]), "edited"),
@@ -669,7 +684,7 @@ class Release(ClaimBase):
             "audit_table_edited": (lambda r: (r / gv.CLAIM_AUDIT_DIR / "claim_audit.csv").write_text("x"), "changed since"),
             "db_receipt_tampered": (ledger, "db_receipt_ledger"),
             "db_ledger_missing": (lambda r: shutil.rmtree(r / dp.DB_REL / dp.LEDGER), "unreceipted lookup"),
-            "source_changed": (lambda r: (r / dp.DB_REL / "hits.csv").write_text("query_key\n"), ("claim audit", "Numeric gate blocked")),
+            "source_changed": (lambda r: (r / dp.DB_REL / "hits.csv").write_text("query_key\n"), "claim audit: 04_results/db_queries"),
             "reaudited_not_repackaged": (reaudit, "re-package"),
             "unknown_approved_claim": (lambda r: edit_json(r / "final_handoff/HANDOFF.json",
                                                            approved_scientific_claims=["C99"]), "C99"),
@@ -678,7 +693,7 @@ class Release(ClaimBase):
             with self.subTest(name):
                 clone = vg.clone_run(run, self.tmp, name)
                 attack(clone)
-                self.blocked(clone, *(needle if isinstance(needle, tuple) else (needle,)))
+                self.blocked(clone, needle)
         self.assertEqual(vg.evaluate(run)["release_status"], vg.APPROVED)
 
     def test_claims_added_after_packaging(self):
@@ -747,6 +762,215 @@ class Release(ClaimBase):
         with self.assertRaisesRegex(ValueError, "break its seal"):
             ac.run_audit(self.run_dir, self.run_dir / "final_handoff")
         self.assertEqual(vg.evaluate(self.run_dir)["release_status"], vg.APPROVED)
+
+
+# ------------------------------------------------------------------------------------------------ merge blockers
+PROSE = "note\n99 donors\nDonor u0 was excluded\n"         # an unsupported count and an unsupported exclusion
+
+
+class Blockers(ReleaseBase):
+    """Counterexamples that once reached APPROVED. Packaging is not allowed to refuse here, so release alone decides."""
+    def released(self, run):
+        with mock.patch.object(gv, "verify_claims", lambda *a, **k: []):
+            self.package(run)
+        state = vg.evaluate(run)
+        return state["release_status"], " ".join((state["visual_receipt"] or {}).get("reasons", []))
+
+    def clone(self, tag):
+        return vg.clone_run(self.run_dir, self.tmp, tag)
+
+    def refused(self, run, needle):
+        """verify_claims() and the release evaluation both refuse, for this reason."""
+        self.assertIn(needle, " ".join(gv.verify_claims(run)))
+        status, reasons = self.released(run)
+        self.assertNotIn(status, vg.RELEASED)
+        self.assertIn(needle, reasons)
+
+    # P0-1
+    def test_one_receipt_does_not_authorise_another_table(self):
+        run = self.run_dir
+        (run / dp.DB_REL / "unrelated.csv").write_text("query_key,hit_count,comment\nmilk,777,99 donors\n")
+        self.claim("C5", source_table=f"{dp.DB_REL}/unrelated.csv", metric_key="query_key=milk:hit_count",
+                   metric_value="777", statement="The literature query returned 777 records.")
+        audit, result = ac.run_audit(run)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn(("db_source_receipted", "C5"), {(r["check"], r["claim_id"]) for r in audit.fails()})
+        self.refused(run, "C5 db_source_receipted")
+
+    def test_source_is_bound_to_its_response_hashes(self):
+        run = self.run_dir
+        ac.run_audit(run)
+        bound = json.loads((run / gv.CLAIM_RECEIPT_REL).read_text())["database_sources"][f"{dp.DB_REL}/hits.csv"]
+        receipts = dp.verify_ledger(run / dp.DB_REL)["receipts"]
+        self.assertEqual(bound, [{k: r[k] for k in ("receipt_sha256", "response_sha256")} for r in receipts[-2:]])
+
+    def test_derivations_cannot_be_forged(self):
+        home = self.run_dir / dp.DB_REL
+        spec = home / dp.DERIVATIONS
+
+        def tables(edit):
+            doc = json.loads(saved)
+            edit(next(t for t in doc["tables"] if t["table"] == "hits.csv"), doc)
+            spec.write_text(json.dumps(doc))
+            return dp.derived_tables(home, dp.verify_ledger(home)["receipts"])[0]
+        saved = spec.read_text()
+        self.assertIn("hits.csv", tables(lambda t, d: None))
+        typed = "query_key,hit_count\nmilk,777\n"
+        forged = {
+            "receipt dropped": lambda t, d: t["receipts"].pop(),
+            "receipt repeated": lambda t, d: t["receipts"].append(t["receipts"][0]),
+            "unknown receipt": lambda t, d: t["receipts"][0].update(receipt_sha256="0" * 64),
+            "response relabelled": lambda t, d: t["receipts"][0].update(response_sha256="0" * 64),
+            "search term as result": lambda t, d: t["columns"].update(title="query:query"),
+            "constant": lambda t, d: t["columns"].update(title="'777'"),
+            "registered twice": lambda t, d: d["tables"].append(t),
+            "outside the folder": lambda t, d: t.update(table="../hits.csv"),
+            "table hash only": lambda t, d: ((home / "hits.csv").write_text(typed),
+                                             t.update(table_sha256=vg.sha256_file(home / "hits.csv"))),
+        }
+        for name, edit in forged.items():
+            with self.subTest(name):
+                self.assertNotIn("hits.csv", tables(edit))
+
+    # P0-2
+    def test_only_exact_verified_paths_escape_the_numeric_scan(self):
+        for i, rel in enumerate((
+                "04_results/db_queries/notes.csv", "04_results/db_queries/notes.tsv", "04_results/other/db_queries/x.csv",
+                "05_review/claim_audit/notes.md", "04_results/claim_audit.csv", "05_review/custom/claim_audit.csv")):
+            with self.subTest(rel):
+                run = self.clone(f"scan{i}")
+                (run / rel).parent.mkdir(parents=True, exist_ok=True)
+                (run / rel).write_text(PROSE)
+                self.assertEqual(ac.run_audit(run)[1]["status"], "FAIL")
+                self.refused(run, "numeric_integrity")
+
+    def test_staged_claim_audit_is_scanned(self):
+        ac.run_audit(self.run_dir)
+        for i, header in enumerate(("note", "detail")):
+            with self.subTest(header):
+                run, text = self.clone(f"stage{i}"), PROSE.replace("note", header, 1)
+                staging = run / "building"
+                staging.mkdir()
+                (staging / "claim_audit.csv").write_text(text)
+                errors = " ".join(ac.numeric_errors(run, staging=staging))
+                self.assertIn("claim_audit.csv unsupported count 99", errors)
+                shutil.rmtree(staging)
+                build = vg.build_package
+
+                def plant(target, out, **kw):
+                    (out / "claim_audit.csv").write_text(text)
+                    return build(target, out, **kw)
+                with mock.patch.object(vg, "build_package", plant):
+                    status, reasons = self.released(run)
+                self.assertNotIn(status, vg.RELEASED)
+                self.assertIn("claim_audit.csv", reasons)
+
+    # P0-3
+    def reseal(self, run, **changes):
+        path = run / gv.CLAIM_RECEIPT_REL
+        receipt = json.loads(path.read_text())
+        receipt.pop("receipt_sha256")
+        for key, value in changes.items():
+            receipt[key] = value(receipt[key]) if callable(value) else value
+        vg.write_json(path, {**receipt, "receipt_sha256": vg.canonical_sha256(receipt)})
+
+    def test_resealed_audit_receipts_are_refused(self):
+        ac.run_audit(self.run_dir)
+
+        def forge(name):
+            def attack(run):
+                path = run / gv.CLAIM_AUDIT_DIR / name
+                path.write_text(path.read_text().replace("C1", "C1x", 1) + "\n")
+                self.reseal(run, outputs_sha256=lambda o: {**o, name: vg.sha256_file(path)})
+            return attack
+
+        def without(key, name):
+            return lambda run: self.reseal(run, **{key: lambda o: {k: v for k, v in o.items() if k != name}})
+        attacks = {
+            **{f"forged {name}": (forge(name), f"{name} differs from the regenerated audit") for name in gv.CLAIM_OUTPUTS},
+            **{f"empty {key}": (lambda run, key=key: self.reseal(run, **{key: {}}), f"must record {key}")
+               for key in ("outputs_sha256", "auditor_sha256")},
+            **{f"no {name}": (without("outputs_sha256", name), "must record outputs_sha256") for name in gv.CLAIM_OUTPUTS},
+            **{f"no {name}": (without("auditor_sha256", name), "must record auditor_sha256") for name in gv.AUDITOR_SCRIPTS},
+            **{f"zeroed {name}": (lambda run, name=name: self.reseal(run, auditor_sha256=lambda a: {**a, name: "0" * 64}),
+                                  f"not made by the repository's {name}") for name in gv.AUDITOR_SCRIPTS},
+            "forged counts": (lambda run: self.reseal(run, checks_total=1), "stale (checks_total changed)"),
+        }
+        for i, (name, (attack, needle)) in enumerate(attacks.items()):
+            with self.subTest(name):
+                run = self.clone(f"receipt{i}")
+                self.assertEqual(gv.verify_claims(run), [])
+                attack(run)
+                self.refused(run, needle)
+
+    def test_auditors_are_frozen_with_the_run(self):
+        import run_critic
+        self.assertIn("db_proxy.py", gv.AUDITOR_SCRIPTS)
+        hashes = run_critic.build_frozen_bundle(ROOT, self.run_dir, "stage2", 1, self.tmp / "snapshot")["script_hashes"]
+        for name in gv.AUDITOR_SCRIPTS:
+            self.assertEqual(hashes[f"run/04_results/scripts/{name}"], vg.sha256_file(ROOT / "scripts" / name))
+
+    # P1-1
+    def test_a_count_cannot_pass_as_a_citation(self):
+        counts = ("PMID20 genes reached significance.", "PMID 20 genes reached significance.",
+                  "https://pubmed.ncbi.nlm.nih.gov/20 genes reached significance.", "As reported (PMID: 55555555).")
+        papers = ("As reported (PMID: 12345678).", "As reported (https://pubmed.ncbi.nlm.nih.gov/12345678/).")
+        plain, receipted = self.run_dir, self.clone("receipted")
+        get(receipted / dp.DB_REL, "20")
+        for run in (plain, receipted):
+            staging = run / "building"
+            staging.mkdir()
+            for text in counts + papers:
+                with self.subTest(text, receipt_20=run is receipted):
+                    ac._mutate_claims(run, "C1", caveats="n = 2 per group; residual_df is small; " + text)
+                    (staging / "notes.md").write_text(text + "\n")
+                    self.assertEqual("inline_pmid_receipted" in self.checks(run=run), text in counts)
+                    self.assertEqual(bool(ac.numeric_errors(run, staging=staging)), text in counts)
+                    (staging / "notes.md").unlink()
+
+    def test_citation_recogniser(self):
+        for text in ("PMID 20\ngenes", "PMID 20" + "\n" * 900 + "genes", "PMID **20** genes", "PMID 20 significant genes",
+                     "PMID 20-gene panel", "PMID 20% of genes", "PMID 20,000 genes", "PMID 20 (genes)", "PMID=20 cells",
+                     "PMID20genes", "PMC20 genes", "PMID 20 and 30 genes", "PMID 20 – 30 genes", "/pubmed/20 samples",
+                     "https://pubmed.ncbi.nlm.nih.gov/20/ donors"):
+            with self.subTest(text[:40]):
+                kept, cited, found = count_claims.citations(text, {"20"})
+                self.assertEqual((cited, found), ([], ["20"]))
+                self.assertRegex(kept, r"(?<![\w.])\**20")
+        for text in ("(PMID: 12345678)", "PMID 12345678, genes were", "PMID 12345678\nMammary gland", "PMID 12345678 and others",
+                     "PMID 12345678 reports genes", "**PMID: 12345678**; more", "PMID 12345678 (Smith 2015)"):
+            with self.subTest(text):
+                kept, cited, found = count_claims.citations(text, {"12345678"})
+                self.assertEqual((cited, found), (["12345678"], []))
+                self.assertNotIn("12345678", kept)
+
+    def test_citation_recogniser_is_linear(self):
+        for text in ("PMID" + " " * 50000, "PMID " * 10000, "PMID1 " * 8333, "PMID " + "9" * 50000, "PMID" + ":#" * 25000,
+                     "PMID 20 " + "very " * 10000, "PMID 20" + "\n" * 50000, "/pubmed/1 " * 5000, "PMID1 genes " * 4166):
+            with self.subTest(text[:16]):
+                took = []
+                for _ in range(3):                      # the fastest of three, so a busy machine cannot fail it
+                    start = time.perf_counter()
+                    count_claims.citations(text, {"1"})
+                    took.append(time.perf_counter() - start)
+                self.assertLess(min(took), 0.1)
+
+    # P1-2
+    def test_neither_gate_masks_the_other(self):
+        ac.run_audit(self.run_dir)
+        self.package(self.run_dir)
+        faults = {"deleted": (lambda r: (r / gv.CLAIM_RECEIPT_REL).unlink(), "no audit receipt"),
+                  "edited": (lambda r: edit_json(r / gv.CLAIM_RECEIPT_REL, claim_ids=[]), "malformed or was edited")}
+        for name, (hurt, needle) in faults.items():
+            with self.subTest(name):
+                run = self.clone(name)
+                (run / "05_review/notes.csv").write_text("note\n99 donors\n")
+                hurt(run)
+                with mock.patch.object(gv, "release_claim_errors", wraps=gv.release_claim_errors) as claims, \
+                        mock.patch.object(df, "check", wraps=df.check) as numeric:
+                    self.blocked(run, "Numeric gate blocked", "unsupported count 99", needle)
+                claims.assert_called()
+                numeric.assert_called()
 
 
 if __name__ == "__main__":

@@ -1345,8 +1345,20 @@ def verify_numeric_package(run, package, gate):
 
 def scientific_errors(run: Path, package: dict, approved=()) -> list[str]:
     """Re-run the complete scientific gate verification (gate_verify.verify_gate) at release time: canonical latest
-    round, both reviewers, explicit fixture flags, reviewed evidence bytes, Tier A reports and Stage 3 parents. Then
-    re-run the Stage 4 claim audit; approved is HANDOFF.json's approved_scientific_claims."""
+    round, both reviewers, explicit fixture flags, reviewed evidence bytes, Tier A reports and Stage 3 parents. The
+    Stage 4 claim audit is re-run whatever the gate said, so neither failure hides the other; approved is HANDOFF.json's
+    approved_scientific_claims."""
+    import gate_verify
+    errors = gate_record_errors(run, package)
+    try:
+        errors += gate_verify.release_claim_errors(run, fixture=package.get("fixture") is True, approved=approved or ())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        errors.append(f"interpreted claims cannot be verified: {exc}")
+    return errors
+
+
+def gate_record_errors(run: Path, package: dict) -> list[str]:
+    """scientific_errors without the claim audit: the gate record, its numeric integrity and its package bindings."""
     import gate_verify
     record = package["scientific_gate_record"]
     try:
@@ -1368,10 +1380,6 @@ def scientific_errors(run: Path, package: dict, approved=()) -> list[str]:
             errors.append(f"numeric disclosure verification failed: {exc}")
     if gate.get("bundle_sha256") != package.get("bundle_sha256"):
         errors.append("bundle_sha256 differs from the verified scientific gate")
-    try:
-        errors += gate_verify.release_claim_errors(run, fixture=package.get("fixture") is True, approved=approved or ())
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        errors.append(f"interpreted claims cannot be verified: {exc}")
     return errors
 
 

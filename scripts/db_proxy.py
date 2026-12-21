@@ -24,6 +24,12 @@ Modes (argument, else DB_PROXY_MODE, else live). One ledger holds one mode:
 Credentials are read from the environment at request time (secret()) and attached in memory only. Callers may not
 pass credentials in URLs, parameters, bodies or headers, and every stored string is redacted.
 
+Lookup tables. A CSV built from saved responses is evidence only when derive() wrote it: 04_results/db_queries/
+derivations.json then names the receipts, the record path and one selector per column, and derived_tables() rebuilds
+the table from the receipted bytes and requires identical bytes. No row can be dropped and no value typed in.
+
+    python3 scripts/db_proxy.py derive --run-dir runs/<run> --table hits.csv --receipts 2,3 \\
+        --records resultList.result --column query_term=query:query --column hit_count='$hitCount' --column title=title
     python3 scripts/db_proxy.py verify --run-dir runs/<run>
     python3 scripts/db_proxy.py --self-test
 """
@@ -32,8 +38,10 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import csv
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -62,6 +70,8 @@ DB_REL = "04_results/db_queries"
 LEDGER = "provenance"
 HEAD_NAME = "LEDGER_HEAD.json"
 TAMPER_MARKER = "LEDGER_TAMPERED.json"
+DERIVATION_SCHEMA = "db_derivations/1"
+DERIVATIONS = "derivations.json"
 REC_NAME = re.compile(r"rec_(\d{6})\.json")
 MODES = ("live", "fixture", "replay")
 
@@ -239,6 +249,14 @@ def count_records(body: bytes, ok: bool = True) -> int | None:
     return sum(1 for line in text.splitlines() if line.strip())
 
 
+def request_params(query: dict) -> dict[str, str]:
+    """The stored (redacted) URL and form parameters of a receipted request."""
+    params, body = dict(map(tuple, query["params"])), query.get("body") or {}
+    if body.get("kind") == "form" and isinstance(body.get("value"), list):
+        params.update(map(tuple, body["value"]))
+    return params
+
+
 def literature_records(receipt: dict, body: bytes) -> dict[str, dict]:
     """{pmid: {"title", "doi"}} for real bibliographic records in a receipted PubMed or Europe PMC response
     (key "doi:<doi>" for a record without a PMID, such as a preprint).
@@ -247,10 +265,7 @@ def literature_records(receipt: dict, body: bytes) -> dict[str, dict]:
     own records, and search hits are bare IDs: none of these shows that a paper exists."""
     query = receipt["query"]
     parsed = urllib.parse.urlsplit(query["endpoint"])
-    host, params = (parsed.hostname or "").lower(), dict(map(tuple, query["params"]))
-    form = (query.get("body") or {}).get("value")
-    if (query.get("body") or {}).get("kind") == "form" and isinstance(form, list):
-        params.update(map(tuple, form))
+    host, params = (parsed.hostname or "").lower(), request_params(query)
     ncbi = host == "eutils.ncbi.nlm.nih.gov" and params.get("db") == "pubmed"
     epmc = host == "www.ebi.ac.uk" and parsed.path.startswith("/europepmc/")
     if parsed.scheme != "https" or not (ncbi or epmc) or not receipt.get("ok"):
@@ -486,6 +501,170 @@ def verify_ledger(out_dir) -> dict:
     return state
 
 
+# ------------------------------------------------------------------------------------------------ derived tables
+COLUMN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+SPEC_KEYS = frozenset({"table", "table_sha256", "receipts", "records", "columns"})
+
+
+def _dig(obj, path: str):
+    """The value at a dotted path of keys and list positions, or None."""
+    for part in path.split(".") if path else ():
+        if isinstance(obj, dict):
+            obj = obj.get(part)
+        elif isinstance(obj, list) and part.isdigit() and int(part) < len(obj):
+            obj = obj[int(part)]
+        else:
+            return None
+    return obj
+
+
+def _response_records(body: bytes, where: str) -> tuple[object, list[tuple[str, object]]]:
+    """(document, [(key, record)]) of one response. Numbers keep the digits the database sent.
+
+    where: a dotted path to a JSON list or object ("" is the root). "path.*" lists the objects held by the object at
+    path. Delimited text has one record per line: "" reads a header line, "lines" numbers the columns from 0."""
+    text = body.decode("utf-8")
+    if text.lstrip()[:1] in ("{", "["):
+        doc = json.loads(text, parse_int=str, parse_float=str, parse_constant=str)
+        spread = where == "*" or where.endswith(".*")
+        found = _dig(doc, where[:-1].rstrip(".") if spread else where)
+        if spread and isinstance(found, dict):
+            return doc, [(k, v) for k, v in found.items() if isinstance(v, dict)]
+        if isinstance(found, list) and not spread:
+            return doc, [(str(i), v) for i, v in enumerate(found)]
+        if isinstance(found, dict) and not spread:
+            return doc, [("", found)]
+        raise ValueError(f"no records at {where!r}")
+    if text.lstrip()[:1] == "<" or where not in ("", "lines"):
+        raise ValueError(f"no records at {where!r}: only JSON and delimited text can be read (request JSON)")
+    how = {"delimiter": "\t", "quoting": csv.QUOTE_NONE} if "\t" in text.split("\n", 1)[0] else {}
+    rows = [r for r in csv.reader(io.StringIO(text, newline=""), **how) if r]
+    header = [str(i) for i in range(max(map(len, rows), default=0))] if where else rows.pop(0) if rows else []
+    if len(set(header)) != len(header) or any(len(r) > len(header) for r in rows):
+        raise ValueError("the response is not a table with one name per column")
+    return {}, [(str(i), dict(zip(header, r))) for i, r in enumerate(rows)]
+
+
+def _cell(selector: str, column: str, receipt: dict, doc, key: str, position: int, record) -> str:
+    """One value. query_* columns describe the request and every other column comes from the response. A response may echo
+    the request (Europe PMC: request.queryString), so a reviewer still reads the selectors in derivations.json."""
+    source, _, name = selector.partition(":")
+    asks = source in ("query", "receipt")
+    if asks != column.startswith("query_"):
+        raise ValueError(f"column {column!r}: query_* columns, and only they, take query:<parameter> or receipt:<field>")
+    if source == "query":
+        value = request_params(receipt["query"]).get(name)
+    elif source == "receipt":
+        value = {"database": receipt["query"]["database"], "date_utc": receipt["recorded_utc"][:10]}.get(name)
+    elif source == "mapped":
+        return "mapped" if _dig(record, name) not in (None, "", [], {}) else "unmapped"
+    elif selector in ("@key", "@rank", "@"):
+        value = {"@key": key, "@rank": str(position), "@": record}[selector]
+    else:
+        value = _dig(doc, selector[1:]) if selector.startswith("$") else _dig(record, selector)
+    if isinstance(value, (dict, list)):
+        raise ValueError(f"column {column!r}: {selector!r} is not a single value")
+    return "" if value is None else str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _derive(home: Path, spec: dict, receipts: dict[str, dict]) -> tuple[bytes, list[dict]]:
+    """(table bytes, receipts used). A pure function of the receipted responses and the selectors."""
+    if not isinstance(spec, dict) or set(spec) != SPEC_KEYS or not isinstance(spec["records"], str):
+        raise ValueError("malformed derivation")
+    columns, used = spec["columns"], []
+    if not isinstance(columns, dict) or not columns or \
+            not all(COLUMN_NAME.fullmatch(c) and isinstance(v, str) and v for c, v in columns.items()):
+        raise ValueError("columns must map plain names to selectors")
+    if not isinstance(spec["receipts"], list) or not spec["receipts"]:
+        raise ValueError("no receipt is named")
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(columns)
+    for link in spec["receipts"]:
+        rec = receipts.get(link.get("receipt_sha256")) if isinstance(link, dict) else None
+        if rec is None or link != {k: rec[k] for k in ("receipt_sha256", "response_sha256")}:
+            raise ValueError("a named receipt is not in the verified ledger")
+        if not rec["ok"]:
+            raise ValueError(f"receipt {rec['seq']} records a failed query")
+        if any(rec["query_sha256"] == r["query_sha256"] for r in used):
+            raise ValueError(f"receipt {rec['seq']} repeats a query: its records would be counted twice")
+        used.append(rec)
+        body = safe_path(home, rec["response_file"]).read_bytes()
+        if hashlib.sha256(body).hexdigest() != rec["response_sha256"]:
+            raise ValueError(f"receipt {rec['seq']}: the response changed")
+        doc, records = _response_records(body, spec["records"])
+        for position, (key, record) in enumerate(records, 1):
+            writer.writerow([_cell(sel, col, rec, doc, key, position, record) for col, sel in columns.items()])
+    return out.getvalue().encode(), used
+
+
+def _read_derivations(home: Path) -> list[dict]:
+    path = safe_path(home, DERIVATIONS)
+    if not path.exists():
+        return []
+    doc = load_receipt_file(path)
+    if not isinstance(doc, dict) or set(doc) != {"schema", "tables"} or doc["schema"] != DERIVATION_SCHEMA or \
+            not isinstance(doc["tables"], list):
+        raise ValueError(f"{DERIVATIONS} is malformed")
+    return doc["tables"]
+
+
+def _table_path(home: Path, table) -> Path:
+    path = safe_path(home, table)
+    if path.suffix != ".csv" or path.relative_to(home.resolve()).as_posix() != table or LEDGER in Path(table).parts:
+        raise ValueError(f"{table!r} is not a plain .csv path inside the query folder")
+    return path
+
+
+def derived_tables(out_dir, receipts: list[dict]) -> tuple[dict[str, list[dict]], list[str]]:
+    """({table: receipts it was rebuilt from}, errors). receipts: the usable ones of verify_ledger(). A registered table
+    counts only while its saved bytes equal the rebuilt ones."""
+    home = ledger_home(out_dir)[1]
+    by_sha, tables, errors = {r["receipt_sha256"]: r for r in receipts}, {}, []
+    try:
+        specs = _read_derivations(home)
+    except (OSError, ValueError) as exc:
+        return {}, [str(exc)]
+    names = [s.get("table") if isinstance(s, dict) else None for s in specs]
+    for name, spec in zip(names, specs):
+        try:
+            if names.count(name) != 1:
+                raise ValueError("registered twice")
+            path = _table_path(home, name)
+            body, used = _derive(home, spec, by_sha)
+            if spec["table_sha256"] != hashlib.sha256(body).hexdigest() or not path.is_file() or path.read_bytes() != body:
+                raise ValueError("the table differs from its receipted responses")
+            tables[name] = used
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error) as exc:
+            errors.append(f"{name}: {exc}")
+    return tables, errors
+
+
+def derive(out_dir, table: str, receipts: list[int], columns: dict[str, str], records: str = "") -> dict:
+    """Build a lookup table from receipted responses (by receipt number) and register how. Returns the registration."""
+    root, home, _ = ledger_home(out_dir)
+    state = verify_ledger(home)
+    if state["errors"] or not state["present"]:
+        raise LedgerError(f"cannot derive a table: {(state['errors'] or ['no receipt ledger'])[0]}")
+    by_seq = {r["seq"]: r for r in state["receipts"]}
+    missing = [n for n in receipts if n not in by_seq]
+    if missing:
+        raise ValueError(f"no receipt {missing[0]} in the ledger")
+    path = _table_path(home, table)
+    if any(r["response_file"] == table for r in state["receipts"]):
+        raise ValueError(f"{table} is a saved response")
+    spec = {"table": table, "table_sha256": "", "records": records, "columns": dict(columns),
+            "receipts": [{k: by_seq[n][k] for k in ("receipt_sha256", "response_sha256")} for n in receipts]}
+    body, _ = _derive(home, spec, {r["receipt_sha256"]: r for r in state["receipts"]})
+    spec["table_sha256"] = hashlib.sha256(body).hexdigest()
+    with _ledger_lock(_safe_below(root, home)):
+        others = [s for s in _read_derivations(home) if s.get("table") != table]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        write_json(home / DERIVATIONS, {"schema": DERIVATION_SCHEMA, "tables": [*others, spec]})
+    return spec
+
+
 # ------------------------------------------------------------------------------------------------ transport
 def _ssl_context():
     """Verified TLS context. Prefer certifi, then common OS bundles; never disables verification."""
@@ -713,6 +892,11 @@ def self_test() -> int:
         assert rec["ok"] and rec["record_count"] == 1 and not state["errors"] and state["mode"] == "fixture", state
         assert literature_records(state["receipts"][0], Path(rec["path"]).read_bytes()) == {"1": {"title": "T", "doi": ""}}
         assert fetch(url, out, params={"db": "pubmed", "id": "1"}, mode="replay")["replayed"]
+        derive(out, "papers.csv", [1], {"query_id": "query:id", "pmid": "@key", "title": "title"}, "result.*")
+        assert (out / "papers.csv").read_text() == "query_id,pmid,title\n1,1,T\n"
+        assert list(derived_tables(out, state["receipts"])[0]) == ["papers.csv"]
+        (out / "papers.csv").write_text("query_id,pmid,title\n1,1,Other\n")
+        assert derived_tables(out, state["receipts"]) == ({}, ["papers.csv: the table differs from its receipted responses"])
         path = out / LEDGER / "rec_000001.json"
         path.write_text(path.read_text().replace('"http_status": 200', '"http_status": 201'))
         assert verify_ledger(out)["errors"] and (out / LEDGER / TAMPER_MARKER).is_file()
@@ -722,15 +906,33 @@ def self_test() -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", choices=["verify"])
+    ap.add_argument("command", nargs="?", choices=["verify", "derive"])
     ap.add_argument("--run-dir")
+    ap.add_argument("--table", help="derive: CSV to write, relative to 04_results/db_queries/")
+    ap.add_argument("--receipts", help="derive: comma-separated receipt numbers (receipt_seq in query_log.json)")
+    ap.add_argument("--records", default="", help="derive: path of the records in each response, e.g. result.*")
+    ap.add_argument("--column", action="append", default=[], metavar="NAME=SELECTOR",
+                    help="derive: field path in the record, $path from the root, @key, @rank, @ (the record itself), "
+                         "mapped:<path>, or for query_* columns query:<parameter>, receipt:database, receipt:date_utc")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args(argv)
     if a.self_test:
         return self_test()
-    if a.command != "verify" or not a.run_dir:
-        ap.error("use: verify --run-dir <run>, or --self-test")
+    if not a.command or not a.run_dir:
+        ap.error("use: verify --run-dir <run>, derive --run-dir <run> ..., or --self-test")
+    if a.command == "derive":
+        if not a.table or not a.receipts or not a.column or not all("=" in c for c in a.column):
+            ap.error("derive needs --table, --receipts and at least one --column NAME=SELECTOR")
+        try:
+            spec = derive(Path(a.run_dir) / DB_REL, a.table, [int(n) for n in a.receipts.split(",")],
+                          dict(c.split("=", 1) for c in a.column), a.records)
+        except (OSError, ValueError, csv.Error) as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 2
+        print(f"derived {a.table} from {len(spec['receipts'])} receipts, sha256 {spec['table_sha256']}")
+        return 0
     state = verify_ledger(Path(a.run_dir) / DB_REL)
+    state["errors"] += derived_tables(Path(a.run_dir) / DB_REL, state["receipts"])[1]
     for error in state["errors"][:8]:
         print(f"FAIL {error}")
     if not state["present"]:

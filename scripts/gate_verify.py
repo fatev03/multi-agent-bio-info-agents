@@ -7,7 +7,8 @@ fixtures, with an explicit Boolean fixture flag), the evidence manifest hash, th
 file, the Tier A deterministic reports and, for a Stage 3 integration run, every parent's Gate A approval.
 
 verify_claims() does the same for Stage 4: once a run holds interpreted claims, release needs a passing claim audit
-receipt (scripts/audit_claims.py) that still matches every input, and the audit itself is run again from the files.
+receipt (scripts/audit_claims.py) that still matches every input, the audit itself is run again from the files, and
+its report files, receipt and auditor script hashes must equal what that run and the real scripts give.
 
 scripts/run_critic.py (which writes the records) and scripts/visual_gate.py (which re-checks them at final visual
 release) both import it, so neither imports the other's heavier dependencies.
@@ -167,12 +168,29 @@ CLAIM_AUDIT_DIR = "05_review/claim_audit"
 CLAIM_RECEIPT_REL = f"{CLAIM_AUDIT_DIR}/claim_audit_receipt.json"
 CLAIM_RECEIPT_SCHEMA = "claim_audit_receipt/1"
 PACKAGED_CLAIMS = "claim_audit"                          # folder inside final_handoff/
+CLAIM_OUTPUTS = ("claim_audit.csv", "claim_audit_summary.json", "trace.md")
+# The scripts that decide a claim audit. Every model run freezes them with its evidence (data_forensics.complete).
+AUDITOR_SCRIPTS = ("audit_claims.py", "count_claims.py", "db_proxy.py", "gate_verify.py")
 
 
 def has_claims(run_dir: Path) -> bool:
     """True once Stage 4 left anything behind. A leftover receipt counts, so deleting the claims does not pass."""
     return any((run_dir / rel).exists() or (run_dir / rel).is_symlink()
                for rel in (CLAIMS_REL, INTERPRETATION_REL, CLAIM_RECEIPT_REL))
+
+
+def auditor_sha256() -> dict[str, str]:
+    return {name: sha256_file(ROOT / "scripts" / name) for name in AUDITOR_SCRIPTS}
+
+
+def auditor_errors(run_dir: Path, recorded: dict, *, fixture=False) -> list[str]:
+    """Each recorded auditor hash must be the repository script or the copy frozen with an approved gate. The frozen copy
+    keeps an approved run valid after a repository update, because the audit is still regenerated with today's scripts."""
+    current = auditor_sha256()
+    frozen = [reviewed_evidence(run_dir, stage, fixture=fixture) for stage in ("stage2", "stage3")]
+    return [f"the claim audit was not made by the repository's {name}, nor by its frozen copy: run "
+            "scripts/audit_claims.py again" for name in AUDITOR_SCRIPTS
+            if recorded[name] not in {current[name], *(f.get(f"run/04_results/scripts/{name}") for f in frozen)} - {None}]
 
 
 def verify_claims(run_dir: Path, *, fixture=False) -> list[str]:
@@ -199,19 +217,30 @@ def verify_claims(run_dir: Path, *, fixture=False) -> list[str]:
         if receipt["fixture"] is not fixture:
             return [f"a {'fixture' if receipt['fixture'] else 'live'} claim audit cannot support a "
                     f"{'fixture' if fixture else 'live'} release"]
-        for name, digest in receipt["outputs_sha256"].items():
-            if sha256_file(visual_gate.safe_path(run_dir, f"{CLAIM_AUDIT_DIR}/{name}")) != digest:
-                return [f"{CLAIM_AUDIT_DIR}/{name} changed since the claim audit"]
-        audit, summary = audit_claims.compute_audit(run_dir, fixture)[:2]
+        for key, names in (("outputs_sha256", CLAIM_OUTPUTS), ("auditor_sha256", AUDITOR_SCRIPTS)):
+            if not isinstance(receipt.get(key), dict) or set(receipt[key]) != set(names):
+                return [f"the claim audit receipt must record {key} for exactly {', '.join(names)}"]
+        if visual_gate.parse_utc(receipt["checked_at_utc"]) is None:
+            return ["the claim audit receipt has no valid checked_at_utc"]
+        saved = {name: visual_gate.safe_path(run_dir, f"{CLAIM_AUDIT_DIR}/{name}").read_bytes() for name in CLAIM_OUTPUTS}
+        tampered = [f"{CLAIM_AUDIT_DIR}/{name} changed since the claim audit" for name, body in saved.items()
+                    if hashlib.sha256(body).hexdigest() != receipt["outputs_sha256"][name]]
+        tampered += auditor_errors(run_dir, receipt["auditor_sha256"], fixture=fixture)
+        audit, summary, ctx, rows4 = audit_claims.compute_audit(run_dir, fixture)
+        summary["checked_at_utc"] = receipt["checked_at_utc"]
+        outputs = audit_claims.audit_outputs(run_dir, audit, summary, ctx, rows4)
+        expected = audit_claims.audit_receipt(run_dir, fixture, summary, outputs, receipt["auditor_sha256"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return [f"claim audit cannot be verified: {exc}"]
     errors = [f"claim audit: {r['claim_id'] or r['source_file']} {r['check']}: {r['detail'] or r['observed']}"
-              for r in audit.fails()[:8]]
+              for r in audit.fails()[:8]] + tampered
     if receipt["status"] != "PASS" and not errors:
         errors.append("the recorded claim audit did not pass")
-    for key in ("inputs_sha256", "ledger", "claim_ids"):
-        if receipt.get(key) != summary[key]:
-            errors.append(f"the claim audit is stale ({key} changed): run scripts/audit_claims.py again")
+    errors += [f"the claim audit is stale ({key} changed): run scripts/audit_claims.py again"
+               for key in sorted(set(expected) | set(receipt)) if key not in ("outputs_sha256", "receipt_sha256")
+               and receipt.get(key) != expected.get(key)]
+    errors += [f"{CLAIM_AUDIT_DIR}/{name} differs from the regenerated audit" for name in CLAIM_OUTPUTS
+               if saved[name] != outputs[name]]
     return errors
 
 
@@ -238,7 +267,7 @@ def release_claim_errors(run_dir: Path, *, fixture=False, approved=()) -> list[s
         return ["interpreted claims were added or removed since packaging: re-package"]
     audited = set()
     if packaged.is_dir():
-        for rel in (CLAIMS_REL, CLAIM_RECEIPT_REL):
+        for rel in (CLAIMS_REL, CLAIM_RECEIPT_REL, f"{CLAIM_AUDIT_DIR}/claim_audit.csv"):
             if sha256_file(run_dir / rel) != sha256_file(packaged / Path(rel).name):
                 return [f"{rel} differs from the packaged copy: re-package"]
         audited = set(json.loads((run_dir / CLAIM_RECEIPT_REL).read_text(encoding="utf-8"))["claim_ids"])

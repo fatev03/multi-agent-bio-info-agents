@@ -76,6 +76,42 @@ _METRIC = re.compile(r"\b(?:p|padj|fdr|q|[pq]-?val(?:ue)?s?|log2?fc|effect)\s*[:
 WINDOW = 400  # characters of context on each side, so that long unpunctuated text stays linear
 _COORDINATED = re.compile(r"(?:,|and|or|plus|as\s+well\s+as|&|\s)+", re.I)
 
+# A PubMed or PMC number is a citation only when the words around it end there. In "PMID 20 genes" it is a count.
+CITATION = re.compile(r"(?:\bPMIDs?[:#=\s_.*`-]*|pubmed\.ncbi\.nlm\.nih\.gov/(?:pubmed/)?|/pubmed/|(?P<pmc>\bPMC))(?P<id>\d+)", re.I)
+_SPACE = re.compile(r"\s*")
+_ATTACHED = re.compile(rf"[\w%]|[.,/-]\w|\s*[-–—]\s*\d|\s*(?:%|[×x*]\s*\d)|\s*[(\[]\s*{NOUN}", re.I)
+_CONTINUES = re.compile(r"\s(?:and(?!\s+(?:\d|more|over))|which|is|was|has|also|reports|describes|shows|finds|identifies|lists|"
+                        r"suggests)\b", re.I)
+_ENDS = re.compile(r"\s*(?:$|[]).,;:?!|\"'”’…–—([}]|-\s)|\n(?![a-z])")
+
+
+def citations(text, known):
+    """(text for the number checks, cited PMIDs, numbers written as citations but used as counts).
+
+    known holds the PMIDs with a receipted record. Only those leave the text. Every other number stays, set apart from
+    its prefix, so the number checks still see it."""
+    parts, cited, counts, last = [], [], [], 0
+    for match in CITATION.finditer(text):
+        end = match.end()
+        gap = _SPACE.match(text, end)
+        lead = "\n" if "\n" in gap[0] else gap[0][:1]
+        after = lead+re.sub(r"[*_`~]", "", text[gap.end():gap.end()+WINDOW].removeprefix("" if lead else "/"))
+        counted = (re.search(r"[=<>≤≥≈~]\s*$", text[max(0, match.start()-4):match.start()]) or _ATTACHED.match(after) or
+                   not _CONTINUES.match(after) and (NP.match(after) or not _ENDS.match(after)))
+        number = match["id"].lstrip("0") or "0"
+        if counted:
+            counts.append(number)
+        elif match["pmc"]:
+            continue
+        else:
+            cited.append(number)
+        if counted or number not in known:
+            parts += [text[last:match.start("id")], " ", match["id"], " " if text[end:end+1].isalpha() else ""]
+        else:
+            parts += [text[last:match.start()], "PMID"]
+        last = end
+    return "".join(parts)+text[last:], cited, counts
+
 
 def axis(noun):
     noun = re.sub(r"\s+", " ", noun.lower())
