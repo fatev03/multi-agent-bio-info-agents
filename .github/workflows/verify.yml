@@ -73,6 +73,13 @@ jobs:
           python -W error -B scripts/data_preview.py --self-test
           python -W error -B scripts/test_data_preview.py
 
+      - name: Run scientific governance benchmark harness checks offline (warnings as errors)
+        run: |
+          set -euo pipefail
+          python -W error -B benchmarks/scientific_governance/score_benchmark.py --validate-manifest
+          python -W error -B benchmarks/scientific_governance/score_benchmark.py --self-test
+          python -W error -B benchmarks/scientific_governance/test_benchmark.py
+
       - name: Run visual release gate regressions (warnings as errors)
         run: |
           set -euo pipefail
