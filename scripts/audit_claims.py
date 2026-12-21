@@ -1555,6 +1555,21 @@ def numeric_errors(run, embedded=(), *, staging=None, claim_audit=True):
             if path.is_symlink() or path.read_bytes() != regenerated[name]:
                 errors.append(f"{shown(path)} is not the current claim audit: run scripts/audit_claims.py again")
         return True
+    def preview_page(path):
+        """Stage 0's page counts raw files; it is not prose. Exempt only at its exact path, and only while its bytes are
+        what data_preview renders from the JSON beside it."""
+        source = path.with_name("data_preview.json")
+        if (path.relative_to(run).as_posix() != "00_preview/data_preview.html"
+                or any(p.is_symlink() for p in (path, path.parent, source))):
+            return False
+        try:
+            import data_preview
+            data = source.read_bytes()
+            page = data_preview.render_html(json.loads(data), hashlib.sha256(data).hexdigest())
+            return path.read_bytes() == page.encode()
+        except Exception:
+            return False    # anything unreadable or foreign is scanned like any other page
+
     narratives = []
     for path in run.rglob("*"):
         rel = path.relative_to(run)
@@ -1567,7 +1582,7 @@ def numeric_errors(run, embedded=(), *, staging=None, claim_audit=True):
             continue
         if path.suffix.lower() not in (".md",".txt",".rst",".markdown",".html",".htm"):
             continue
-        if path.is_file() and audit_output(path):
+        if path.is_file() and (audit_output(path) or preview_page(path)):
             continue
         if rel.as_posix() in ("final_handoff/CLAUDE.md","final_handoff/requirements-airway.txt"):
             continue

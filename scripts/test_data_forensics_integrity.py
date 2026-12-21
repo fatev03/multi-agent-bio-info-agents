@@ -5,6 +5,8 @@ import data_forensics as df
 import contextlib
 import io
 import re
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -202,6 +204,28 @@ class Integrity(unittest.TestCase):
                 self.proposal.write_text(original+"\n"+bad)
                 self.assertTrue(audit_claims.numeric_errors(self.run))
         self.proposal.write_text("n=6")
+        self.assertTrue(audit_claims.numeric_errors(self.run))
+
+    def test_stage0_preview_page(self):
+        self.declare()
+        self.fit()
+        subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("data_preview.py")), "--run-dir", str(self.run)],
+                       check=True, capture_output=True)
+        page = self.run/"00_preview/data_preview.html"
+        rendered = page.read_bytes()
+        self.assertEqual(audit_claims.numeric_errors(self.run), [])
+        # Edited, copied elsewhere or unbacked by its JSON, the page is scanned like any other.
+        page.write_bytes(rendered + b"<p>999 donors</p>")
+        self.assertTrue(audit_claims.numeric_errors(self.run))
+        page.write_bytes(rendered)
+        copy = self.rev/"data_preview.html"
+        copy.write_bytes(rendered)
+        self.assertTrue(audit_claims.numeric_errors(self.run))
+        copy.unlink()
+        (self.run/"00_preview/notes.md").write_text("999 donors")
+        self.assertTrue(audit_claims.numeric_errors(self.run))
+        (self.run/"00_preview/notes.md").unlink()
+        page.with_name("data_preview.json").unlink()
         self.assertTrue(audit_claims.numeric_errors(self.run))
 
     def test_omitted_failure(self):
