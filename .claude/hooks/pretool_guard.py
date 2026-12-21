@@ -49,7 +49,9 @@ PROTECTED = ("01_download/design_gate.json", "02_qc_and_prep/threshold_gate.json
 RELEASE_CLAIM = re.compile(r'"release_status"\s*:\s*"APPROVED"|"visual_inspection"\s*:\s*"PASS"')
 HANDOFF_CLAIM = re.compile(RELEASE_CLAIM.pattern + r'|"status"\s*:\s*"APPROVED"')
 CLAIM_VALUES = {"release_status": "APPROVED", "visual_inspection": "PASS", "status": "APPROVED"}
-SELECTOR_SIGNOFF = re.compile(r"audit_claims\.py\b[^;&|]*--attest")          # argparse accepts shortened options
+# Script path, `-m scripts.audit_claims` / `-m audit_claims`, or a direct attest_selectors call. `--at` also catches
+# shortened options; audit_claims.py itself refuses them (allow_abbrev=False), this is the second barrier.
+SELECTOR_SIGNOFF = re.compile(r"\baudit_claims\b[^;&|]*--at|\battest_selectors\b")
 VISUAL_SIGNOFF = re.compile(r"visual_gate\.py\b[^;&|]*\battest\b|run_critic\.py\b[^;&|]*--visual-pages\b")
 ROLE_SCOPE = {
     "gatekeeper-scout": ("01_download/*", "execution_plan.json"),

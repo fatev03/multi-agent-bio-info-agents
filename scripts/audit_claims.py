@@ -2221,7 +2221,8 @@ def self_test():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
     ap.add_argument("--run-dir")
     ap.add_argument("--out-dir")
     ap.add_argument("--fixture", action="store_true", help="offline test run: accept fixture receipts and TEST_PASS gates")

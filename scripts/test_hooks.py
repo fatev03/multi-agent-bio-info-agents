@@ -170,6 +170,26 @@ def test_guard(h: Harness) -> None:
         assert not guard(h, "bio-interpreter", cmd, tool="Bash"), cmd
         assert guard(h, "bio-interpreter", cmd, tool="Bash", main_thread=True), cmd
     assert guard(h, "bio-interpreter", f"python3 scripts/audit_claims.py --run-dir {r} --selectors", tool="Bash")
+    # Shortened options and module invocations reach the same attestation code: all denied to a subagent.
+    digest = "0" * 64
+    for cmd in (f"python -B -W error scripts/audit_claims.py --run-dir {r} --att {digest} --reviewer codex",
+                f"python -B -W error -m scripts.audit_claims --run-dir {r} --attest-selectors {digest} --reviewer codex",
+                f"python -B -W error -m audit_claims --run-dir {r} --attest-selectors {digest} --reviewer codex",
+                f"cd scripts && python3 -m  audit_claims  --run-dir {r} --atte {digest} --reviewer codex",
+                f"python3 -c 'import audit_claims; audit_claims.attest_selectors(1, 2, 3)'"):
+        assert not guard(h, "bio-interpreter", cmd, tool="Bash"), cmd
+        assert guard(h, "bio-interpreter", cmd, tool="Bash", main_thread=True), cmd
+    for cmd in (f"python3 -m scripts.audit_claims --run-dir {r} --selectors",
+                f"python3 -m audit_claims --run-dir {r} --selectors"):
+        assert guard(h, "bio-interpreter", cmd, tool="Bash"), cmd
+    # The orchestrator (no agent_id) is not restricted.
+    assert guard(h, None, f"python3 scripts/audit_claims.py --run-dir {r} --attest-selectors {digest} --reviewer codex",
+                 tool="Bash")
+    # The CLI itself refuses shortened options, so the hook is not the only barrier.
+    for opt in ("--att", "--atte", "--attest"):
+        bad = subprocess.run([sys.executable, "-B", "-W", "error", str(ROOT / "scripts/audit_claims.py"), "--run-dir",
+                              str(h.root / "runs" / RUN), opt, digest, "--reviewer", "codex"], capture_output=True, text=True)
+        assert bad.returncode != 0 and "unrecognized arguments" in bad.stderr, (opt, bad.stderr[-200:])
     assert guard(h, "qc-analyst", "ls runs/", tool="Bash")
     # Unparseable payloads fail closed.
     rc, out, _ = h.call("pretool_guard.py", "not json")
